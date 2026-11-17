@@ -103,6 +103,10 @@ export interface UIStrings {
   dayLengthLabel: string;
   exposureLabel: string;
   volumeLabel: string;
+  weatherSetting: string;
+  weatherIntensityLabel: string;
+  weatherStagePrefix: string;
+  eatingLabel: string;
   postProcessing: string;
   cameraShake: string;
   close: string;
@@ -245,6 +249,10 @@ const DE_STRINGS: UIStrings = {
   dayLengthLabel: 'Tageslänge (Sekunden)',
   exposureLabel: 'Belichtung (Exposure)',
   volumeLabel: 'Gesamtlautstärke',
+  weatherSetting: 'Wetter',
+  weatherIntensityLabel: 'Wetter-Intensität (1–10)',
+  weatherStagePrefix: 'Stufe',
+  eatingLabel: 'Essen…',
   postProcessing: 'Post-Processing (Bloom, LUT, Strahlen)',
   cameraShake: 'Kamera-Wackeln & Schrittbewegung',
   close: 'Schließen',
@@ -383,6 +391,10 @@ const EN_STRINGS: UIStrings = {
   dayLengthLabel: 'Day Length (Seconds)',
   exposureLabel: 'Exposure',
   volumeLabel: 'Master Volume',
+  weatherSetting: 'Weather',
+  weatherIntensityLabel: 'Weather Intensity (1–10)',
+  weatherStagePrefix: 'Lv.',
+  eatingLabel: 'Eating…',
   postProcessing: 'Post-Processing (Bloom, LUT, Rays)',
   cameraShake: 'Camera Bob & Head Shake',
   close: 'Close',
@@ -521,7 +533,15 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   leaves: { name: 'Leaves', description: 'Dense forest foliage used for leaf armor & shade.' },
   tall_grass: { name: 'Tall Grass', description: 'Wind-swept meadow grass tuft.' },
   rose: { name: 'Rose', description: 'Wild crimson rose with thorny stem.' },
+  dandelion: { name: 'Dandelion', description: 'Sunny golden meadow bloom with jagged leaves.' },
+  cornflower: { name: 'Cornflower', description: 'Vibrant cobalt-blue fringed meadow flower.' },
+  tulip_orange: { name: 'Orange Tulip', description: 'Warm tangerine-coral cupped tulip blossom.' },
+  daisy: { name: 'Oxeye Daisy', description: 'Crisp white petals surrounding a golden center.' },
+  lavender: { name: 'Wild Lavender', description: 'Fragrant violet-purple spikes of sunlit slopes.' },
+  bluebell: { name: 'Bluebell', description: 'Arching woodland stem with nodding bell blossoms.' },
   gravel: { name: 'Gravel', description: 'Rounded pebbles in sand; falls when unsupported.' },
+  cactus: { name: 'Cactus', description: 'Spiny desert cactus. Pricks on contact; grows only on sand.' },
+  snow_layer: { name: 'Snow Layer', description: 'Stackable powder snow (1-8 heights); accumulates naturally in snowstorms.' },
   planks: { name: 'Wood Planks', description: 'Sawn oak planks for building & crafting.' },
   sticks: { name: 'Sticks', description: 'Sturdy wooden handles & armor slats.' },
   crafting_table: { name: 'Crafting Table', description: '3×3 workbench for tools, boats & armor (Right Click).' },

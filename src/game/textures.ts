@@ -262,11 +262,11 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
     }
 
     case TILE_INDEX.LEAVES: {
-      // Leaf clusters with veins, ragged alpha-cutout gaps, autumn hints, SSS mask
-      const cluster = worley2D(u * 7, v * 7, 7, 1201);
-      const leafEdge = cluster.f1 + (meso - 0.5) * 0.22;
-      const gap = smoothstep(0.42, 0.54, leafEdge);
-      if (gap > 0.52) {
+      // Dense leaf clusters with veins, subtle dappled cutout pinholes, autumn hints, SSS mask
+      const cluster = worley2D(u * 8, v * 8, 8, 1201);
+      const leafEdge = cluster.f1 + (meso - 0.5) * 0.16;
+      const gap = smoothstep(0.56, 0.67, leafEdge);
+      if (gap > 0.62) {
         a = 0;
         r = 45; g = 88; b = 34;
         h = 0.1;
@@ -275,7 +275,7 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       }
       const vein = ridgedNoise2D(u * 22, v * 22, 2, 1217, 22);
       const autumn = speckle(u, v, 8, 0.82, 1231);
-      const shade = 0.7 + 0.3 * (1 - cluster.f1 * 1.3) + (cluster.cellId - 0.5) * 0.24;
+      const shade = 0.72 + 0.28 * (1 - cluster.f1 * 1.15) + (cluster.cellId - 0.5) * 0.24;
 
       r = (86 + vein * 28 + autumn * 65) * shade;
       g = (146 + vein * 34 + autumn * 10) * shade;
@@ -361,6 +361,316 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
         rough = 0.58;
       }
       ao = 0.75 + 0.25 * v;
+      break;
+    }
+
+    case TILE_INDEX.DANDELION: {
+      // Hollow upright stem + jagged rosette leaves at base + bright fluffy sunny-yellow dandelion head
+      const stemX = 0.5 + Math.sin(v * 3.8) * 0.018;
+      const inStem = v < 0.62 && Math.abs(u - stemX) < 0.024;
+      const leafL =
+        v > 0.04 &&
+        v < 0.34 &&
+        Math.hypot((u - (stemX - 0.13 + v * 0.12)) * 1.15, (v - 0.16) * 2.1) <
+          0.11 + 0.025 * Math.sin(v * 42.0);
+      const leafR =
+        v > 0.06 &&
+        v < 0.36 &&
+        Math.hypot((u - (stemX + 0.13 - v * 0.12)) * 1.15, (v - 0.18) * 2.1) <
+          0.11 + 0.025 * Math.sin(v * 42.0);
+
+      const fx = u - 0.5;
+      const fy = (v - 0.68) * 1.12;
+      const fDist = Math.hypot(fx, fy);
+      const fAng = Math.atan2(fy, fx);
+      const petalR = 0.225 + 0.032 * Math.cos(fAng * 12.0) + 0.015 * Math.sin(fAng * 24.0);
+      const inFlower = fDist < petalR;
+      const calyx = v > 0.49 && v < 0.57 && Math.abs(u - 0.5) < 0.085 * (1.0 - (0.57 - v) * 3.5);
+
+      if (!inStem && !leafL && !leafR && !calyx && !inFlower) {
+        a = 0;
+        r = 240; g = 198; b = 36;
+        break;
+      }
+      if (inFlower) {
+        const inner = smoothstep(0.20, 0.04, fDist);
+        const ray = 0.85 + 0.15 * Math.cos(fAng * 12.0 + fDist * 22.0);
+        const centerWarm = fDist < 0.06 ? 0.88 : 1.0;
+        r = (242 + inner * 13) * ray * centerWarm;
+        g = (182 + inner * 48) * ray * (fDist < 0.06 ? 0.82 : 1.0);
+        b = (18 + inner * 24) * ray;
+        h = 0.7 + inner * 0.24;
+        rough = 0.62 - inner * 0.14;
+      } else {
+        const shade = leafL || leafR ? 0.88 + meso * 0.2 : 0.95;
+        r = (58 + meso * 22) * shade;
+        g = (132 + meso * 32) * shade;
+        b = (42 + meso * 16) * shade;
+        h = 0.52;
+        rough = 0.6;
+      }
+      ao = 0.72 + 0.28 * v;
+      break;
+    }
+
+    case TILE_INDEX.CORNFLOWER: {
+      // Slender silvery-green stem + narrow lance leaves + crisp fringed cobalt-blue florets + violet center
+      const stemX = 0.5 + Math.sin(v * 4.5 + 0.6) * 0.022;
+      const inStem = v < 0.68 && Math.abs(u - stemX) < 0.02;
+      const leafL =
+        v > 0.16 &&
+        v < 0.44 &&
+        Math.abs(u - (stemX - (v - 0.16) * 0.48)) < 0.026 * (1.0 - (v - 0.16) * 2.2);
+      const leafR =
+        v > 0.24 &&
+        v < 0.52 &&
+        Math.abs(u - (stemX + (v - 0.24) * 0.46)) < 0.026 * (1.0 - (v - 0.24) * 2.2);
+
+      const fx = u - (stemX + 0.01);
+      const fy = (v - 0.74) * 1.1;
+      const fDist = Math.hypot(fx, fy);
+      const fAng = Math.atan2(fy, fx);
+      const fringe = 0.045 * Math.cos(fAng * 7.0) + 0.022 * Math.cos(fAng * 21.0);
+      const petalR = 0.215 + fringe;
+      const inFlower = fDist < petalR && fDist > 0.012;
+      const core = fDist <= 0.065;
+
+      if (!inStem && !leafL && !leafR && !inFlower && !core) {
+        a = 0;
+        r = 56; g = 108; b = 228;
+        break;
+      }
+      if (core) {
+        r = 52 + micro * 24;
+        g = 46 + micro * 20;
+        b = 148 + micro * 38;
+        h = 0.88;
+        rough = 0.68;
+      } else if (inFlower) {
+        const edgeGlow = smoothstep(0.06, 0.22, fDist);
+        const ray = 0.84 + 0.16 * Math.sin(fAng * 7.0 + fDist * 26.0);
+        r = (44 + edgeGlow * 54) * ray;
+        g = (92 + edgeGlow * 68) * ray;
+        b = (214 + edgeGlow * 38) * ray;
+        h = 0.74 + edgeGlow * 0.18;
+        rough = 0.54;
+      } else {
+        r = 68 + meso * 22;
+        g = 128 + meso * 26;
+        b = 76 + meso * 18;
+        h = 0.54;
+        rough = 0.58;
+      }
+      ao = 0.74 + 0.26 * v;
+      break;
+    }
+
+    case TILE_INDEX.TULIP_ORANGE: {
+      // Broad upright curving leaves + cupped tangerine-coral tulip chalice with sunlit golden rim
+      const stemX = 0.5 + Math.sin(v * 3.2) * 0.014;
+      const inStem = v < 0.56 && Math.abs(u - stemX) < 0.026;
+      const leafL =
+        v > 0.02 &&
+        v < 0.48 &&
+        Math.abs(u - (stemX - 0.055 - Math.sin(v * 3.8) * 0.09)) < 0.044 * (1.0 - v * 1.15);
+      const leafR =
+        v > 0.02 &&
+        v < 0.44 &&
+        Math.abs(u - (stemX + 0.055 + Math.sin(v * 3.6) * 0.085)) < 0.042 * (1.0 - v * 1.2);
+
+      // Cupped tulip chalice between v=0.52 and v=0.90
+      const cupT = clamp((v - 0.52) / 0.36, 0, 1);
+      const cupHalfW = 0.06 + Math.sin(cupT * Math.PI * 0.72) * 0.135;
+      const crownNotch =
+        v > 0.78
+          ? Math.abs(Math.sin((u - 0.5) * 26.0)) * 0.055 + (v - 0.78) * 0.3
+          : 0;
+      const inCup = v >= 0.52 && v <= 0.89 && Math.abs(u - 0.5) < cupHalfW - crownNotch * 0.18;
+
+      if (!inStem && !leafL && !leafR && !inCup) {
+        a = 0;
+        r = 238; g = 110; b = 42;
+        break;
+      }
+      if (inCup) {
+        const lobe = Math.cos((u - 0.5) * 18.0) * 0.08;
+        const rimWarm = smoothstep(0.55, 0.87, v);
+        const baseDeep = smoothstep(0.64, 0.52, v);
+        r = clamp(222 + rimWarm * 30 - baseDeep * 38 + lobe * 40, 0, 255);
+        g = clamp(74 + rimWarm * 92 - baseDeep * 26 + lobe * 30, 0, 255);
+        b = clamp(24 + rimWarm * 34 - baseDeep * 10, 0, 255);
+        h = 0.75 + rimWarm * 0.18 + lobe * 0.15;
+        rough = 0.46; // Waxy tulip sheen
+      } else {
+        const ridge = leafL || leafR ? 0.92 + meso * 0.16 : 0.88;
+        r = (50 + meso * 18) * ridge;
+        g = (126 + meso * 28) * ridge;
+        b = (54 + meso * 16) * ridge;
+        h = 0.56;
+        rough = 0.52;
+      }
+      ao = 0.74 + 0.26 * v;
+      break;
+    }
+
+    case TILE_INDEX.DAISY: {
+      // Fresh green stem + 10 radiating white petals + textured golden-amber button center
+      const stemX = 0.5 + Math.sin(v * 4.2 + 1.2) * 0.02;
+      const inStem = v < 0.64 && Math.abs(u - stemX) < 0.022;
+      const leafL = v > 0.16 && v < 0.36 && Math.hypot((u - (stemX - 0.10)) * 1.1, (v - 0.25) * 2.0) < 0.085;
+      const leafR = v > 0.26 && v < 0.46 && Math.hypot((u - (stemX + 0.10)) * 1.1, (v - 0.35) * 2.0) < 0.085;
+
+      const fx = u - 0.5;
+      const fy = (v - 0.70) * 1.08;
+      const fDist = Math.hypot(fx, fy);
+      const fAng = Math.atan2(fy, fx);
+      const petalWave = Math.pow(Math.abs(Math.cos(fAng * 5.0)), 0.65);
+      const petalR = 0.12 + petalWave * 0.135;
+      const inPetals = fDist < petalR && fDist >= 0.065;
+      const inCenter = fDist < 0.072;
+
+      if (!inStem && !leafL && !leafR && !inPetals && !inCenter) {
+        a = 0;
+        r = 246; g = 244; b = 236;
+        break;
+      }
+      if (inCenter) {
+        const dome = smoothstep(0.072, 0.0, fDist);
+        r = 232 + dome * 22;
+        g = 172 + dome * 42 + micro * 16;
+        b = 26 + dome * 28;
+        h = 0.86 + dome * 0.12;
+        rough = 0.66;
+      } else if (inPetals) {
+        const tipBright = smoothstep(0.07, 0.24, fDist);
+        const crease = 0.92 + 0.08 * Math.cos(fAng * 10.0);
+        r = (232 + tipBright * 20) * crease;
+        g = (232 + tipBright * 19) * crease;
+        b = (224 + tipBright * 22) * crease;
+        h = 0.72 + tipBright * 0.16;
+        rough = 0.52;
+      } else {
+        r = 56 + meso * 20;
+        g = 128 + meso * 28;
+        b = 46 + meso * 14;
+        h = 0.54;
+        rough = 0.58;
+      }
+      ao = 0.75 + 0.25 * v;
+      break;
+    }
+
+    case TILE_INDEX.LAVENDER: {
+      // Silvery-sage basal tuft + 3 upright aromatic violet-purple flower spikes
+      const stalks: [number, number, number][] = [
+        [0.5, 0.89, 0.0],
+        [0.36, 0.79, -0.05],
+        [0.64, 0.81, 0.05],
+      ];
+      let hitStalk = false;
+      let hitBud = false;
+      let budShade = 0.9;
+      let budWarm = 0.0;
+
+      for (let i = 0; i < stalks.length; i++) {
+        const [sx, topV, tilt] = stalks[i];
+        const cx = sx + (v - 0.15) * tilt;
+        if (v < topV - 0.06 && Math.abs(u - cx) < 0.017) {
+          hitStalk = true;
+        }
+        // Tiered flower whorls along top half of each spike
+        if (v >= 0.44 && v <= topV) {
+          const tierPos = (v - 0.44) * 28.0 + i * 1.4;
+          const whorl = Math.sin(tierPos * Math.PI);
+          const taper = smoothstep(topV + 0.02, topV - 0.12, v);
+          const dx = Math.abs(u - cx);
+          const budW = (0.036 + Math.max(0, whorl) * 0.028) * (0.55 + 0.45 * taper);
+          if (dx < budW && whorl > -0.35) {
+            hitBud = true;
+            budShade = 0.82 + 0.22 * (1.0 - dx / Math.max(0.01, budW));
+            budWarm = smoothstep(0.45, topV, v);
+          }
+        }
+      }
+      // Silvery-sage narrow basal leaves
+      const sageLeaf =
+        v < 0.34 &&
+        (Math.abs(u - (0.5 - v * 0.42)) < 0.022 ||
+          Math.abs(u - (0.5 + v * 0.42)) < 0.022 ||
+          Math.abs(u - 0.5) < 0.024);
+
+      if (!hitBud && !hitStalk && !sageLeaf) {
+        a = 0;
+        r = 148; g = 98; b = 212;
+        break;
+      }
+      if (hitBud) {
+        r = (132 + budWarm * 42) * budShade;
+        g = (82 + budWarm * 36) * budShade;
+        b = (204 + budWarm * 38) * budShade;
+        h = 0.78 + budWarm * 0.14;
+        rough = 0.6;
+      } else {
+        r = 92 + meso * 18;
+        g = 126 + meso * 22;
+        b = 88 + meso * 16;
+        h = 0.52;
+        rough = 0.65;
+      }
+      ao = 0.72 + 0.28 * v;
+      break;
+    }
+
+    case TILE_INDEX.BLUEBELL: {
+      // Arching woodland stem + curving base blades + 3 nodding periwinkle-violet bell blossoms
+      const archCurve = v < 0.75 ? Math.sin(v * 3.1) * 0.07 : 0.07 + (v - 0.75) * 0.25;
+      const stemX = 0.42 + archCurve;
+      const inStem = v < 0.84 && Math.abs(u - stemX) < 0.019;
+      const leafL = v > 0.03 && v < 0.36 && Math.abs(u - (0.42 - v * 0.45)) < 0.03 * (1.0 - v * 1.4);
+      const leafR = v > 0.03 && v < 0.30 && Math.abs(u - (0.46 + v * 0.42)) < 0.028 * (1.0 - v * 1.5);
+
+      const bells: [number, number, number][] = [
+        [0.56, 0.68, 0.078],
+        [0.64, 0.52, 0.072],
+        [0.44, 0.56, 0.068],
+      ];
+      let inBell = false;
+      let bellRim = 0;
+      let bellShade = 1.0;
+
+      for (const [bx, by, sz] of bells) {
+        const relY = by - v; // positive downward from bell crown
+        if (relY >= -sz * 0.35 && relY <= sz * 1.25) {
+          const t = clamp((relY + sz * 0.35) / (sz * 1.6), 0, 1);
+          const halfW = sz * (0.42 + t * 0.68) + (t > 0.75 ? Math.sin((u - bx) * 58) * 0.012 : 0);
+          const dx = Math.abs(u - bx);
+          if (dx < halfW) {
+            inBell = true;
+            bellRim = smoothstep(0.68, 1.0, t);
+            bellShade = 0.85 + 0.18 * (1.0 - dx / Math.max(0.01, halfW));
+          }
+        }
+      }
+
+      if (!inBell && !inStem && !leafL && !leafR) {
+        a = 0;
+        r = 96; g = 114; b = 232;
+        break;
+      }
+      if (inBell) {
+        r = (88 + bellRim * 58) * bellShade;
+        g = (106 + bellRim * 64) * bellShade;
+        b = (224 + bellRim * 26) * bellShade;
+        h = 0.76 + (1.0 - bellRim) * 0.16;
+        rough = 0.48;
+      } else {
+        r = 46 + meso * 18;
+        g = 122 + meso * 26;
+        b = 54 + meso * 16;
+        h = 0.52;
+        rough = 0.56;
+      }
+      ao = 0.72 + 0.28 * v;
       break;
     }
 
@@ -925,6 +1235,127 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       }
       break;
     }
+
+    case TILE_INDEX.CACTUS_SIDE: {
+      // 4 bold vertical succulent ribs + deep shaded grooves + high-contrast ivory spines
+      const ribPhase = u * 4.0;
+      const ribIdx = Math.floor(ribPhase);
+      const ribFrac = ribPhase - ribIdx; // 0..1 across one rib
+      const ribWave = Math.cos((ribFrac - 0.5) * Math.PI * 2.0); // +1 crest, -1 groove
+      const ribHeight = Math.pow(0.5 + 0.5 * ribWave, 0.72);
+      const inGroove = ribFrac < 0.11 || ribFrac > 0.89;
+      const skinSpeck = speckle(u, v, 24, 0.72, 6401);
+      const horizBand = 0.5 + 0.5 * Math.sin(v * Math.PI * 8.0 + meso * 1.2);
+
+      const cactusCol = gradientRamp(ribHeight * 0.72 + meso * 0.16 + horizBand * 0.12, [
+        [0.0, [24, 68, 26]],
+        [0.35, [46, 108, 40]],
+        [0.72, [76, 152, 58]],
+        [1.0, [112, 186, 78]],
+      ]);
+      const grooveMul = inGroove ? 0.64 : 1.0;
+      r = (cactusCol[0] + skinSpeck * 18 + (grain - 0.5) * 10) * grooveMul;
+      g = (cactusCol[1] + skinSpeck * 22 + (grain - 0.5) * 10) * grooveMul;
+      b = (cactusCol[2] + skinSpeck * 10 + (grain - 0.5) * 8) * grooveMul;
+      h = inGroove ? 0.16 : 0.34 + ribHeight * 0.48 + micro * 0.08;
+      ao = bevAO * (inGroove ? 0.52 : 0.68 + 0.32 * ribHeight);
+      rough = clamp(0.66 - ribHeight * 0.22 + (inGroove ? 0.18 : 0), 0.36, 0.92);
+
+      // Bold staggered ivory spine clusters along rib crests (clearly visible at 16x16 and 64x64)
+      const spineRows = 3.0;
+      const vShift = (ribIdx % 2) * 0.38;
+      const rowPhase = (v * spineRows + vShift) % 1.0;
+      const du = (ribFrac - 0.5) * 0.25; // UV units in u
+      const dv = (rowPhase - 0.5) / spineRows; // UV units in v
+      const dAreole = Math.hypot(du, dv);
+      const crossDiagA = Math.abs(du - dv) < 0.017 && dAreole < 0.068;
+      const crossDiagB = Math.abs(du + dv) < 0.017 && dAreole < 0.068;
+      const crossHoriz = Math.abs(dv) < 0.015 && Math.abs(du) < 0.072;
+
+      if (dAreole < 0.024) {
+        // Dark contrasting felt areole knot anchoring each spine cluster
+        r = 52; g = 46; b = 30;
+        h = 0.88;
+        rough = 0.86;
+        ao = 0.72;
+      } else if (crossDiagA || crossDiagB || crossHoriz) {
+        // Bright cream-ivory thorn needles
+        const tip = smoothstep(0.02, 0.07, dAreole);
+        r = 236 + tip * 19;
+        g = 228 + tip * 22;
+        b = 186 + tip * 32;
+        h = 0.98;
+        rough = 0.38;
+        ao = 1.0;
+      }
+      break;
+    }
+
+    case TILE_INDEX.CACTUS_TOP: {
+      // Top-down 8-rib star crown with wooly golden-tan apex & crisp radiating spines
+      const dx = u - 0.5;
+      const dy = v - 0.5;
+      const dist = Math.hypot(dx, dy);
+      const ang = Math.atan2(dy, dx);
+      const ribStar = 0.5 + 0.5 * Math.cos(ang * 8.0);
+      const ring = 0.5 + 0.5 * Math.sin(dist * 32.0);
+      const rimEdge = smoothstep(0.42, 0.49, Math.max(Math.abs(dx), Math.abs(dy)));
+
+      if (dist < 0.13) {
+        // Wooly golden-beige apex tuft
+        r = 178 + micro * 34;
+        g = 158 + micro * 28;
+        b = 104 + micro * 22;
+        h = 0.80 + micro * 0.14;
+        rough = 0.84;
+        ao = 0.88;
+      } else {
+        const crownCol = gradientRamp(ribStar * 0.68 + ring * 0.18 + meso * 0.14, [
+          [0.0, [28, 76, 30]],
+          [0.5, [62, 136, 50]],
+          [1.0, [108, 184, 78]],
+        ]);
+        r = crownCol[0] * (1.0 - rimEdge * 0.28);
+        g = crownCol[1] * (1.0 - rimEdge * 0.24);
+        b = crownCol[2] * (1.0 - rimEdge * 0.28);
+        h = 0.34 + ribStar * 0.46 + ring * 0.12 - rimEdge * 0.18;
+        rough = clamp(0.66 - ribStar * 0.22, 0.38, 0.88);
+        ao = bevAO * (0.68 + 0.32 * ribStar);
+
+        const onCrest = Math.abs(Math.sin(ang * 4.0)) < 0.16;
+        const spineBand = onCrest && ((dist > 0.18 && dist < 0.28) || (dist > 0.34 && dist < 0.44));
+        if (spineBand) {
+          r = 238; g = 228; b = 188;
+          h = 0.96;
+          rough = 0.42;
+          ao = 1.0;
+        }
+      }
+      break;
+    }
+
+    case TILE_INDEX.SNOW: {
+      // Crisp powdery crystalline snow with wind-sculpted drift ripples & glittering ice facets
+      const driftWarp = fbm2D(u * 4, v * 4, 2, 2.0, 0.5, 711, 4) * 0.18;
+      const drifts = directionalStreaks((u + driftWarp) % 1, v, 0.22, 6, 12, 733, 6);
+      const powder = fbm2D(u * 18, v * 18, 3, 2.1, 0.52, 743, 18);
+      const sparkle = speckle(u, v, 36, 0.84, 761);
+      const val = clamp(drifts * 0.42 + powder * 0.43 + micro * 0.15, 0, 1);
+
+      const snowCol = gradientRamp(val, [
+        [0.0, [196, 218, 242]],
+        [0.36, [224, 238, 252]],
+        [0.74, [244, 249, 255]],
+        [1.0, [254, 255, 255]],
+      ]);
+      r = snowCol[0] + sparkle * 10;
+      g = snowCol[1] + sparkle * 8;
+      b = snowCol[2] + sparkle * 4;
+      h = 0.36 + drifts * 0.32 + powder * 0.20 + sparkle * 0.12;
+      rough = sparkle > 0.35 ? 0.16 : clamp(0.76 - drifts * 0.22 + (grain - 0.5) * 0.08, 0.42, 0.88);
+      ao = clamp(0.80 + val * 0.20, 0.74, 1.0) * (0.88 + 0.12 * bevAO);
+      break;
+    }
   }
 
   return {
@@ -941,7 +1372,7 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
 
 export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBRAtlasSet {
   const pad = 4;
-  const gridCols = 6;
+  const gridCols = 7;
   const slotSize = tileSize + pad * 2;
   const atlasPx = gridCols * slotSize;
   const ss = tileSize <= 64 ? 4 : 2; // 4x4 supersampling up to 64x64, 2x2 for 128x128 (256x256 effective)
@@ -965,7 +1396,7 @@ export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBR
   const imgO = ctxO.createImageData(atlasPx, atlasPx);
   const imgH = ctxH.createImageData(atlasPx, atlasPx);
 
-  const numTiles = 28;
+  const numTiles = 37;
   const tileAvgColors: THREE.Color[] = [];
   const heightBuf = new Float32Array(tileSize * tileSize);
 
@@ -1285,6 +1716,185 @@ export function generateParticleSprite(): THREE.CanvasTexture {
   }
   ctx.putImageData(img, 0, 0);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Tapered motion-blurred vertical rain streak texture (bright lower droplet head fading upward)
+export function generateRainStreakTexture(): THREE.CanvasTexture {
+  const w = 32;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(w, h);
+
+  for (let y = 0; y < h; y++) {
+    // vy = 0 at top of canvas (trail tail), 1 at bottom of canvas (bright droplet tip)
+    const vy = (y + 0.5) / h;
+    // Asymmetric longitudinal falloff: soft upper motion tail, crisp bright leading droplet
+    const headProfile = smoothstep(0.04, 0.86, vy) * (1.0 - smoothstep(0.89, 1.0, vy));
+    const coreBoost = Math.exp(-Math.pow((vy - 0.85) / 0.13, 2));
+    const widthScale = 0.48 + 0.52 * smoothstep(0.08, 0.88, vy);
+
+    for (let x = 0; x < w; x++) {
+      const dx = Math.abs((x + 0.5) / w - 0.5) * 2.0;
+      const radial = Math.exp(-Math.pow(dx / (0.44 * widthScale), 2.0));
+      const alpha = clamp((headProfile * 0.8 + coreBoost * 0.65) * radial, 0, 1);
+      const idx = (y * w + x) * 4;
+      // Bright cool-white core with crisp ice-blue trail edges
+      const tint = clamp(coreBoost * radial, 0, 1);
+      img.data[idx] = Math.round(218 + tint * 37);
+      img.data[idx + 1] = Math.round(238 + tint * 17);
+      img.data[idx + 2] = 255;
+      img.data[idx + 3] = Math.round(alpha * 255);
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// 2x2 Crystalline Snowflake Sprite Sheet (Dendritic Star, Hexagonal Plate, Fluffy Cluster, Micro-Flurry)
+export function generateSnowflakeTexture(): THREE.CanvasTexture {
+  const cell = 128;
+  const size = cell * 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const drawGlow = (cx: number, cy: number, radius: number, peakAlpha: number) => {
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    grad.addColorStop(0, `rgba(255, 255, 255, ${peakAlpha})`);
+    grad.addColorStop(0.45, `rgba(222, 240, 255, ${peakAlpha * 0.58})`);
+    grad.addColorStop(1, 'rgba(195, 224, 255, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  // Tile 0 (top-left): Crisp 6-fold dendritic star crystal with subtle cool ice aura
+  {
+    const cx = cell * 0.5;
+    const cy = cell * 0.5;
+    drawGlow(cx, cy, 52, 0.52);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.98)';
+    ctx.lineCap = 'round';
+    for (let k = 0; k < 6; k++) {
+      ctx.save();
+      ctx.rotate((k * Math.PI) / 3);
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -50);
+      ctx.stroke();
+
+      for (const [yOff, len, lw] of [
+        [-16, 14, 3.8],
+        [-30, 17, 3.4],
+        [-42, 10, 2.8],
+      ]) {
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(0, yOff);
+        ctx.lineTo(-len * 0.72, yOff - len * 0.68);
+        ctx.moveTo(0, yOff);
+        ctx.lineTo(len * 0.72, yOff - len * 0.68);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+    drawGlow(cx, cy, 18, 0.96);
+  }
+
+  // Tile 1 (top-right): Hexagonal stellar plate crystal
+  {
+    const cx = cell * 1.5;
+    const cy = cell * 0.5;
+    drawGlow(cx, cy, 50, 0.58);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = 'rgba(250, 253, 255, 0.96)';
+    ctx.fillStyle = 'rgba(225, 240, 255, 0.65)';
+    ctx.lineWidth = 4.6;
+    ctx.beginPath();
+    for (let k = 0; k < 6; k++) {
+      const a = (k * Math.PI) / 3;
+      const px = Math.cos(a) * 38;
+      const py = Math.sin(a) * 38;
+      if (k === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.lineWidth = 3.6;
+    for (let k = 0; k < 6; k++) {
+      const a = (k * Math.PI) / 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a) * 48, Math.sin(a) * 48);
+      ctx.stroke();
+    }
+    ctx.restore();
+    drawGlow(cx, cy, 22, 0.95);
+  }
+
+  // Tile 2 (bottom-left): Soft fluffy powder snow cluster
+  {
+    const cx = cell * 0.5;
+    const cy = cell * 1.5;
+    drawGlow(cx, cy, 50, 0.92);
+    drawGlow(cx - 14, cy - 10, 32, 0.8);
+    drawGlow(cx + 15, cy - 6, 30, 0.78);
+    drawGlow(cx - 6, cy + 15, 32, 0.78);
+    drawGlow(cx + 11, cy + 12, 28, 0.72);
+  }
+
+  // Tile 3 (bottom-right): Bright 6-point micro-flurry sparkle
+  {
+    const cx = cell * 1.5;
+    const cy = cell * 1.5;
+    drawGlow(cx, cy, 44, 0.8);
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.98)';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 5.6;
+    for (let k = 0; k < 3; k++) {
+      ctx.save();
+      ctx.rotate((k * Math.PI) / 3);
+      ctx.beginPath();
+      ctx.moveTo(0, -38);
+      ctx.lineTo(0, 38);
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+    drawGlow(cx, cy, 20, 0.98);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
   tex.needsUpdate = true;
   return tex;
 }

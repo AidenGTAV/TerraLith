@@ -52,10 +52,13 @@ export interface SaveGameData {
     transition: number;
     wetness: number;
     snowAmount: number;
+    intensity?: number;
+    nextIntensity?: number;
   };
   settings: GameSettings;
   // Only edited block diffs: [chunkKey, [[localIndex, blockId], ...]]
   chunkDiffs: Array<[string, Array<[number, number]>]>;
+  snowLayers?: Array<[string, number]>;
   furnaces?: Record<string, FurnaceState>;
   chests?: Record<string, SlotArray>;
   playerProfile: PlayerProfileStats;

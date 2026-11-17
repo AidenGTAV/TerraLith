@@ -175,9 +175,217 @@ test('Underwater seagrass and corals are water-logged plants with valid drops, f
   }
   assert.ok(WATER_LEVEL > 10);
   assert.ok(AI_CONFIG.maxDolphins >= 4);
+  assert.ok(AI_CONFIG.maxTurtles >= 8);
   assert.ok(getMeleeDamage('sword', 'fish') >= 7);
   assert.ok(getMeleeDamage('sword', 'dolphin') >= 7);
+  assert.ok(getMeleeDamage('sword', 'turtle') >= 7);
 });
 
+test('selectBeachTurtleSpawn chooses coastal sand near water and rejects inland or deep water', async () => {
+  const { WATER_LEVEL } = await import('./constants');
+  const { selectBeachTurtleSpawn, findNearestWaterCell } = await import('./turtle');
 
+  // x < 0: ocean water up to WATER_LEVEL; x >= 0 && x < 10: sandy beach at WATER_LEVEL+1; x >= 10: grassy hill
+  const coastalWorld = {
+    getBlock(wx: number, wy: number, _wz: number): number {
+      const bx = Math.floor(wx);
+      const by = Math.floor(wy);
+      if (bx < 0) {
+        if (by <= WATER_LEVEL - 3) return BLOCK_IDS.SAND;
+        if (by <= WATER_LEVEL) return BLOCK_IDS.WATER;
+        return BLOCK_IDS.AIR;
+      }
+      if (bx < 15) {
+        if (by <= WATER_LEVEL) return BLOCK_IDS.SAND;
+        return BLOCK_IDS.AIR;
+      }
+      if (by <= WATER_LEVEL + 2) return BLOCK_IDS.GRASS_BLOCK;
+      return BLOCK_IDS.AIR;
+    },
+    isSolid(wx: number, wy: number, wz: number): boolean {
+      const b = this.getBlock(wx, wy, wz);
+      return b !== BLOCK_IDS.AIR && b !== BLOCK_IDS.WATER;
+    },
+    isWater(wx: number, wy: number, wz: number): boolean {
+      return this.getBlock(wx, wy, wz) === BLOCK_IDS.WATER;
+    },
+    getSurfaceY(wx: number, _wz: number): number {
+      const bx = Math.floor(wx);
+      if (bx < 0) return WATER_LEVEL - 2;
+      if (bx < 15) return WATER_LEVEL + 1;
+      return WATER_LEVEL + 3;
+    },
+  };
 
+  // Coastal sand near x=3 should be valid
+  const validBeach = selectBeachTurtleSpawn(coastalWorld, 3.5, 0.5, WATER_LEVEL);
+  assert.ok(validBeach !== null, 'Expected coastal sand tile near water to be valid for sea turtle spawn');
+  assert.equal(validBeach.y, WATER_LEVEL + 1);
+
+  // Inland sand far from water (x=12) should be rejected
+  assert.equal(selectBeachTurtleSpawn(coastalWorld, 12.5, 0.5, WATER_LEVEL), null);
+  // Grass hill (x=18) should be rejected
+  assert.equal(selectBeachTurtleSpawn(coastalWorld, 18.5, 0.5, WATER_LEVEL), null);
+  // Underwater ocean floor (x=-4) should be rejected
+  assert.equal(selectBeachTurtleSpawn(coastalWorld, -4.5, 0.5, WATER_LEVEL), null);
+
+  // Hatchling sea-finding helper locates closest ocean cell x=-1
+  const nearestWater = findNearestWaterCell(coastalWorld, 3.5, 0.5, WATER_LEVEL, 12);
+  assert.ok(nearestWater !== null);
+  assert.ok(nearestWater.x < 0, `Expected water target in ocean (x < 0), got x=${nearestWater.x}`);
+});
+
+test('Sea turtle lifecycle: adult lays eggs on beach, hatchling swims to sea, matures, and returns to natal beach', async () => {
+  const {
+    createAdultTurtleState,
+    createHatchlingTurtleState,
+    stepTurtleLifecycle,
+  } = await import('./turtle');
+
+  const homeBeach = { x: 4.5, y: 30, z: 0.5 };
+
+  // 1. Adult on beach sand digs nest & lays eggs, then heads to water
+  let adult = createAdultTurtleState(homeBeach, true, 55);
+  let laidEggs = false;
+  for (let i = 0; i < 30; i++) {
+    const res = stepTurtleLifecycle(adult, {
+      dt: 0.5,
+      pos: homeBeach,
+      inWater: false,
+      onSand: true,
+      swimDurationSec: 12,
+      eggCooldownSec: 55,
+      hatchlingGrowthSec: 10,
+    });
+    adult = res.state;
+    if (res.layNestHere) {
+      laidEggs = true;
+      break;
+    }
+  }
+  assert.equal(laidEggs, true, 'Adult turtle on beach sand should dig nest and lay eggs');
+  assert.equal(adult.phase, 'sea_find', 'After laying eggs, adult heads back to the ocean');
+
+  // 2. Newly hatched baby turtle starts in sea_find on natal beach
+  let baby = createHatchlingTurtleState(homeBeach);
+  assert.equal(baby.isBaby, true);
+  assert.equal(baby.phase, 'sea_find');
+  assert.equal(baby.growthProgress, 0);
+
+  // Crawl across beach -> reaches water -> enters ocean_swim
+  const waterStep = stepTurtleLifecycle(baby, {
+    dt: 0.5,
+    pos: { x: -1.5, y: 29, z: 0.5 },
+    inWater: true,
+    onSand: false,
+    swimDurationSec: 10,
+    eggCooldownSec: 55,
+    hatchlingGrowthSec: 8,
+  });
+  baby = waterStep.state;
+  assert.equal(baby.phase, 'ocean_swim', 'Baby turtle entering water should start swimming in the ocean');
+
+  // 3. Swim in ocean until grown and ready to return home
+  for (let i = 0; i < 30; i++) {
+    const res = stepTurtleLifecycle(baby, {
+      dt: 0.5,
+      pos: { x: -12.5, y: 28.5, z: 4.5 },
+      inWater: true,
+      onSand: false,
+      swimDurationSec: 10,
+      eggCooldownSec: 55,
+      hatchlingGrowthSec: 8,
+    });
+    baby = res.state;
+    if (baby.phase === 'return_home') break;
+  }
+  assert.equal(baby.phase, 'return_home', 'Grown turtle in ocean must initiate natal homing back to its birth beach');
+  assert.equal(baby.isBaby, false, 'Turtle should have matured during ocean swim');
+
+  // 4. Arrives back at homeBeachPos on dry sand -> settles into beach_bask
+  const arriveRes = stepTurtleLifecycle(baby, {
+    dt: 0.5,
+    pos: { x: 4.2, y: 30, z: 0.8 },
+    inWater: false,
+    onSand: true,
+    swimDurationSec: 10,
+    eggCooldownSec: 55,
+    hatchlingGrowthSec: 8,
+  });
+  baby = arriveRes.state;
+  assert.equal(baby.phase, 'beach_bask', 'Returned turtle reaching natal sand beach should bask ashore');
+});
+
+test('selectBirdSpawnPosition matches coastal seagull and land songbird habitats', async () => {
+  const { WATER_LEVEL, AI_CONFIG } = await import('./constants');
+  const { getMeleeDamage } = await import('./rules');
+  const { selectBirdSpawnPosition } = await import('./birds');
+
+  // x < 0: ocean water; 0 <= x < 6: sandy coast; x >= 6: inland dry meadow/hill
+  const world = {
+    isWater(wx: number, wy: number, _wz: number): boolean {
+      return Math.floor(wx) < 0 && Math.floor(wy) <= WATER_LEVEL;
+    },
+    isSolid(wx: number, wy: number, _wz: number): boolean {
+      const sy = this.getSurfaceY(wx, _wz);
+      return Math.floor(wy) < sy && !this.isWater(wx, wy, _wz);
+    },
+    getSurfaceY(wx: number, _wz: number): number {
+      const bx = Math.floor(wx);
+      if (bx < 0) return WATER_LEVEL - 3;
+      if (bx < 6) return WATER_LEVEL + 1;
+      return WATER_LEVEL + 6;
+    },
+  };
+
+  // Seagull spawns over water & near coast, rejects deep inland meadow (x=15)
+  const gullOverSea = selectBirdSpawnPosition(world, -8.5, 0.5, WATER_LEVEL, 'seagull', 0.5);
+  assert.ok(gullOverSea !== null && gullOverSea.y > WATER_LEVEL + 5);
+  const gullOnCoast = selectBirdSpawnPosition(world, 2.5, 0.5, WATER_LEVEL, 'seagull', 0.5);
+  assert.ok(gullOnCoast !== null);
+  assert.equal(selectBirdSpawnPosition(world, 15.5, 0.5, WATER_LEVEL, 'seagull', 0.5), null);
+
+  // Songbird spawns over dry land, rejects open ocean water (x=-8)
+  assert.equal(selectBirdSpawnPosition(world, -8.5, 0.5, WATER_LEVEL, 'songbird', 0.5), null);
+  const songbirdOnLand = selectBirdSpawnPosition(world, 15.5, 0.5, WATER_LEVEL, 'songbird', 0.5);
+  assert.ok(songbirdOnLand !== null && songbirdOnLand.y > WATER_LEVEL + 10);
+
+  assert.ok(AI_CONFIG.maxBirds >= 8);
+  assert.ok(getMeleeDamage('sword', 'bird') >= 7);
+});
+
+test('stepBirdFlight simulates seagull soaring/gliding and songbird bounding flight with water avoidance', async () => {
+  const { createBirdFlightState, stepBirdFlight } = await import('./birds');
+
+  // Seagull alternates soar -> flap -> glide smoothly and banks away from steep inland cliffs
+  let gull = createBirdFlightState('seagull', 0.4);
+  const seenPhases = new Set<string>([gull.phase]);
+  for (let i = 0; i < 30; i++) {
+    const out = stepBirdFlight(gull, {
+      dt: 0.45,
+      posY: 31,
+      groundY: 19,
+      waterLevel: 22,
+      inWaterCol: true,
+      aheadGroundY: 19,
+      aheadIsWater: true,
+    });
+    gull = out.state;
+    seenPhases.add(gull.phase);
+    assert.ok(out.desiredSpeed > 4.0);
+  }
+  assert.ok(seenPhases.has('soar') && seenPhases.has('flap') && seenPhases.has('glide'));
+
+  // Songbird flying over land approaching open ocean turns sharply back toward land
+  const songbird = createBirdFlightState('songbird', 1.2);
+  const waterAvoid = stepBirdFlight(songbird, {
+    dt: 0.1,
+    posY: 30,
+    groundY: 25,
+    waterLevel: 22,
+    inWaterCol: false,
+    aheadGroundY: 18,
+    aheadIsWater: true,
+  });
+  assert.ok(Math.abs(waterAvoid.yawTurnRate) >= 2.0, 'Songbird should turn sharply away from open ocean');
+});

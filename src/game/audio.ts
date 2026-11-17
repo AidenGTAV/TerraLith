@@ -3,8 +3,9 @@
 // ============================================================================
 
 import * as THREE from 'three';
+import { computeWaveEnvelope, type AmbienceMix } from './ambience';
 import { type MaterialClass } from './constants';
-import { type AnimalSpecies } from './models';
+import { type AnimalSpecies, type BirdSpecies } from './models';
 
 export class ProceduralAudioEngine {
   private ctx: AudioContext | null = null;
@@ -26,6 +27,41 @@ export class ProceduralAudioEngine {
   private waterSubGain: GainNode | null = null;
   private waterFlowFilter: BiquadFilterNode | null = null;
   private waterFlowGain: GainNode | null = null;
+
+  // Dynamic Biome & Ecology Ambience Bus + Beds
+  private biomeBus: GainNode | null = null;
+  private biomeLowpass: BiquadFilterNode | null = null;
+  private oceanSwellFilter: BiquadFilterNode | null = null;
+  private oceanSwellGain: GainNode | null = null;
+  private oceanSwellPanner: StereoPannerNode | null = null;
+  private oceanCrashFilter: BiquadFilterNode | null = null;
+  private oceanCrashGain: GainNode | null = null;
+  private oceanCrashPanner: StereoPannerNode | null = null;
+  private oceanFoamFilter: BiquadFilterNode | null = null;
+  private oceanFoamGain: GainNode | null = null;
+  private oceanFoamPanner: StereoPannerNode | null = null;
+  private lakeLapFilter: BiquadFilterNode | null = null;
+  private lakeLapGain: GainNode | null = null;
+  private forestCanopyLowFilter: BiquadFilterNode | null = null;
+  private forestCanopyLowGain: GainNode | null = null;
+  private forestCanopyHighFilter: BiquadFilterNode | null = null;
+  private forestCanopyHighGain: GainNode | null = null;
+  private plainsBreezeFilter: BiquadFilterNode | null = null;
+  private plainsBreezeGain: GainNode | null = null;
+  private desertHollowFilter: BiquadFilterNode | null = null;
+  private desertHollowGain: GainNode | null = null;
+  private desertSandFilter: BiquadFilterNode | null = null;
+  private desertSandGain: GainNode | null = null;
+
+  // Bio-acoustic event scheduling cooldowns (seconds)
+  private birdCooldown = 1.1;
+  private woodpeckerCooldown = 8.0;
+  private seagullCooldown = 3.2;
+  private cricketCooldown = 0.6;
+  private cricketFarCooldown = 1.1;
+  private owlCooldown = 7.5;
+  private frogCooldown = 2.5;
+  private lastAmbienceMix: AmbienceMix | null = null;
 
   private noiseBuffer: AudioBuffer | null = null;
   private pinkNoiseBuffer: AudioBuffer | null = null;
@@ -175,7 +211,7 @@ export class ProceduralAudioEngine {
   private buildNoiseBuffers(): void {
     if (!this.ctx) return;
     const sr = this.ctx.sampleRate;
-    const len = sr * 2;
+    const len = sr * 4;
 
     // White noise
     const white = this.ctx.createBuffer(1, len, sr);
@@ -249,7 +285,10 @@ export class ProceduralAudioEngine {
       type: BiquadFilterType,
       freq: number,
       q: number,
-      initGain: number
+      initGain: number,
+      targetNode: AudioNode = this.dryBus!,
+      startOffset = 0,
+      withPanner = false
     ) => {
       const src = this.ctx!.createBufferSource();
       src.buffer = buffer;
@@ -262,34 +301,103 @@ export class ProceduralAudioEngine {
       gain.gain.value = initGain;
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(this.dryBus!);
-      src.start();
-      return { filter, gain };
+      let panner: StereoPannerNode | null = null;
+      if (withPanner && typeof this.ctx!.createStereoPanner === 'function') {
+        panner = this.ctx!.createStereoPanner();
+        gain.connect(panner);
+        panner.connect(targetNode);
+      } else {
+        gain.connect(targetNode);
+      }
+      src.start(0, startOffset % Math.max(0.1, buffer.duration - 0.05));
+      return { filter, gain, panner };
     };
 
-    const windLow = makeLoop(this.brownNoiseBuffer, 'bandpass', 200, 1.1, 0.02);
+    const windLow = makeLoop(this.brownNoiseBuffer, 'bandpass', 200, 1.1, 0.02, this.dryBus, 0.0);
     this.windLowFilter = windLow.filter;
     this.windLowGain = windLow.gain;
 
-    const windWhistle = makeLoop(this.pinkNoiseBuffer, 'bandpass', 640, 3.8, 0.0);
+    const windWhistle = makeLoop(this.pinkNoiseBuffer, 'bandpass', 640, 3.8, 0.0, this.dryBus, 0.37);
     this.windWhistleFilter = windWhistle.filter;
     this.windWhistleGain = windWhistle.gain;
 
-    const rainBody = makeLoop(this.pinkNoiseBuffer, 'lowpass', 820, 0.7, 0.0);
+    const rainBody = makeLoop(this.pinkNoiseBuffer, 'lowpass', 820, 0.7, 0.0, this.dryBus, 0.71);
     this.rainBodyFilter = rainBody.filter;
     this.rainBodyGain = rainBody.gain;
 
-    const rainPatter = makeLoop(this.noiseBuffer, 'bandpass', 2600, 0.9, 0.0);
+    const rainPatter = makeLoop(this.noiseBuffer, 'bandpass', 2600, 0.9, 0.0, this.dryBus, 0.19);
     this.rainPatterFilter = rainPatter.filter;
     this.rainPatterGain = rainPatter.gain;
 
-    const waterSub = makeLoop(this.brownNoiseBuffer, 'lowpass', 150, 0.9, 0.0);
+    const waterSub = makeLoop(this.brownNoiseBuffer, 'lowpass', 150, 0.9, 0.0, this.dryBus, 0.93);
     this.waterSubFilter = waterSub.filter;
     this.waterSubGain = waterSub.gain;
 
-    const waterFlow = makeLoop(this.pinkNoiseBuffer, 'bandpass', 320, 1.35, 0.0);
+    const waterFlow = makeLoop(this.pinkNoiseBuffer, 'bandpass', 320, 1.35, 0.0, this.dryBus, 1.29);
     this.waterFlowFilter = waterFlow.filter;
     this.waterFlowGain = waterFlow.gain;
+
+    // Biome Ambience Master Bus (filtered underwater, muted cleanly on pause)
+    this.biomeLowpass = this.ctx.createBiquadFilter();
+    this.biomeLowpass.type = 'lowpass';
+    this.biomeLowpass.frequency.value = 16000;
+    this.biomeLowpass.Q.value = 0.7;
+
+    this.biomeBus = this.ctx.createGain();
+    this.biomeBus.gain.value = 0.0;
+
+    this.biomeLowpass.connect(this.biomeBus);
+    this.biomeBus.connect(this.dryBus);
+    if (this.reverbNode) {
+      const biomeReverb = this.ctx.createGain();
+      biomeReverb.gain.value = 0.14;
+      this.biomeBus.connect(biomeReverb);
+      biomeReverb.connect(this.reverbNode);
+    }
+
+    // 1. Ocean Surf: 3-layer wave engine (deep swell, breaking wash, shore foam fizz)
+    const oceanSwell = makeLoop(this.brownNoiseBuffer, 'lowpass', 180, 0.85, 0.0, this.biomeLowpass, 0.43, true);
+    this.oceanSwellFilter = oceanSwell.filter;
+    this.oceanSwellGain = oceanSwell.gain;
+    this.oceanSwellPanner = oceanSwell.panner;
+
+    const oceanCrash = makeLoop(this.pinkNoiseBuffer, 'bandpass', 680, 0.85, 0.0, this.biomeLowpass, 1.07, true);
+    this.oceanCrashFilter = oceanCrash.filter;
+    this.oceanCrashGain = oceanCrash.gain;
+    this.oceanCrashPanner = oceanCrash.panner;
+
+    const oceanFoam = makeLoop(this.noiseBuffer, 'bandpass', 2800, 0.9, 0.0, this.biomeLowpass, 1.53, true);
+    this.oceanFoamFilter = oceanFoam.filter;
+    this.oceanFoamGain = oceanFoam.gain;
+    this.oceanFoamPanner = oceanFoam.panner;
+
+    // 2. Inland Lake / River Water Lapping
+    const lakeLap = makeLoop(this.pinkNoiseBuffer, 'bandpass', 580, 1.35, 0.0, this.biomeLowpass, 0.61);
+    this.lakeLapFilter = lakeLap.filter;
+    this.lakeLapGain = lakeLap.gain;
+
+    // 3. Forest Leaf Canopy Rustle (dual-band warm body + crisp upper leaf shimmer)
+    const forestLow = makeLoop(this.pinkNoiseBuffer, 'bandpass', 1250, 0.9, 0.0, this.biomeLowpass, 0.89);
+    this.forestCanopyLowFilter = forestLow.filter;
+    this.forestCanopyLowGain = forestLow.gain;
+
+    const forestHigh = makeLoop(this.noiseBuffer, 'bandpass', 3200, 1.25, 0.0, this.biomeLowpass, 1.41);
+    this.forestCanopyHighFilter = forestHigh.filter;
+    this.forestCanopyHighGain = forestHigh.gain;
+
+    // 4. Plains / Tall Grass Meadow Breeze
+    const plainsBreeze = makeLoop(this.pinkNoiseBuffer, 'bandpass', 640, 0.78, 0.0, this.biomeLowpass, 0.23);
+    this.plainsBreezeFilter = plainsBreeze.filter;
+    this.plainsBreezeGain = plainsBreeze.gain;
+
+    // 5. Desert Dry Hollow Wind + Drifting Sand Grain Hiss
+    const desertHollow = makeLoop(this.brownNoiseBuffer, 'bandpass', 340, 2.3, 0.0, this.biomeLowpass, 1.17);
+    this.desertHollowFilter = desertHollow.filter;
+    this.desertHollowGain = desertHollow.gain;
+
+    const desertSand = makeLoop(this.noiseBuffer, 'bandpass', 4400, 1.5, 0.0, this.biomeLowpass, 0.77);
+    this.desertSandFilter = desertSand.filter;
+    this.desertSandGain = desertSand.gain;
   }
 
   private getSpatialParams(pos?: THREE.Vector3, maxDist = 28): { gain: number; pan: number } {
@@ -645,6 +753,8 @@ export class ProceduralAudioEngine {
         ? 220 * progPitch
         : matClass === 'sand'
         ? 105
+        : matClass === 'snow'
+        ? 95
         : matClass === 'leaf' || matClass === 'plant'
         ? 290
         : 128 * progPitch;
@@ -660,7 +770,10 @@ export class ProceduralAudioEngine {
 
     // Layer 2: Surface texture burst (noise shaped per material)
     const src = this.ctx.createBufferSource();
-    src.buffer = matClass === 'sand' || matClass === 'dirt' || matClass === 'grass' ? this.pinkNoiseBuffer : this.noiseBuffer;
+    src.buffer =
+      matClass === 'sand' || matClass === 'dirt' || matClass === 'grass' || matClass === 'snow'
+        ? this.pinkNoiseBuffer
+        : this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     const g = this.ctx.createGain();
     const baseFreq =
@@ -670,12 +783,14 @@ export class ProceduralAudioEngine {
         ? 720
         : matClass === 'sand'
         ? 1250
+        : matClass === 'snow'
+        ? 2600
         : matClass === 'leaf' || matClass === 'plant'
         ? 2300
         : 540;
     filter.type = matClass === 'stone' ? 'highpass' : 'bandpass';
     filter.frequency.value = baseFreq * jitter * progPitch;
-    filter.Q.value = matClass === 'wood' ? 3.5 : matClass === 'sand' ? 1.1 : 1.8;
+    filter.Q.value = matClass === 'wood' ? 3.5 : matClass === 'sand' || matClass === 'snow' ? 1.0 : 1.8;
 
     const dur = isBreak ? 0.17 : 0.075;
     g.gain.setValueAtTime((isBreak ? 0.34 : 0.17) * sp.gain, now);
@@ -787,6 +902,11 @@ export class ProceduralAudioEngine {
         filter.frequency.value = (phase === 0 ? 780 : 1150) * jitter;
         filter.Q.value = 0.9;
         g.gain.setValueAtTime(phase === 0 ? 0.12 : 0.075, t);
+      } else if (matClass === 'snow') {
+        filter.type = 'bandpass';
+        filter.frequency.value = (phase === 0 ? 1750 : 2550) * jitter;
+        filter.Q.value = 0.85;
+        g.gain.setValueAtTime(phase === 0 ? 0.13 : 0.085, t);
       } else if (matClass === 'wood') {
         filter.type = 'bandpass';
         filter.frequency.value = (phase === 0 ? 340 : 520) * jitter;
@@ -1182,10 +1302,690 @@ export class ProceduralAudioEngine {
     }
   }
 
+  public playTurtleSound(pos: THREE.Vector3, kind: 'chirp' | 'dig' | 'hatch' = 'chirp'): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    const sp = this.getSpatialParams(pos, 26);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    if (kind === 'dig') {
+      // Soft sandy flipper-digging rustle
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.pinkNoiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1400, now);
+      bp.frequency.linearRampToValueAtTime(850, now + 0.16);
+      bp.Q.value = 1.6;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.08 * sp.gain, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+      src.connect(bp);
+      bp.connect(g);
+      this.routeSpatial(g, 1, sp.pan, 0.08);
+      src.start(now);
+      src.stop(now + 0.18);
+      return;
+    }
+
+    if (kind === 'hatch') {
+      // Delicate eggshell tap + tiny hatchling peep
+      const nSrc = this.ctx.createBufferSource();
+      nSrc.buffer = this.pinkNoiseBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 2100;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.09 * sp.gain, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      nSrc.connect(hp);
+      hp.connect(ng);
+      this.routeSpatial(ng, 1, sp.pan, 0.12);
+      nSrc.start(now);
+      nSrc.stop(now + 0.05);
+
+      const peep = this.ctx.createOscillator();
+      const pg = this.ctx.createGain();
+      peep.type = 'sine';
+      peep.frequency.setValueAtTime(860 + Math.random() * 160, now + 0.03);
+      peep.frequency.exponentialRampToValueAtTime(520, now + 0.13);
+      pg.gain.setValueAtTime(0.001, now + 0.03);
+      pg.gain.linearRampToValueAtTime(0.065 * sp.gain, now + 0.045);
+      pg.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      peep.connect(pg);
+      this.routeSpatial(pg, 1, sp.pan, 0.16);
+      peep.start(now + 0.03);
+      peep.stop(now + 0.15);
+      return;
+    }
+
+    // Gentle low turtle breath/chirp
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(210 + Math.random() * 35, now);
+    osc.frequency.exponentialRampToValueAtTime(145, now + 0.18);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.06 * sp.gain, now + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+    osc.connect(g);
+    this.routeSpatial(g, 1, sp.pan, 0.14);
+    osc.start(now);
+    osc.stop(now + 0.21);
+  }
+
+  public getLastAmbienceMix(): AmbienceMix | null {
+    return this.lastAmbienceMix;
+  }
+
+  public updateBiomeAmbience(dt: number, mix: AmbienceMix): void {
+    this.lastAmbienceMix = mix;
+    if (
+      !this.ctx ||
+      !this.biomeBus ||
+      !this.biomeLowpass ||
+      !this.oceanSwellGain ||
+      !this.oceanSwellFilter ||
+      !this.oceanCrashGain ||
+      !this.oceanCrashFilter ||
+      !this.oceanFoamGain ||
+      !this.oceanFoamFilter ||
+      !this.lakeLapGain ||
+      !this.lakeLapFilter ||
+      !this.forestCanopyLowGain ||
+      !this.forestCanopyLowFilter ||
+      !this.forestCanopyHighGain ||
+      !this.forestCanopyHighFilter ||
+      !this.plainsBreezeGain ||
+      !this.plainsBreezeFilter ||
+      !this.desertHollowGain ||
+      !this.desertHollowFilter ||
+      !this.desertSandGain ||
+      !this.desertSandFilter
+    ) {
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    const clampedDt = Math.min(Math.max(dt, 0), 0.1);
+
+    if (!mix.active || this.muted) {
+      this.biomeBus.gain.setTargetAtTime(0.0, now, 0.08);
+      return;
+    }
+
+    const uw = mix.underwaterFactor > 0.5;
+    this.biomeBus.gain.setTargetAtTime(uw ? 0.14 : 1.0, now, 0.16);
+    this.biomeLowpass.frequency.setTargetAtTime(uw ? 235 : 16000, now, 0.16);
+
+    // 1. Ocean Waves (Asymmetric breaking surf cycle)
+    const wave = computeWaveEnvelope(now);
+    const surf = mix.oceanSurf;
+    this.oceanSwellGain.gain.setTargetAtTime(surf * (0.045 + 0.085 * wave.swell), now, 0.18);
+    this.oceanSwellFilter.frequency.setTargetAtTime(115 + 195 * wave.swell, now, 0.18);
+    if (this.oceanSwellPanner) {
+      this.oceanSwellPanner.pan.setTargetAtTime(wave.pan * 0.55, now, 0.25);
+    }
+
+    this.oceanCrashGain.gain.setTargetAtTime(surf * (0.012 + 0.13 * wave.crash), now, 0.12);
+    this.oceanCrashFilter.frequency.setTargetAtTime(360 + 960 * wave.crash, now, 0.14);
+    if (this.oceanCrashPanner) {
+      this.oceanCrashPanner.pan.setTargetAtTime(wave.pan, now, 0.2);
+    }
+
+    this.oceanFoamGain.gain.setTargetAtTime(surf * 0.058 * wave.fizz, now, 0.12);
+    this.oceanFoamFilter.frequency.setTargetAtTime(2150 + 1450 * wave.fizz, now, 0.14);
+    if (this.oceanFoamPanner) {
+      this.oceanFoamPanner.pan.setTargetAtTime(-wave.pan * 0.45, now, 0.2);
+    }
+
+    // 2. Gentle Inland Lake / River Water Lapping
+    const ripple = 0.58 + 0.25 * Math.sin(now * 1.95) + 0.17 * Math.sin(now * 3.1 + 1.2);
+    this.lakeLapGain.gain.setTargetAtTime(mix.lakeLap * 0.048 * ripple, now, 0.16);
+    this.lakeLapFilter.frequency.setTargetAtTime(420 + 340 * ripple, now, 0.18);
+
+    // 3. Forest Leaf Canopy Rustle (multi-harmonic breeze swell)
+    const canopyGust = clamp01Range(0.54 + 0.28 * Math.sin(now * 0.63) + 0.18 * Math.sin(now * 1.41 + 0.9));
+    this.forestCanopyLowGain.gain.setTargetAtTime(mix.forestCanopy * 0.055 * canopyGust, now, 0.22);
+    this.forestCanopyLowFilter.frequency.setTargetAtTime(980 + 620 * canopyGust, now, 0.22);
+    this.forestCanopyHighGain.gain.setTargetAtTime(mix.forestCanopy * 0.026 * Math.pow(canopyGust, 1.3), now, 0.22);
+    this.forestCanopyHighFilter.frequency.setTargetAtTime(2800 + 1300 * canopyGust, now, 0.22);
+
+    // 4. Open Plains Tall-Grass Breeze
+    const plainsWave = clamp01Range(0.62 + 0.24 * Math.sin(now * 0.48 + 2.1) + 0.14 * Math.sin(now * 1.12));
+    this.plainsBreezeGain.gain.setTargetAtTime(mix.plainsBreeze * 0.036 * plainsWave, now, 0.25);
+    this.plainsBreezeFilter.frequency.setTargetAtTime(520 + 280 * plainsWave, now, 0.25);
+
+    // 5. Desert Hollow Canyon Wind & Drifting Sand Shimmer
+    const desertGust = clamp01Range(0.52 + 0.30 * Math.sin(now * 0.51 + 0.5) + 0.18 * Math.sin(now * 1.23 + 1.7));
+    this.desertHollowGain.gain.setTargetAtTime(mix.desertWind * 0.068 * desertGust, now, 0.22);
+    this.desertHollowFilter.frequency.setTargetAtTime(260 + 185 * desertGust, now, 0.22);
+    this.desertSandGain.gain.setTargetAtTime(mix.desertWind * 0.028 * Math.pow(desertGust, 1.6), now, 0.2);
+    this.desertSandFilter.frequency.setTargetAtTime(3850 + 1350 * desertGust, now, 0.2);
+
+    // 6. Bio-Acoustic Procedural Wildlife Events (suppressed when underwater)
+    if (uw) return;
+
+    // Songbirds (Forests & Plains by Dawn/Day)
+    if (mix.birdActivity > 0.05) {
+      this.birdCooldown -= clampedDt * (0.4 + mix.birdActivity * 1.45);
+      if (this.birdCooldown <= 0) {
+        this.birdCooldown = 1.6 + Math.random() * 2.8;
+        const pan = (Math.random() - 0.5) * 1.65;
+        const distAtten = 0.45 + Math.random() * 0.55;
+        const species = Math.floor(Math.random() * 4);
+        this.playBirdChirp(pan, distAtten * (0.55 + mix.birdActivity * 0.45), species);
+      }
+    }
+
+    // Forest Woodpecker Drumming
+    if (mix.woodpeckerActivity > 0.12) {
+      this.woodpeckerCooldown -= clampedDt * (0.4 + mix.woodpeckerActivity * 0.9);
+      if (this.woodpeckerCooldown <= 0) {
+        this.woodpeckerCooldown = 10.0 + Math.random() * 14.0;
+        const pan = (Math.random() < 0.5 ? -1 : 1) * (0.35 + Math.random() * 0.5);
+        this.playWoodpeckerTap(pan, 0.45 + Math.random() * 0.4);
+      }
+    }
+
+    // Coastal Seagulls
+    if (mix.seagullActivity > 0.08) {
+      this.seagullCooldown -= clampedDt * (0.45 + mix.seagullActivity * 1.15);
+      if (this.seagullCooldown <= 0) {
+        this.seagullCooldown = 5.0 + Math.random() * 8.0;
+        const pan = (Math.random() - 0.5) * 1.7;
+        this.playSeagullCall(pan, 0.4 + Math.random() * 0.5);
+      }
+    }
+
+    // Night Crickets (two spatial overlapping colonies)
+    if (mix.cricketActivity > 0.06) {
+      const rate = 0.5 + mix.cricketActivity * 1.2;
+      this.cricketCooldown -= clampedDt * rate;
+      if (this.cricketCooldown <= 0) {
+        this.cricketCooldown = 0.55 + Math.random() * 0.65;
+        const pan = -0.85 + Math.random() * 0.9; // mostly left-center colony
+        this.playCricketChirp(pan, (0.45 + Math.random() * 0.45) * mix.cricketActivity, 4280 + Math.random() * 260);
+      }
+
+      this.cricketFarCooldown -= clampedDt * rate;
+      if (this.cricketFarCooldown <= 0) {
+        this.cricketFarCooldown = 0.72 + Math.random() * 0.85;
+        const pan = -0.15 + Math.random() * 1.0; // mostly right-center colony
+        this.playCricketChirp(pan, (0.3 + Math.random() * 0.35) * mix.cricketActivity, 4560 + Math.random() * 260);
+      }
+    }
+
+    // Night Owl in calm woods
+    if (mix.owlActivity > 0.12) {
+      this.owlCooldown -= clampedDt * (0.5 + mix.owlActivity * 0.7);
+      if (this.owlCooldown <= 0) {
+        this.owlCooldown = 11.0 + Math.random() * 14.0;
+        const pan = (Math.random() < 0.5 ? -1 : 1) * (0.4 + Math.random() * 0.45);
+        this.playOwlHoot(pan, 0.45 + Math.random() * 0.4);
+      }
+    }
+
+    // Dusk/Night Lakeside Frogs
+    if (mix.frogActivity > 0.1) {
+      this.frogCooldown -= clampedDt * (0.45 + mix.frogActivity * 1.0);
+      if (this.frogCooldown <= 0) {
+        this.frogCooldown = 3.2 + Math.random() * 5.2;
+        const pan = (Math.random() - 0.5) * 1.5;
+        this.playFrogCroak(pan, (0.4 + Math.random() * 0.45) * mix.frogActivity);
+      }
+    }
+  }
+
+  private routeBiomeSpatial(node: AudioNode, gainAmount: number, pan: number, reverbSend = 0.3): void {
+    if (!this.ctx || !this.biomeLowpass) return;
+    const g = this.ctx.createGain();
+    g.gain.value = gainAmount;
+    if (this.ctx.createStereoPanner) {
+      const p = this.ctx.createStereoPanner();
+      p.pan.value = THREE.MathUtils.clamp(pan, -0.92, 0.92);
+      node.connect(g);
+      g.connect(p);
+      p.connect(this.biomeLowpass);
+      if (this.reverbNode && reverbSend > 0) {
+        const rg = this.ctx.createGain();
+        rg.gain.value = reverbSend;
+        p.connect(rg);
+        rg.connect(this.reverbNode);
+      }
+    } else {
+      node.connect(g);
+      g.connect(this.biomeLowpass);
+      if (this.reverbNode && reverbSend > 0) {
+        const rg = this.ctx.createGain();
+        rg.gain.value = reverbSend;
+        g.connect(rg);
+        rg.connect(this.reverbNode);
+      }
+    }
+  }
+
+  /**
+   * FM-synthesized syrinx bird vocalizations across 4 realistic songbird patterns:
+   * 0 = Thrush/Robin whistled phrase, 1 = Finch double chirp,
+   * 2 = Blackbird gliding warble, 3 = Wren cascading trill.
+   */
+  public playBirdChirp(pan = 0, distAtten = 0.75, speciesVariant = 0): void {
+    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.085;
+    const pitchScale = 0.92 + Math.random() * 0.16;
+
+    const scheduleNote = (
+      startOffset: number,
+      dur: number,
+      fStart: number,
+      fMid: number,
+      fEnd: number,
+      vibRate: number,
+      vibDepth: number,
+      noteAmp: number,
+      addHarmonic = true
+    ) => {
+      const t = now + startOffset;
+      const carrier = this.ctx!.createOscillator();
+      carrier.type = 'sine';
+      carrier.frequency.setValueAtTime(fStart * pitchScale, t);
+      carrier.frequency.exponentialRampToValueAtTime(Math.max(400, fMid * pitchScale), t + dur * 0.45);
+      carrier.frequency.exponentialRampToValueAtTime(Math.max(400, fEnd * pitchScale), t + dur);
+
+      // Syrinx FM vibrato modulator
+      const mod = this.ctx!.createOscillator();
+      const modGain = this.ctx!.createGain();
+      mod.type = 'sine';
+      mod.frequency.value = vibRate;
+      modGain.gain.value = vibDepth;
+      mod.connect(modGain);
+      modGain.connect(carrier.frequency);
+
+      const env = this.ctx!.createGain();
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.linearRampToValueAtTime(noteAmp, t + Math.min(0.016, dur * 0.25));
+      env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+      carrier.connect(env);
+      this.routeBiomeSpatial(env, 1.0, pan, 0.36);
+
+      if (addHarmonic) {
+        const harm = this.ctx!.createOscillator();
+        const hEnv = this.ctx!.createGain();
+        harm.type = 'sine';
+        harm.frequency.setValueAtTime(fStart * 2 * pitchScale, t);
+        harm.frequency.exponentialRampToValueAtTime(Math.max(800, fMid * 2 * pitchScale), t + dur * 0.45);
+        harm.frequency.exponentialRampToValueAtTime(Math.max(800, fEnd * 2 * pitchScale), t + dur);
+        hEnv.gain.setValueAtTime(0.0001, t);
+        hEnv.gain.linearRampToValueAtTime(noteAmp * 0.16, t + Math.min(0.014, dur * 0.25));
+        hEnv.gain.exponentialRampToValueAtTime(0.0001, t + dur * 0.9);
+        harm.connect(hEnv);
+        this.routeBiomeSpatial(hEnv, 1.0, pan, 0.36);
+        harm.start(t);
+        harm.stop(t + dur + 0.02);
+      }
+
+      carrier.start(t);
+      mod.start(t);
+      carrier.stop(t + dur + 0.02);
+      mod.stop(t + dur + 0.02);
+    };
+
+    if (speciesVariant === 0) {
+      // Robin / Thrush 3-4 note clear whistled phrase
+      const notes = [
+        { off: 0, dur: 0.11, f0: 2450, f1: 3150, f2: 2850 },
+        { off: 0.15, dur: 0.13, f0: 2700, f1: 3500, f2: 2950 },
+        { off: 0.32, dur: 0.16, f0: 2200, f1: 2900, f2: 2050 },
+      ];
+      for (const n of notes) {
+        scheduleNote(n.off, n.dur, n.f0, n.f1, n.f2, 34, 65, amp);
+      }
+      if (Math.random() < 0.55) {
+        scheduleNote(0.54, 0.12, 2900, 3650, 3300, 38, 70, amp * 0.85);
+      }
+    } else if (speciesVariant === 1) {
+      // Sparrow / Finch crisp double chirp-trill
+      const count = 2 + (Math.random() < 0.45 ? 1 : 0);
+      for (let i = 0; i < count; i++) {
+        scheduleNote(i * 0.14, 0.075, 3250, 4850, 3550, 62, 190, amp * 0.9, false);
+      }
+    } else if (speciesVariant === 2) {
+      // Blackbird melodic forest warble
+      scheduleNote(0.0, 0.18, 1750, 2650, 2250, 24, 48, amp * 1.05);
+      scheduleNote(0.21, 0.14, 2300, 3050, 2650, 28, 55, amp * 0.95);
+      scheduleNote(0.39, 0.22, 2600, 2150, 1820, 22, 42, amp * 0.9);
+    } else {
+      // Wren cascading staccato trill
+      const steps = 6;
+      for (let i = 0; i < steps; i++) {
+        const fBase = 4450 - i * 240;
+        scheduleNote(i * 0.055, 0.042, fBase, fBase * 1.12, fBase * 0.88, 48, 95, amp * 0.72, false);
+      }
+    }
+  }
+
+  public playWoodpeckerTap(pan = 0, distAtten = 0.65): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.biomeLowpass || this.muted) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.095;
+    const taps = 6 + Math.floor(Math.random() * 4);
+    const interval = 0.056 + Math.random() * 0.012;
+
+    for (let i = 0; i < taps; i++) {
+      const t = now + i * interval;
+      // Hollow resonant wood knock
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      const base = 540 + (Math.random() - 0.5) * 45;
+      osc.frequency.setValueAtTime(base, t);
+      osc.frequency.exponentialRampToValueAtTime(220, t + 0.032);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(amp * (i === 0 ? 0.75 : 1.0), t + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.036);
+      osc.connect(g);
+      this.routeBiomeSpatial(g, 1.0, pan, 0.42);
+      osc.start(t);
+      osc.stop(t + 0.045);
+
+      // Woody bark transient burst
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.pinkNoiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 1150;
+      bp.Q.value = 4.2;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.0001, t);
+      ng.gain.linearRampToValueAtTime(amp * 0.7, t + 0.003);
+      ng.gain.exponentialRampToValueAtTime(0.0001, t + 0.028);
+      src.connect(bp);
+      bp.connect(ng);
+      this.routeBiomeSpatial(ng, 1.0, pan, 0.4);
+      src.start(t);
+      src.stop(t + 0.035);
+    }
+  }
+
+  public playSeagullCall(pan = 0, distAtten = 0.65): void {
+    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.085;
+    const pitchJitter = 0.92 + Math.random() * 0.16;
+
+    const cry = (offset: number, dur: number, f0: number, f1: number, f2: number, level: number) => {
+      const t = now + offset;
+      const osc = this.ctx!.createOscillator();
+      const sub = this.ctx!.createOscillator();
+      const formant = this.ctx!.createBiquadFilter();
+      const g = this.ctx!.createGain();
+
+      osc.type = 'sawtooth';
+      sub.type = 'triangle';
+      osc.frequency.setValueAtTime(f0 * pitchJitter, t);
+      osc.frequency.exponentialRampToValueAtTime(f1 * pitchJitter, t + dur * 0.38);
+      osc.frequency.exponentialRampToValueAtTime(f2 * pitchJitter, t + dur);
+
+      sub.frequency.setValueAtTime(f0 * 0.5 * pitchJitter, t);
+      sub.frequency.exponentialRampToValueAtTime(f2 * 0.5 * pitchJitter, t + dur);
+
+      formant.type = 'bandpass';
+      formant.frequency.setValueAtTime(1450 * pitchJitter, t);
+      formant.frequency.exponentialRampToValueAtTime(920 * pitchJitter, t + dur);
+      formant.Q.value = 3.2;
+
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(amp * level, t + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+      osc.connect(formant);
+      sub.connect(formant);
+      formant.connect(g);
+      this.routeBiomeSpatial(g, 1.0, pan, 0.48);
+
+      osc.start(t);
+      sub.start(t);
+      osc.stop(t + dur + 0.02);
+      sub.stop(t + dur + 0.02);
+    };
+
+    // Classic 3-part coastal gull cry: "kee-ow... ka-ka"
+    cry(0.0, 0.28, 720, 1080, 760, 1.0);
+    cry(0.34, 0.13, 880, 1140, 840, 0.78);
+    cry(0.51, 0.14, 860, 1090, 780, 0.65);
+  }
+
+  public playSpatialBirdCall(species: BirdSpecies, pos: THREE.Vector3, variant = 0): void {
+    if (!this.ctx || !this.biomeLowpass || this.muted || this.ctx.state !== 'running') return;
+    const sp = this.getSpatialParams(pos, 58);
+    if (sp.gain <= 0.04) return;
+    if (species === 'seagull') {
+      if (variant % 3 === 0) {
+        // Single lingering gull soaring mew ("keee-aaah")
+        const now = this.ctx.currentTime;
+        const amp = THREE.MathUtils.clamp(sp.gain * 0.92, 0.08, 1.0) * 0.075;
+        const pitchJitter = 0.92 + Math.random() * 0.16;
+        const osc = this.ctx.createOscillator();
+        const sub = this.ctx.createOscillator();
+        const formant = this.ctx.createBiquadFilter();
+        const g = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        sub.type = 'triangle';
+        osc.frequency.setValueAtTime(760 * pitchJitter, now);
+        osc.frequency.exponentialRampToValueAtTime(1060 * pitchJitter, now + 0.14);
+        osc.frequency.exponentialRampToValueAtTime(640 * pitchJitter, now + 0.44);
+        sub.frequency.setValueAtTime(380 * pitchJitter, now);
+        sub.frequency.exponentialRampToValueAtTime(320 * pitchJitter, now + 0.44);
+        formant.type = 'bandpass';
+        formant.frequency.setValueAtTime(1380 * pitchJitter, now);
+        formant.frequency.exponentialRampToValueAtTime(840 * pitchJitter, now + 0.44);
+        formant.Q.value = 3.0;
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.linearRampToValueAtTime(amp, now + 0.035);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.44);
+        osc.connect(formant);
+        sub.connect(formant);
+        formant.connect(g);
+        this.routeBiomeSpatial(g, 1.0, sp.pan, 0.5);
+        osc.start(now);
+        sub.start(now);
+        osc.stop(now + 0.47);
+        sub.stop(now + 0.47);
+      } else {
+        this.playSeagullCall(sp.pan, Math.max(0.16, sp.gain * 0.92));
+      }
+      return;
+    }
+    this.playBirdChirp(sp.pan, Math.max(0.16, sp.gain * 0.95), ((variant % 4) + 4) % 4);
+  }
+
+  public playBirdWingFlap(pos: THREE.Vector3, isLarge = false): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || this.muted || this.ctx.state !== 'running') return;
+    const maxDist = isLarge ? 26 : 18;
+    const sp = this.getSpatialParams(pos, maxDist);
+    if (sp.gain <= 0.05) return;
+
+    const now = this.ctx.currentTime;
+    const strokes = isLarge ? 3 : 4;
+    const interval = isLarge ? 0.145 : 0.072;
+    const baseAmp = sp.gain * (isLarge ? 0.095 : 0.062);
+
+    for (let i = 0; i < strokes; i++) {
+      const t = now + i * interval;
+      const dur = isLarge ? 0.12 : 0.058;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.pinkNoiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      const fStart = isLarge ? 460 : 1250;
+      const fEnd = isLarge ? 210 : 680;
+      bp.frequency.setValueAtTime(fStart + Math.random() * 90, t);
+      bp.frequency.exponentialRampToValueAtTime(fEnd, t + dur);
+      bp.Q.value = isLarge ? 1.4 : 2.1;
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(baseAmp * (1 - i * 0.14), t + dur * 0.28);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+      src.connect(bp);
+      bp.connect(g);
+      this.routeSpatial(g, 1.0, sp.pan, 0.2);
+      src.start(t, (Math.random() * 1.8) % Math.max(0.2, this.pinkNoiseBuffer.duration - 0.3));
+      src.stop(t + dur + 0.02);
+    }
+  }
+
+  /**
+   * Stridulating field cricket phrase: 3-4 crisp raised-envelope micro-pulses
+   * around 4.2-4.8 kHz with subtle harmonic warmth and zero clicks.
+   */
+  public playCricketChirp(pan = 0, distAtten = 0.65, carrierHz = 4380): void {
+    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(distAtten, 0.08, 1.0) * 0.036;
+
+    const chirpsInPhrase = 2 + Math.floor(Math.random() * 2);
+    const osc = this.ctx.createOscillator();
+    const harm = this.ctx.createOscillator();
+    const hGain = this.ctx.createGain();
+    const bp = this.ctx.createBiquadFilter();
+    const env = this.ctx.createGain();
+
+    osc.type = 'sine';
+    osc.frequency.value = carrierHz;
+    harm.type = 'sine';
+    harm.frequency.value = carrierHz * 2.0;
+    hGain.gain.value = 0.12;
+
+    bp.type = 'bandpass';
+    bp.frequency.value = carrierHz;
+    bp.Q.value = 3.5;
+
+    env.gain.setValueAtTime(0.0001, now);
+
+    let cursor = now;
+    for (let c = 0; c < chirpsInPhrase; c++) {
+      const pulses = 3 + (c % 2);
+      for (let p = 0; p < pulses; p++) {
+        // Each pulse is ~20ms with smooth 4ms ramps
+        env.gain.setValueAtTime(0.0001, cursor);
+        env.gain.linearRampToValueAtTime(amp, cursor + 0.004);
+        env.gain.setValueAtTime(amp, cursor + 0.015);
+        env.gain.linearRampToValueAtTime(0.0001, cursor + 0.021);
+        cursor += 0.036;
+      }
+      cursor += 0.11 + Math.random() * 0.04;
+    }
+
+    osc.connect(bp);
+    harm.connect(hGain);
+    hGain.connect(bp);
+    bp.connect(env);
+    this.routeBiomeSpatial(env, 1.0, pan, 0.24);
+
+    osc.start(now);
+    harm.start(now);
+    osc.stop(cursor + 0.03);
+    harm.stop(cursor + 0.03);
+  }
+
+  public playOwlHoot(pan = 0, distAtten = 0.65): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.biomeLowpass || this.muted) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.08;
+    const baseFreq = 355 + Math.random() * 45;
+
+    const hoot = (offset: number, dur: number, f0: number, f1: number, level: number) => {
+      const t = now + offset;
+      const osc = this.ctx!.createOscillator();
+      const g = this.ctx!.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(amp * level, t + 0.06);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+      osc.connect(g);
+      this.routeBiomeSpatial(g, 1.0, pan, 0.52);
+      osc.start(t);
+      osc.stop(t + dur + 0.03);
+
+      // Soft airy breath undertone
+      const breath = this.ctx!.createBufferSource();
+      breath.buffer = this.pinkNoiseBuffer!;
+      const bf = this.ctx!.createBiquadFilter();
+      bf.type = 'bandpass';
+      bf.frequency.value = f0 * 1.15;
+      bf.Q.value = 4.0;
+      const bg = this.ctx!.createGain();
+      bg.gain.setValueAtTime(0.0001, t);
+      bg.gain.linearRampToValueAtTime(amp * level * 0.25, t + 0.06);
+      bg.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      breath.connect(bf);
+      bf.connect(bg);
+      this.routeBiomeSpatial(bg, 1.0, pan, 0.48);
+      breath.start(t);
+      breath.stop(t + dur + 0.03);
+    };
+
+    // Classic tawny/woodland owl cadence: "hoo... hoo-oo"
+    hoot(0.0, 0.34, baseFreq, baseFreq * 0.94, 0.9);
+    hoot(0.55, 0.18, baseFreq * 1.04, baseFreq * 1.0, 0.72);
+    hoot(0.82, 0.56, baseFreq * 0.98, baseFreq * 0.87, 1.0);
+  }
+
+  public playFrogCroak(pan = 0, distAtten = 0.6): void {
+    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(distAtten, 0.12, 1.0) * 0.068;
+    const count = 2 + (Math.random() < 0.45 ? 1 : 0);
+    const basePitch = 118 + Math.random() * 34;
+
+    for (let i = 0; i < count; i++) {
+      const t = now + i * 0.26;
+      const osc = this.ctx.createOscillator();
+      const formant = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(basePitch, t);
+      osc.frequency.linearRampToValueAtTime(basePitch * 1.18, t + 0.09);
+      osc.frequency.linearRampToValueAtTime(basePitch * 0.85, t + 0.16);
+
+      formant.type = 'bandpass';
+      formant.frequency.setValueAtTime(390, t);
+      formant.frequency.exponentialRampToValueAtTime(640, t + 0.08);
+      formant.frequency.exponentialRampToValueAtTime(340, t + 0.16);
+      formant.Q.value = 4.2;
+
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(amp, t + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.17);
+
+      osc.connect(formant);
+      formant.connect(g);
+      this.routeBiomeSpatial(g, 1.0, pan, 0.34);
+
+      osc.start(t);
+      osc.stop(t + 0.19);
+    }
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
     }
   }
+}
+
+function clamp01Range(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
 }

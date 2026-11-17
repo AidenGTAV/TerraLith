@@ -3,6 +3,7 @@
 // ============================================================================
 
 import {
+  BLOCK_IDS,
   BLOCKS,
   FUEL_BURN_TIMES,
   ITEMS,
@@ -13,6 +14,8 @@ import {
   type ArmorSlot,
   type BlockId,
   type RecipeDef,
+  type WeatherId,
+  type WeatherParams,
 } from './constants';
 import { getOceanBlend, getTerrainHeight, hash2D } from './noise';
 
@@ -405,7 +408,10 @@ export function getMiningDuration(blockId: BlockId, heldItemId: string | null, i
     speedMult = tool.miningMultiplier ?? 3.4;
   } else if (
     tool?.toolKind === 'shovel' &&
-    (block.materialClass === 'grass' || block.materialClass === 'dirt' || block.materialClass === 'sand')
+    (block.materialClass === 'grass' ||
+      block.materialClass === 'dirt' ||
+      block.materialClass === 'sand' ||
+      block.materialClass === 'snow')
   ) {
     speedMult = tool.miningMultiplier ?? 2.4;
   } else if (tool?.toolKind === 'sword' && (block.materialClass === 'leaf' || block.materialClass === 'plant')) {
@@ -426,7 +432,7 @@ export function getBlockDrop(blockId: BlockId, heldItemId: string | null): strin
 
 export function getMeleeDamage(
   heldItemId: string | null,
-  targetKind: 'zombie' | 'animal' | 'fish' | 'dolphin'
+  targetKind: 'zombie' | 'animal' | 'fish' | 'dolphin' | 'turtle' | 'bird'
 ): number {
   const item = heldItemId ? ITEMS[heldItemId] : null;
   if (!item || !item.attackDamage) return 1.5; // bare fist
@@ -1091,22 +1097,32 @@ export interface DayNightAtmosphere {
   envIntensity: number;     // PMREM IBL reflection multiplier (0.24..1.0)
 }
 
+export function computeSunDirection(timeOfDay: number): { x: number; y: number; z: number } {
+  const wrapped = ((timeOfDay % 1) + 1) % 1;
+  const sunAngle = (wrapped - 0.25) * Math.PI * 2;
+  const rawX = Math.cos(sunAngle) * 0.75;
+  const rawY = Math.sin(sunAngle);
+  const rawZ = Math.sin(sunAngle) * 0.22 + 0.28;
+  const len = Math.hypot(rawX, rawY, rawZ) || 1;
+  return { x: rawX / len, y: rawY / len, z: rawZ / len };
+}
+
 /**
  * Computes C2-continuous lighting & atmosphere weights from sun elevation sin(angle) in [-1, 1].
  * Wide overlapping bands ensure Golden Hour -> Sunset -> Blue Hour -> Night fades gently with no sudden drops.
  */
 export function computeDayNightAtmosphere(sunElev: number): DayNightAtmosphere {
-  const dayFactor = smootherstep01(-0.28, 0.34, sunElev);
-  const skyLuminance = smootherstep01(-0.34, 0.24, sunElev);
-  const goldenHourFactor = Math.exp(-Math.pow((sunElev - 0.12) / 0.18, 2));
-  const twilightFactor = Math.exp(-Math.pow((sunElev + 0.02) / 0.16, 2));
+  const dayFactor = smootherstep01(-0.34, 0.40, sunElev);
+  const skyLuminance = smootherstep01(-0.38, 0.28, sunElev);
+  const goldenHourFactor = Math.exp(-Math.pow((sunElev - 0.12) / 0.19, 2));
+  const twilightFactor = Math.exp(-Math.pow((sunElev + 0.02) / 0.17, 2));
 
-  // Sunlight warms & dims softly across sunElev [+0.44 -> -0.09]
-  const sunStrength = smootherstep01(-0.09, 0.44, sunElev);
+  // Sunlight warms & dims softly across sunElev [+0.48 -> -0.08]
+  const sunStrength = smootherstep01(-0.08, 0.48, sunElev);
   const sunIntensity = 2.45 * sunStrength;
 
   // Moonlight rises smoothly through blue hour as sunlight wanes
-  const moonPresence = smootherstep01(0.16, -0.26, sunElev);
+  const moonPresence = smootherstep01(0.20, -0.28, sunElev);
   const moonIntensity = 0.46 * moonPresence;
 
   // Ambient fill bridges dusk & dawn so terrain never snaps into darkness
@@ -1124,5 +1140,264 @@ export function computeDayNightAtmosphere(sunElev: number): DayNightAtmosphere {
     envIntensity,
   };
 }
+
+// ============================================================================
+// CACTUS SUPPORT & INSET CONTACT DAMAGE MATH
+// ============================================================================
+
+export const CACTUS_INSET = 0.0625;
+export const CACTUS_CONTACT_DAMAGE = 2; // 1 full heart per prick
+export const CACTUS_DAMAGE_COOLDOWN_SEC = 0.55;
+
+export function isCactusSupportedOn(belowBlockId: number): boolean {
+  return belowBlockId === BLOCK_IDS.SAND || belowBlockId === BLOCK_IDS.CACTUS;
+}
+
+export const SNOW_MAX_LAYERS = 8;
+export const SNOW_NATURAL_MAX_LAYERS = 6;
+
+export function getSnowLayerHeight(layers: number): number {
+  return Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers))) / SNOW_MAX_LAYERS;
+}
+
+export function canSnowAccumulateOn(blockId: number, biomeBlend = 0): boolean {
+  if (blockId === BLOCK_IDS.SAND && biomeBlend > 0.68) {
+    // Hot desert dunes do not accumulate snow layers
+    return false;
+  }
+  return (
+    blockId === BLOCK_IDS.GRASS_BLOCK ||
+    blockId === BLOCK_IDS.DIRT ||
+    blockId === BLOCK_IDS.STONE ||
+    blockId === BLOCK_IDS.WOOD ||
+    blockId === BLOCK_IDS.LEAVES ||
+    blockId === BLOCK_IDS.GRAVEL ||
+    blockId === BLOCK_IDS.SAND ||
+    blockId === BLOCK_IDS.RUIN_BRICK ||
+    blockId === BLOCK_IDS.CRAFTING_TABLE ||
+    blockId === BLOCK_IDS.FURNACE
+  );
+}
+
+export function isSnowLayerSupportedOn(belowBlockId: number, biomeBlend = 0): boolean {
+  return canSnowAccumulateOn(belowBlockId, biomeBlend);
+}
+
+export function stepSnowLayerGrowth(
+  topBlockId: number,
+  currentLayers: number,
+  belowBlockId: number,
+  biomeBlend = 0,
+  maxNaturalLayers = SNOW_NATURAL_MAX_LAYERS
+): { nextBlockId: number; nextLayers: number; changed: boolean } {
+  if (topBlockId === BLOCK_IDS.SNOW_LAYER) {
+    const cap = Math.max(1, Math.min(SNOW_MAX_LAYERS, maxNaturalLayers));
+    if (currentLayers >= cap) {
+      return { nextBlockId: BLOCK_IDS.SNOW_LAYER, nextLayers: currentLayers, changed: false };
+    }
+    return {
+      nextBlockId: BLOCK_IDS.SNOW_LAYER,
+      nextLayers: Math.min(cap, Math.max(1, currentLayers) + 1),
+      changed: true,
+    };
+  }
+  if (topBlockId === BLOCK_IDS.AIR && canSnowAccumulateOn(belowBlockId, biomeBlend)) {
+    return { nextBlockId: BLOCK_IDS.SNOW_LAYER, nextLayers: 1, changed: true };
+  }
+  return { nextBlockId: topBlockId, nextLayers: currentLayers, changed: false };
+}
+
+export function stepSnowLayerMelt(
+  topBlockId: number,
+  currentLayers: number
+): { nextBlockId: number; nextLayers: number; changed: boolean } {
+  if (topBlockId !== BLOCK_IDS.SNOW_LAYER) {
+    return { nextBlockId: topBlockId, nextLayers: 0, changed: false };
+  }
+  if (currentLayers <= 1) {
+    return { nextBlockId: BLOCK_IDS.AIR, nextLayers: 0, changed: true };
+  }
+  return { nextBlockId: BLOCK_IDS.SNOW_LAYER, nextLayers: currentLayers - 1, changed: true };
+}
+
+export function doesPlayerAabbOverlapBlock(
+  px: number,
+  py: number,
+  pz: number,
+  radius: number,
+  height: number,
+  bx: number,
+  by: number,
+  bz: number,
+  blockId: number,
+  contactMargin = 0,
+  snowLayers = 1
+): boolean {
+  const inset = blockId === BLOCK_IDS.CACTUS ? CACTUS_INSET : 0;
+  const blockHeight = blockId === BLOCK_IDS.SNOW_LAYER ? getSnowLayerHeight(snowLayers) : 1;
+  const blockMinX = bx + inset - contactMargin;
+  const blockMaxX = bx + 1 - inset + contactMargin;
+  const blockMinY = by - contactMargin;
+  const blockMaxY = by + blockHeight + contactMargin;
+  const blockMinZ = bz + inset - contactMargin;
+  const blockMaxZ = bz + 1 - inset + contactMargin;
+
+  const pMinX = px - radius;
+  const pMaxX = px + radius;
+  const pMinY = py;
+  const pMaxY = py + height - 0.05;
+  const pMinZ = pz - radius;
+  const pMaxZ = pz + radius;
+
+  return (
+    pMaxX > blockMinX &&
+    pMinX < blockMaxX &&
+    pMaxY > blockMinY &&
+    pMinY < blockMaxY &&
+    pMaxZ > blockMinZ &&
+    pMinZ < blockMaxZ
+  );
+}
+
+export function findTouchingCactus(
+  px: number,
+  py: number,
+  pz: number,
+  radius: number,
+  height: number,
+  getBlock: (wx: number, wy: number, wz: number) => number,
+  contactMargin = 0.045
+): { wx: number; wy: number; wz: number } | null {
+  const minX = Math.floor(px - radius - contactMargin);
+  const maxX = Math.floor(px + radius + contactMargin);
+  const minY = Math.floor(py - contactMargin);
+  const maxY = Math.floor(py + height - 0.05 + contactMargin);
+  const minZ = Math.floor(pz - radius - contactMargin);
+  const maxZ = Math.floor(pz + radius + contactMargin);
+
+  for (let by = minY; by <= maxY; by++) {
+    for (let bz = minZ; bz <= maxZ; bz++) {
+      for (let bx = minX; bx <= maxX; bx++) {
+        const bid = getBlock(bx, by, bz);
+        if (
+          bid === BLOCK_IDS.CACTUS &&
+          doesPlayerAabbOverlapBlock(px, py, pz, radius, height, bx, by, bz, bid, contactMargin)
+        ) {
+          return { wx: bx, wy: by, wz: bz };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// ============================================================================
+// REALISTIC HELD-TO-EAT STATE MACHINE
+// ============================================================================
+
+export const EAT_DURATION_SEC = 1.6;
+export const EAT_BITE_INTERVAL_SEC = 0.32;
+
+export function isEdibleNow(
+  itemId: string | null | undefined,
+  hunger: number,
+  isCreative: boolean
+): boolean {
+  if (!itemId) return false;
+  const def = ITEMS[itemId];
+  if (!def || def.category !== 'food' || !def.hungerRestore) return false;
+  return hunger < 20 || (def.healRestore ?? 0) > 0 || isCreative;
+}
+
+export function stepEatingProgress(
+  state: { progress: number; biteTimer: number },
+  canEat: boolean,
+  dt: number
+): { progress: number; biteTimer: number; biteTriggered: boolean; completed: boolean } {
+  if (!canEat || dt <= 0) {
+    return {
+      progress: canEat ? state.progress : 0,
+      biteTimer: canEat ? state.biteTimer : 0,
+      biteTriggered: false,
+      completed: false,
+    };
+  }
+
+  const startedNow = state.progress <= 0;
+  const nextProgress = Math.min(1, state.progress + dt / EAT_DURATION_SEC);
+  let nextBiteTimer = state.biteTimer + dt;
+  let biteTriggered = startedNow;
+  if (nextBiteTimer >= EAT_BITE_INTERVAL_SEC) {
+    nextBiteTimer -= EAT_BITE_INTERVAL_SEC;
+    biteTriggered = true;
+  }
+
+  if (nextProgress >= 1) {
+    return {
+      progress: 0,
+      biteTimer: 0,
+      biteTriggered: true,
+      completed: true,
+    };
+  }
+
+  return {
+    progress: nextProgress,
+    biteTimer: nextBiteTimer,
+    biteTriggered,
+    completed: false,
+  };
+}
+
+// ============================================================================
+// WEATHER INTENSITY LEVELS (1 = WEAKEST .. 10 = STRONGEST)
+// ============================================================================
+
+export const WEATHER_INTENSITY_MIN = 1;
+export const WEATHER_INTENSITY_MAX = 10;
+export const DEFAULT_WEATHER_INTENSITY = 5;
+
+export function clampWeatherIntensity(level: number): number {
+  if (!Number.isFinite(level)) return DEFAULT_WEATHER_INTENSITY;
+  return Math.max(WEATHER_INTENSITY_MIN, Math.min(WEATHER_INTENSITY_MAX, Math.round(level)));
+}
+
+export function getWeatherIntensityFactor(level: number): number {
+  const clamped = Number.isFinite(level)
+    ? Math.max(WEATHER_INTENSITY_MIN, Math.min(WEATHER_INTENSITY_MAX, level))
+    : DEFAULT_WEATHER_INTENSITY;
+  const norm = (clamped - WEATHER_INTENSITY_MIN) / (WEATHER_INTENSITY_MAX - WEATHER_INTENSITY_MIN);
+  return 0.18 + 0.82 * Math.pow(norm, 1.15);
+}
+
+export function pickWeatherIntensity(weatherId: WeatherId, rng: () => number = Math.random): number {
+  const r = Math.max(0, Math.min(0.999999, rng()));
+  if (weatherId === 'thunderstorm') {
+    return 6 + Math.floor(r * 5); // 6..10
+  }
+  if (weatherId === 'sunny' || weatherId === 'partly_cloudy') {
+    return 1 + Math.floor(r * 8); // 1..8
+  }
+  return 2 + Math.floor(r * 9); // 2..10
+}
+
+export function scaleWeatherParamsByIntensity(base: WeatherParams, intensityLevel: number): WeatherParams {
+  const f = getWeatherIntensityFactor(intensityLevel);
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  return {
+    ...base,
+    cloudDensity: Math.max(0.08, Math.min(0.99, base.cloudDensity * (0.68 + 0.36 * f))),
+    cloudSpeed: base.cloudSpeed * (0.55 + 0.78 * f),
+    cloudDarkness: clamp01(base.cloudDarkness * (0.52 + 0.56 * f)),
+    precipIntensity: base.precipIntensity > 0 ? Math.max(0.08, clamp01(base.precipIntensity * (0.20 + 0.95 * f))) : 0,
+    lightMultiplier: 1.0 - (1.0 - base.lightMultiplier) * (0.52 + 0.56 * f),
+    fogMultiplier: 1.0 + (base.fogMultiplier - 1.0) * (0.42 + 0.82 * f),
+    windSpeed: base.windSpeed * (0.42 + 0.92 * f),
+    wetnessTarget: base.wetnessTarget > 0 ? clamp01(base.wetnessTarget * (0.48 + 0.58 * f)) : 0,
+    snowTarget: base.snowTarget > 0 ? clamp01(base.snowTarget * (0.48 + 0.58 * f)) : 0,
+  };
+}
+
+
 
 

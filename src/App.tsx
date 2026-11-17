@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_SETTINGS,
+  WEATHER_DEFS,
   type GameMode,
   type GameSettings,
   type Language,
+  type WeatherId,
 } from './game/constants';
 import {
   TerraLithEngine,
@@ -13,8 +15,10 @@ import {
 } from './game/engine';
 import { getQualityLabel, getUI } from './game/i18n';
 import {
+  clampWeatherIntensity,
   createInitialArmorSlots,
   createInitialInventory,
+  createSlotItem,
   type ArmorSlots,
   type FurnaceState,
   type SlotArray,
@@ -120,7 +124,7 @@ function TerraLithShell() {
   const [showF6, setShowF6] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [exportingHtml, setExportingHtml] = useState(false);
-  const [deathCause, setDeathCause] = useState<'generic' | 'drowning'>('generic');
+  const [deathCause, setDeathCause] = useState<'generic' | 'drowning' | 'cactus'>('generic');
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -309,11 +313,37 @@ function TerraLithShell() {
           ? { spawnNearOcean: true }
           : spawnParam === 'lake'
           ? { spawnNearLake: true }
+          : spawnParam === 'desert'
+          ? { spawnNearDesert: true }
           : undefined
       );
       const timeParam = Number.parseFloat(params.get('time') ?? '');
       if (Number.isFinite(timeParam)) {
         engine.setTimeOfDay(timeParam);
+      }
+      const intensityRaw = params.get('intensity') ?? params.get('weatherIntensity') ?? '';
+      const intensityParam = Number.parseInt(intensityRaw, 10);
+      const validIntensity = Number.isFinite(intensityParam) ? clampWeatherIntensity(intensityParam) : undefined;
+      const weatherParam = params.get('weather');
+      if (weatherParam && weatherParam in WEATHER_DEFS) {
+        engine.setWeatherImmediate(weatherParam as WeatherId, validIntensity);
+      } else if (validIntensity !== undefined) {
+        engine.setWeatherIntensity(validIntensity);
+      }
+      const snowParam = Number.parseInt(params.get('snowLayers') ?? '', 10);
+      if (Number.isFinite(snowParam) && snowParam >= 1) {
+        engine.seedSnowLayers(snowParam);
+      }
+      const foodParam = params.get('food');
+      if (foodParam) {
+        const inv = createInitialInventory();
+        inv[0] = createSlotItem(foodParam, 5);
+        engine.setInventorySlots(inv);
+        engine.setHotbarIndex(0);
+      }
+      const hungerParam = Number.parseFloat(params.get('hunger') ?? '');
+      if (Number.isFinite(hungerParam)) {
+        engine.setHungerForTest(hungerParam);
       }
       setPlayState('playing');
     }
@@ -626,6 +656,24 @@ function TerraLithShell() {
           settings={settings}
           onChange={handleSettingsChange}
           onClose={() => setSubModal('none')}
+          weatherId={playState !== 'title' ? telemetry?.weatherId : undefined}
+          weatherIntensity={playState !== 'title' ? telemetry?.weatherIntensity : undefined}
+          onChangeWeather={
+            playState !== 'title'
+              ? (id, intensity) => {
+                  engineRef.current?.setWeatherImmediate(id, intensity);
+                  persistCurrentGame();
+                }
+              : undefined
+          }
+          onChangeWeatherIntensity={
+            playState !== 'title'
+              ? (intensity) => {
+                  engineRef.current?.setWeatherIntensity(intensity);
+                  persistCurrentGame();
+                }
+              : undefined
+          }
         />
       )}
 

@@ -3,12 +3,15 @@
 // ============================================================================
 
 import * as THREE from 'three';
-import { BLOCKS, ITEMS, type ArmorTier, type BlockId } from './constants';
+import { BLOCK_IDS, BLOCKS, ITEMS, type ArmorTier, type BlockId } from './constants';
 import { clamp, directionalStreaks, fbm2D, hash2D, smoothstep, speckle, worley2D } from './noise';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
 
+import { type BirdSpecies } from './birds';
+
 export type AnimalSpecies = 'pig' | 'cow' | 'sheep' | 'chicken';
 export type FishSpecies = 'cod' | 'salmon' | 'clownfish' | 'pufferfish';
+export type { BirdSpecies };
 
 export interface CreatureRig {
   root: THREE.Group;
@@ -620,6 +623,125 @@ function buildSharedMaterialLib() {
     beakGold: new THREE.MeshStandardMaterial({ color: 0xe09f2d, roughness: 0.45, metalness: 0.05 }),
     hoofDark: new THREE.MeshStandardMaterial({ color: 0x2f2a26, roughness: 0.52, metalness: 0.05 }),
     boneTooth: new THREE.MeshStandardMaterial({ color: 0xd9d2b8, roughness: 0.42, metalness: 0.0 }),
+    turtleShell: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        // Hexagonal-like scute mosaic in olive-emerald & warm amber
+        const gx = u * 4;
+        const gy = v * 4 + (Math.floor(gx) % 2) * 0.5;
+        const cx = Math.abs((gx % 1) - 0.5);
+        const cy = Math.abs((gy % 1) - 0.5);
+        const border = Math.max(cx, cy) > 0.41 ? 1.0 : 0.0;
+        const grain = fbm2D(u * 10, v * 10, 3, 2.0, 0.5, 2111);
+        const amber = fbm2D(u * 5, v * 5, 2, 2.0, 0.5, 2137) > 0.56 ? 1.0 : 0.0;
+        return {
+          r: (56 + grain * 28 + amber * 44) * (border ? 0.62 : 1.0),
+          g: (106 + grain * 38 + amber * 22) * (border ? 0.64 : 1.0),
+          b: (54 + grain * 18) * (border ? 0.62 : 1.0),
+          rough: border ? 0.64 : 0.34 - grain * 0.06,
+          metal: 0.04,
+          h: border ? 0.25 : 0.68 + grain * 0.2,
+        };
+      })
+    ),
+    turtleSkin: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const scale = fbm2D(u * 11, v * 11, 3, 2.0, 0.5, 2203);
+        const spot = speckle(u, v, 10, 0.72, 2221);
+        return {
+          r: 68 + scale * 24 - spot * 22,
+          g: 122 + scale * 32 - spot * 28,
+          b: 86 + scale * 22 - spot * 18,
+          rough: 0.48 - scale * 0.08,
+          metal: 0.02,
+          h: 0.48 + scale * 0.28,
+        };
+      })
+    ),
+    turtlePlastron: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const grain = fbm2D(u * 6, v * 6, 2, 2.0, 0.5, 2269);
+        const ridge = Math.abs((v * 4) % 1 - 0.5) > 0.46 ? 1 : 0;
+        return {
+          r: (218 + grain * 20) * (ridge ? 0.86 : 1.0),
+          g: (196 + grain * 18) * (ridge ? 0.86 : 1.0),
+          b: (132 + grain * 18) * (ridge ? 0.86 : 1.0),
+          rough: 0.54,
+          metal: 0.0,
+          h: ridge ? 0.35 : 0.58 + grain * 0.16,
+        };
+      })
+    ),
+    turtleEgg: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const speck = speckle(u, v, 14, 0.78, 2311);
+        const pore = fbm2D(u * 9, v * 9, 2, 2.0, 0.5, 2333);
+        return {
+          r: 238 - speck * 36 + pore * 10,
+          g: 232 - speck * 30 + pore * 10,
+          b: 212 - speck * 38 + pore * 8,
+          rough: 0.62,
+          metal: 0.0,
+          h: 0.52 + pore * 0.16 - speck * 0.14,
+        };
+      })
+    ),
+    turtleSandNest: new THREE.MeshStandardMaterial({ color: 0xdcc38a, roughness: 0.92, metalness: 0.0 }),
+    seagullWhite: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const feather = directionalStreaks(u, v, 0.25, 4, 14, 2411);
+        const soft = fbm2D(u * 8, v * 8, 2, 2.0, 0.5, 2417);
+        return {
+          r: 238 + feather * 12 + soft * 6,
+          g: 241 + feather * 11 + soft * 5,
+          b: 245 + feather * 9 + soft * 4,
+          rough: 0.58 - feather * 0.08,
+          metal: 0.0,
+          h: 0.55 + feather * 0.22,
+        };
+      })
+    ),
+    seagullSlate: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const feather = directionalStreaks(u, v, 0.2, 4, 16, 2441);
+        const mottling = fbm2D(u * 9, v * 9, 2, 2.0, 0.5, 2447);
+        return {
+          r: 132 + feather * 18 + mottling * 14,
+          g: 146 + feather * 18 + mottling * 14,
+          b: 162 + feather * 18 + mottling * 16,
+          rough: 0.62 - feather * 0.08,
+          metal: 0.02,
+          h: 0.52 + feather * 0.25,
+        };
+      })
+    ),
+    songbirdBack: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const feather = directionalStreaks(u, v, 0.15, 4, 16, 2503);
+        const grain = fbm2D(u * 10, v * 10, 3, 2.0, 0.5, 2521);
+        return {
+          r: 108 + feather * 20 + grain * 18,
+          g: 84 + feather * 16 + grain * 15,
+          b: 58 + feather * 12 + grain * 10,
+          rough: 0.66 - feather * 0.08,
+          metal: 0.0,
+          h: 0.5 + feather * 0.24,
+        };
+      })
+    ),
+    songbirdBreast: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const feather = directionalStreaks(u, v, 0.05, 4, 14, 2551);
+        const glow = fbm2D(u * 7, v * 7, 2, 2.0, 0.5, 2557);
+        return {
+          r: 204 + feather * 18 + glow * 16,
+          g: 108 + feather * 14 + glow * 12,
+          b: 52 + feather * 10 + glow * 8,
+          rough: 0.7 - feather * 0.06,
+          metal: 0.0,
+          h: 0.52 + feather * 0.18,
+        };
+      })
+    ),
   };
 }
 
@@ -666,7 +788,9 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       return group;
     }
 
-    const geo = new THREE.BoxGeometry(0.38, 0.38, 0.38);
+    const isCactus = bdef.id === BLOCK_IDS.CACTUS;
+    const isSnowLayer = bdef.id === BLOCK_IDS.SNOW_LAYER;
+    const geo = new THREE.BoxGeometry(isCactus ? 0.32 : 0.38, isSnowLayer ? 0.14 : 0.38, isCactus ? 0.32 : 0.38);
     // Map face UVs cleanly to top/side/bottom/front tiles (+Z face = 4 shows front if present)
     const uvAttr = geo.attributes.uv;
     const frontTile = bdef.tileFront ?? bdef.tileSide;
@@ -946,6 +1070,161 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
 
   return group;
 }
+
+// ============================================================================
+// SEAGULL & LAND SONGBIRD VOXEL PBR MODELS (+Z forward)
+// ============================================================================
+
+export function createBirdRig(species: BirdSpecies): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const eyelids: THREE.Object3D[] = [];
+  const wingPivots: THREE.Object3D[] = [];
+  const legs: CreatureRig['legs'] = [];
+  let boxCount = 0;
+  const materials: THREE.MeshStandardMaterial[] = [];
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    if (!materials.includes(mat)) materials.push(mat);
+    return m;
+  };
+
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.14, 0);
+  bodyPivot.add(torso);
+
+  const headPivot = new THREE.Group();
+  bodyPivot.add(headPivot);
+
+  const tailPivot = new THREE.Group();
+  bodyPivot.add(tailPivot);
+
+  if (species === 'seagull') {
+    // Sleek Coastal Seagull (+Z forward, wingspan ~1.36m)
+    box(torso, 0.22, 0.17, 0.42, 0, 0, 0, lib.seagullWhite); // Streamlined chest & belly
+    box(torso, 0.18, 0.10, 0.18, 0, 0.02, 0.21, lib.seagullWhite); // Chest taper
+    box(torso, 0.20, 0.055, 0.30, 0, 0.08, -0.02, lib.seagullSlate); // Slate-grey mantle
+
+    // Head & Hooked Yellow Beak with Red Spot
+    headPivot.position.set(0, 0.20, 0.20);
+    box(headPivot, 0.15, 0.14, 0.16, 0, 0.04, 0.04, lib.seagullWhite); // Head cranium
+    box(headPivot, 0.055, 0.042, 0.13, 0, 0.015, 0.16, lib.beakGold); // Upper bill
+    box(headPivot, 0.042, 0.024, 0.045, 0, -0.004, 0.205, lib.combRed); // Signature red gonys spot
+    for (const sx of [-1, 1]) {
+      box(headPivot, 0.02, 0.036, 0.036, sx * 0.078, 0.055, 0.07, lib.darkDetail);
+      const lid = box(headPivot, 0.024, 0.04, 0.04, sx * 0.079, 0.075, 0.07, lib.seagullWhite);
+      lid.scale.y = 0.05;
+      eyelids.push(lid);
+    }
+
+    // Fanned White Tail with dark subterminal band
+    tailPivot.position.set(0, 0.15, -0.21);
+    box(tailPivot, 0.22, 0.03, 0.18, 0, 0, -0.08, lib.seagullWhite);
+    box(tailPivot, 0.20, 0.032, 0.035, 0, 0.002, -0.15, lib.darkDetail);
+
+    // Swept Multi-Segment Gull Wings (left index 0 = -X, right index 1 = +X)
+    for (const sx of [-1, 1]) {
+      const wing = new THREE.Group();
+      wing.position.set(sx * 0.11, 0.18, 0.04);
+      bodyPivot.add(wing);
+      box(wing, 0.30, 0.038, 0.18, sx * 0.15, 0, -0.01, lib.seagullSlate, 0, sx * -0.08, 0);
+      box(wing, 0.28, 0.032, 0.14, sx * 0.40, 0.008, -0.07, lib.seagullSlate, 0, sx * -0.28, 0);
+      box(wing, 0.16, 0.026, 0.095, sx * 0.58, 0.012, -0.15, lib.darkDetail, 0, sx * -0.38, 0); // Black wingtips
+      wingPivots.push(wing);
+    }
+
+    // Tucked orange webbed feet
+    for (const sx of [-1, 1]) {
+      const hip = new THREE.Group();
+      hip.position.set(sx * 0.055, 0.06, -0.06);
+      bodyPivot.add(hip);
+      box(hip, 0.03, 0.09, 0.03, 0, -0.04, 0, lib.beakGold, 0.55, 0, 0);
+      box(hip, 0.055, 0.018, 0.065, 0, -0.08, -0.03, lib.beakGold);
+      legs.push({ hip, knee: null });
+    }
+  } else {
+    // Agile Land Songbird (Robin/Thrush plumage, wingspan ~0.72m)
+    box(torso, 0.15, 0.135, 0.23, 0, 0.01, 0, lib.songbirdBack); // Olive-chestnut dorsal body
+    box(torso, 0.14, 0.105, 0.16, 0, -0.015, 0.045, lib.songbirdBreast); // Warm robin-amber breast
+
+    // Rounded Songbird Head & Pointed Beak
+    headPivot.position.set(0, 0.19, 0.105);
+    box(headPivot, 0.13, 0.125, 0.13, 0, 0.04, 0.03, lib.songbirdBack);
+    box(headPivot, 0.11, 0.055, 0.05, 0, 0.0, 0.075, lib.songbirdBreast); // Warm throat
+    box(headPivot, 0.034, 0.028, 0.075, 0, 0.025, 0.125, lib.darkDetail); // Fine pointed beak
+    for (const sx of [-1, 1]) {
+      box(headPivot, 0.018, 0.032, 0.032, sx * 0.067, 0.052, 0.045, lib.darkDetail);
+      box(headPivot, 0.01, 0.012, 0.012, sx * 0.07, 0.06, 0.052, lib.eyeWhite); // Bright eye glint
+      const lid = box(headPivot, 0.022, 0.036, 0.036, sx * 0.068, 0.07, 0.045, lib.songbirdBack);
+      lid.scale.y = 0.05;
+      eyelids.push(lid);
+    }
+
+    // Slender Flicking Tail
+    tailPivot.position.set(0, 0.15, -0.11);
+    box(tailPivot, 0.085, 0.025, 0.17, 0, 0.01, -0.08, lib.songbirdBack, 0.18, 0, 0);
+
+    // Feathered Woodland Wings with pale wingbar
+    for (const sx of [-1, 1]) {
+      const wing = new THREE.Group();
+      wing.position.set(sx * 0.075, 0.16, 0.01);
+      bodyPivot.add(wing);
+      box(wing, 0.18, 0.032, 0.12, sx * 0.09, 0, -0.01, lib.songbirdBack, 0, sx * -0.1, 0);
+      box(wing, 0.14, 0.034, 0.024, sx * 0.09, 0.004, 0.02, lib.wool, 0, sx * -0.1, 0); // Wingbar
+      box(wing, 0.12, 0.026, 0.09, sx * 0.22, 0.004, -0.045, lib.darkDetail, 0, sx * -0.24, 0);
+      wingPivots.push(wing);
+    }
+
+    // Slender perching legs
+    for (const sx of [-1, 1]) {
+      const hip = new THREE.Group();
+      hip.position.set(sx * 0.04, 0.07, -0.01);
+      bodyPivot.add(hip);
+      box(hip, 0.022, 0.085, 0.022, 0, -0.04, 0, lib.hoofDark);
+      box(hip, 0.04, 0.016, 0.05, 0, -0.085, 0.015, lib.hoofDark);
+      legs.push({ hip, knee: null });
+    }
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot: null,
+    eyelids,
+    tailPivot,
+    ears: [],
+    legs,
+    arms: [],
+    wingPivots,
+    boxCount,
+    materials,
+  };
+}
+
 
 // Render offscreen 3D PBR Inventory Icons once using shared studio light & envMap (§11)
 export function renderAllItemIcons(
@@ -2095,4 +2374,149 @@ export function updatePlayerArmorVisuals(
     rig.armorGroups.rightBoot[t].visible = bTier === t;
   }
 }
+
+// ============================================================================
+// SEA TURTLE & EGG CLUTCH VOXEL PBR MODELS
+// ============================================================================
+
+export function createTurtleRig(isBaby = false): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const eyelids: THREE.Object3D[] = [];
+  const wingPivots: THREE.Object3D[] = []; // Front sweeping sea-turtle flippers
+  const arms: CreatureRig['arms'] = []; // Rear paddle flippers
+  let boxCount = 0;
+  const materials: THREE.MeshStandardMaterial[] = [];
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    if (!materials.includes(mat)) materials.push(mat);
+    return m;
+  };
+
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.22, 0);
+  bodyPivot.add(torso);
+
+  // Domed Sea Turtle Carapace + Warm Plastron Belly (+Z forward)
+  box(torso, 0.72, 0.20, 0.84, 0, 0.02, 0, lib.turtleShell); // Main shell
+  box(torso, 0.54, 0.10, 0.66, 0, 0.14, -0.02, lib.turtleShell); // Upper dorsal scutes dome
+  box(torso, 0.34, 0.05, 0.44, 0, 0.20, -0.03, lib.turtleShell); // Center ridge scutes
+  box(torso, 0.80, 0.08, 0.90, 0, -0.04, 0, lib.turtleShell); // Carapace outer rim
+  box(torso, 0.62, 0.09, 0.76, 0, -0.10, 0.01, lib.turtlePlastron); // Cream plastron belly
+
+  // Articulated Neck + Head
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.20, 0.43);
+  bodyPivot.add(headPivot);
+  box(headPivot, 0.18, 0.15, 0.14, 0, -0.01, 0.05, lib.turtleSkin); // Neck
+  box(headPivot, 0.24, 0.20, 0.26, 0, 0.02, 0.18, lib.turtleSkin); // Head cranium
+  box(headPivot, 0.16, 0.08, 0.10, 0, -0.02, 0.32, lib.turtlePlastron); // Beak/snout accent
+
+  for (const sx of [-1, 1]) {
+    box(headPivot, 0.03, 0.06, 0.06, sx * 0.122, 0.05, 0.22, lib.eyeWhite);
+    box(headPivot, 0.035, 0.04, 0.04, sx * 0.126, 0.05, 0.23, lib.darkDetail);
+    const lid = box(headPivot, 0.04, 0.065, 0.065, sx * 0.127, 0.09, 0.22, lib.turtleSkin);
+    lid.scale.y = 0.05;
+    eyelids.push(lid);
+  }
+
+  // Short Rear Tail
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(0, 0.16, -0.44);
+  bodyPivot.add(tailPivot);
+  box(tailPivot, 0.10, 0.08, 0.18, 0, -0.02, -0.07, lib.turtleSkin);
+
+  // Front Swept Pectoral Flippers (wingPivots)
+  for (const sx of [-1, 1]) {
+    const flipper = new THREE.Group();
+    flipper.position.set(sx * 0.36, 0.16, 0.24);
+    bodyPivot.add(flipper);
+    box(flipper, 0.42, 0.065, 0.18, sx * 0.20, -0.02, -0.04, lib.turtleSkin, 0, sx * 0.24, sx * -0.08);
+    box(flipper, 0.22, 0.05, 0.12, sx * 0.40, -0.03, -0.10, lib.turtleSkin, 0, sx * 0.36, sx * -0.12);
+    wingPivots.push(flipper);
+  }
+
+  // Rear Paddle Flippers (arms)
+  for (const sx of [-1, 1]) {
+    const rear = new THREE.Group();
+    rear.position.set(sx * 0.26, 0.15, -0.34);
+    bodyPivot.add(rear);
+    box(rear, 0.22, 0.055, 0.16, sx * 0.09, -0.02, -0.10, lib.turtleSkin, 0, sx * -0.35, 0);
+    arms.push({ shoulder: rear, elbow: null });
+  }
+
+  if (isBaby) {
+    root.scale.setScalar(0.42);
+    headPivot.scale.setScalar(1.24);
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot: null,
+    eyelids,
+    tailPivot,
+    ears: [],
+    legs: [],
+    arms,
+    wingPivots,
+    boxCount,
+    materials,
+  };
+}
+
+export function createTurtleEggClutchMesh(eggCount: number): THREE.Group {
+  const lib = getSharedMaterialLib();
+  const group = new THREE.Group();
+
+  // Subtle excavated sandy nest basin
+  const mound = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.055, 0.72), lib.turtleSandNest);
+  mound.position.set(0, 0.025, 0);
+  mound.receiveShadow = true;
+  group.add(mound);
+
+  const offsets: Array<[number, number, number, number, number]> = [
+    [-0.12, 0.12, -0.08, 0.14, 0.22],
+    [0.13, 0.13, 0.06, -0.18, -0.15],
+    [-0.02, 0.11, 0.15, 0.16, -0.24],
+  ];
+
+  const count = Math.max(1, Math.min(3, eggCount));
+  for (let i = 0; i < count; i++) {
+    const [ex, ey, ez, rx, rz] = offsets[i];
+    const egg = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.21, 0.16), lib.turtleEgg);
+    egg.position.set(ex, ey, ez);
+    egg.rotation.set(rx, i * 0.9, rz);
+    egg.castShadow = true;
+    egg.receiveShadow = true;
+    group.add(egg);
+  }
+
+  return group;
+}
+
 

@@ -77,10 +77,10 @@ export function createAtmosphericSkyMaterial(): { material: THREE.ShaderMaterial
         float up = max(dir.y, 0.001);
 
         // Rayleigh + Mie atmospheric scattering with smooth Golden Hour -> Blue Hour -> Night curve
-        float tDay = clamp((sunElev - (-0.28)) / (0.34 - (-0.28)), 0.0, 1.0);
+        float tDay = clamp((sunElev - (-0.34)) / (0.40 - (-0.34)), 0.0, 1.0);
         float dayFactor = tDay * tDay * tDay * (tDay * (tDay * 6.0 - 15.0) + 10.0);
-        float goldenFactor = exp(-pow((sunElev - 0.12) / 0.18, 2.0));
-        float twilightFactor = exp(-pow((sunElev + 0.02) / 0.16, 2.0));
+        float goldenFactor = exp(-pow((sunElev - 0.12) / 0.19, 2.0));
+        float twilightFactor = exp(-pow((sunElev + 0.02) / 0.17, 2.0));
 
         vec3 zenithDay = vec3(0.12, 0.36, 0.78);
         vec3 horizonDay = vec3(0.62, 0.79, 0.94);
@@ -225,10 +225,12 @@ export function createTerrainMaterials(
           attribute float aSkyOcc;
           attribute vec3 aTint;
           attribute float aSway;
+          attribute float aSnowWeight;
           attribute vec4 aUvRect;
           varying float vAO;
           varying float vSkyOcc;
           varying vec3 vTint;
+          varying float vSnowWeight;
           varying vec3 vWorldPos;
           varying vec3 vWorldNorm;
           varying vec4 vUvRect;
@@ -243,6 +245,7 @@ export function createTerrainMaterials(
           vAO = aAO;
           vSkyOcc = aSkyOcc;
           vTint = aTint;
+          vSnowWeight = aSnowWeight;
           vUvRect = aUvRect;
           vec4 wpInit = modelMatrix * vec4(transformed, 1.0);
           if (aSway > 0.01) {
@@ -265,6 +268,7 @@ export function createTerrainMaterials(
           varying float vAO;
           varying float vSkyOcc;
           varying vec3 vTint;
+          varying float vSnowWeight;
           varying vec3 vWorldPos;
           varying vec3 vWorldNorm;
           varying vec4 vUvRect;
@@ -334,9 +338,21 @@ export function createTerrainMaterials(
           float localWet = uWetness * upExposure * vSkyOcc;
           diffuseColor.rgb *= mix(1.0, 0.58, localWet);
 
-          // Snow accumulation on upward faces softened by vertex AO
+          // Subtle winter frost rime on upward terrain faces + rich snow-white tree foliage when snowing
           float snowMask = smoothstep(0.15, 0.85, uSnowAmount * upExposure * vSkyOcc * (0.75 + 0.25 * macroSample.g));
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.92, 0.95, 0.99), snowMask * 0.88);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.9, 0.95, 1.0), snowMask * ${isCutout ? '0.10' : '0.22'});
+          if (vSnowWeight > 0.5) {
+            float leafTop = smoothstep(-0.2, 0.75, vWorldNorm.y);
+            float canopyCoat = smoothstep(0.08, 0.86, uSnowAmount * (0.68 + 0.32 * leafTop) * (0.50 + 0.50 * vSkyOcc) * (0.82 + 0.18 * macroSample.g));
+            #ifdef USE_MAP
+              float leafDetail = clamp(dot(sampledDiffuseColor.rgb, vec3(0.30, 0.55, 0.15)) * 1.55, 0.64, 1.12);
+            #else
+              float leafDetail = 1.0;
+            #endif
+            vec3 snowyLeafCol = vec3(0.93, 0.96, 1.0) * mix(1.0, leafDetail, 0.42);
+            diffuseColor.rgb = mix(diffuseColor.rgb, snowyLeafCol, canopyCoat * 0.88);
+            snowMask = max(snowMask, canopyCoat);
+          }
         `
         )
         .replace(
@@ -351,7 +367,7 @@ export function createTerrainMaterials(
           // Wetness reduces roughness exponentially for wet ground/puddle reflections
           roughnessFactor = mix(roughnessFactor, 0.12, localWet * 0.9);
           // Snow is crisp semi-matte crystalline
-          roughnessFactor = mix(roughnessFactor, 0.45, snowMask * 0.7);
+          roughnessFactor = mix(roughnessFactor, 0.45, snowMask * 0.5);
         `
         )
         .replace(
@@ -393,7 +409,8 @@ export function createTerrainMaterials(
           // Subsurface Scattering approximation for leaves & plants
           vec3 viewDirW_sss = normalize(cameraPosition - vWorldPos);
           float backLit = pow(max(dot(-viewDirW_sss, normalize(uSunDir)), 0.0), 2.2);
-          reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.85, 1.05, 0.45) * backLit * 0.72 * max(uSunDir.y + 0.1, 0.0);
+          vec3 sssTint = mix(vec3(0.85, 1.05, 0.45), vec3(0.76, 0.88, 0.98), clamp(uSnowAmount * vSnowWeight, 0.0, 1.0));
+          reflectedLight.directDiffuse += diffuseColor.rgb * sssTint * backLit * 0.72 * smoothstep(-0.12, 0.25, uSunDir.y);
           `
               : ''
           }
@@ -594,7 +611,7 @@ export function createWaterMaterial(): {
         vec3 reflCol = mix(uSkyHorizon, uSkyZenith, pow(reflUp, 0.55));
 
         float sunElev = uSunDir.y;
-        float tW = clamp((sunElev - (-0.28)) / (0.34 - (-0.28)), 0.0, 1.0);
+        float tW = clamp((sunElev - (-0.34)) / (0.40 - (-0.34)), 0.0, 1.0);
         float dayFactor = tW * tW * tW * (tW * (tW * 6.0 - 15.0) + 10.0);
         float sunsetFactor = exp(-pow((sunElev - 0.02) / 0.16, 2.0));
 

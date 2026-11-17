@@ -19,7 +19,7 @@ export const SAVE_STORAGE_KEY = 'terralith_save_v1';
 export type GameMode = 'survival' | 'creative';
 export type Language = 'de' | 'en';
 export type QualityPresetName = 'Niedrig' | 'Mittel' | 'Hoch' | 'Ultra';
-export type MaterialClass = 'grass' | 'dirt' | 'sand' | 'stone' | 'wood' | 'leaf' | 'plant' | 'water';
+export type MaterialClass = 'grass' | 'dirt' | 'sand' | 'stone' | 'wood' | 'leaf' | 'plant' | 'water' | 'snow';
 
 export const BLOCK_IDS = {
   AIR: 0,
@@ -43,6 +43,14 @@ export const BLOCK_IDS = {
   RUIN_BRICK: 18,
   RUIN_LANTERN: 19,
   TREASURE_CHEST: 20,
+  DANDELION: 21,
+  CORNFLOWER: 22,
+  TULIP_ORANGE: 23,
+  DAISY: 24,
+  LAVENDER: 25,
+  BLUEBELL: 26,
+  CACTUS: 27,
+  SNOW_LAYER: 28,
 } as const;
 
 export type BlockId = (typeof BLOCK_IDS)[keyof typeof BLOCK_IDS];
@@ -70,7 +78,7 @@ export interface BlockDef {
   sss?: boolean;
 }
 
-// Tile indices in the 6x6 PBR atlas (4px edge-clamp padding each)
+// Tile indices in the 7x6 PBR atlas (4px edge-clamp padding each)
 export const TILE_INDEX = {
   GRASS_TOP: 0,
   GRASS_SIDE: 1,
@@ -100,6 +108,15 @@ export const TILE_INDEX = {
   CHEST_TOP: 25,
   CHEST_SIDE: 26,
   CHEST_FRONT: 27,
+  DANDELION: 28,
+  CORNFLOWER: 29,
+  TULIP_ORANGE: 30,
+  DAISY: 31,
+  LAVENDER: 32,
+  BLUEBELL: 33,
+  CACTUS_SIDE: 34,
+  CACTUS_TOP: 35,
+  SNOW: 36,
 } as const;
 
 export const BLOCKS: Record<number, BlockDef> = {
@@ -251,6 +268,114 @@ export const BLOCKS: Record<number, BlockDef> = {
     tileTop: TILE_INDEX.ROSE,
     tileSide: TILE_INDEX.ROSE,
     tileBottom: TILE_INDEX.ROSE,
+  },
+  [BLOCK_IDS.DANDELION]: {
+    id: BLOCK_IDS.DANDELION,
+    key: 'dandelion',
+    name: 'Löwenzahn',
+    description: 'Sonnengelbe Wiesenblüte mit gezackten Grundblättern.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'dandelion',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.DANDELION,
+    tileSide: TILE_INDEX.DANDELION,
+    tileBottom: TILE_INDEX.DANDELION,
+  },
+  [BLOCK_IDS.CORNFLOWER]: {
+    id: BLOCK_IDS.CORNFLOWER,
+    key: 'cornflower',
+    name: 'Kornblume',
+    description: 'Leuchtend blaue Wiesenblume mit fein gefransten Blütenblättern.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'cornflower',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.CORNFLOWER,
+    tileSide: TILE_INDEX.CORNFLOWER,
+    tileBottom: TILE_INDEX.CORNFLOWER,
+  },
+  [BLOCK_IDS.TULIP_ORANGE]: {
+    id: BLOCK_IDS.TULIP_ORANGE,
+    key: 'tulip_orange',
+    name: 'Feuertulpe',
+    description: 'Kräftig orange-korallene Tulpe auf schlankem Stängel.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'tulip_orange',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.TULIP_ORANGE,
+    tileSide: TILE_INDEX.TULIP_ORANGE,
+    tileBottom: TILE_INDEX.TULIP_ORANGE,
+  },
+  [BLOCK_IDS.DAISY]: {
+    id: BLOCK_IDS.DAISY,
+    key: 'daisy',
+    name: 'Margerite',
+    description: 'Schneeweiße Blütenkrone um ein goldgelbes Zentrum.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'daisy',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.DAISY,
+    tileSide: TILE_INDEX.DAISY,
+    tileBottom: TILE_INDEX.DAISY,
+  },
+  [BLOCK_IDS.LAVENDER]: {
+    id: BLOCK_IDS.LAVENDER,
+    key: 'lavender',
+    name: 'Lavendel',
+    description: 'Duftende violette Ährenblüte sonniger Hügelwiesen.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'lavender',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.LAVENDER,
+    tileSide: TILE_INDEX.LAVENDER,
+    tileBottom: TILE_INDEX.LAVENDER,
+  },
+  [BLOCK_IDS.BLUEBELL]: {
+    id: BLOCK_IDS.BLUEBELL,
+    key: 'bluebell',
+    name: 'Glockenblume',
+    description: 'Zierliche blauviolette Nickblüte am schattigen Waldrand.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'bluebell',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.BLUEBELL,
+    tileSide: TILE_INDEX.BLUEBELL,
+    tileBottom: TILE_INDEX.BLUEBELL,
   },
   [BLOCK_IDS.GRAVEL]: {
     id: BLOCK_IDS.GRAVEL,
@@ -475,7 +600,63 @@ export const BLOCKS: Record<number, BlockDef> = {
     tileFront: TILE_INDEX.CHEST_FRONT,
     tileBottom: TILE_INDEX.CHEST_TOP,
   },
+  [BLOCK_IDS.CACTUS]: {
+    id: BLOCK_IDS.CACTUS,
+    key: 'cactus',
+    name: 'Kaktus',
+    description: 'Stacheliger Wüstenkaktus. Verursacht Schaden bei Berührung; wächst nur auf Sand.',
+    hardness: 0.45,
+    requiredTool: 'none',
+    drop: 'cactus',
+    transparent: true,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.CACTUS_TOP,
+    tileSide: TILE_INDEX.CACTUS_SIDE,
+    tileBottom: TILE_INDEX.CACTUS_TOP,
+  },
+  [BLOCK_IDS.SNOW_LAYER]: {
+    id: BLOCK_IDS.SNOW_LAYER,
+    key: 'snow_layer',
+    name: 'Schneeschicht',
+    description: 'Feiner Pulverschnee in 8 Schichthöhen; wächst bei Schneefall natürlich an.',
+    hardness: 0.25,
+    requiredTool: 'none',
+    drop: 'snow_layer',
+    transparent: true,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'snow',
+    placeable: true,
+    tileTop: TILE_INDEX.SNOW,
+    tileSide: TILE_INDEX.SNOW,
+    tileBottom: TILE_INDEX.SNOW,
+  },
 };
+
+export const FLOWER_BLOCK_IDS: BlockId[] = [
+  BLOCK_IDS.ROSE,
+  BLOCK_IDS.DANDELION,
+  BLOCK_IDS.CORNFLOWER,
+  BLOCK_IDS.TULIP_ORANGE,
+  BLOCK_IDS.DAISY,
+  BLOCK_IDS.LAVENDER,
+  BLOCK_IDS.BLUEBELL,
+];
+
+const FLOWER_BLOCK_SET = new Set<number>(FLOWER_BLOCK_IDS);
+
+export function isFlowerBlock(id: number): boolean {
+  return FLOWER_BLOCK_SET.has(id);
+}
+
+export function isLandPlant(id: number): boolean {
+  return id === BLOCK_IDS.TALL_GRASS || FLOWER_BLOCK_SET.has(id);
+}
 
 // Exact 9 user-facing blocks
 export const PLACEABLE_BLOCK_IDS: BlockId[] = [
@@ -579,12 +760,76 @@ export const ITEMS: Record<string, ItemDef> = {
     blockId: BLOCK_IDS.ROSE,
     maxStack: 64,
   },
+  dandelion: {
+    id: 'dandelion',
+    name: 'Löwenzahn',
+    description: 'Leuchtend gelbe Wiesenblüte.',
+    category: 'block',
+    blockId: BLOCK_IDS.DANDELION,
+    maxStack: 64,
+  },
+  cornflower: {
+    id: 'cornflower',
+    name: 'Kornblume',
+    description: 'Kräftig blaue Sommerblume.',
+    category: 'block',
+    blockId: BLOCK_IDS.CORNFLOWER,
+    maxStack: 64,
+  },
+  tulip_orange: {
+    id: 'tulip_orange',
+    name: 'Feuertulpe',
+    description: 'Warme orange-rote Gartentulpe.',
+    category: 'block',
+    blockId: BLOCK_IDS.TULIP_ORANGE,
+    maxStack: 64,
+  },
+  daisy: {
+    id: 'daisy',
+    name: 'Margerite',
+    description: 'Weiße Blütenkrone mit Sonnenschein-Zentrum.',
+    category: 'block',
+    blockId: BLOCK_IDS.DAISY,
+    maxStack: 64,
+  },
+  lavender: {
+    id: 'lavender',
+    name: 'Lavendel',
+    description: 'Aromatische violette Ährenblüte.',
+    category: 'block',
+    blockId: BLOCK_IDS.LAVENDER,
+    maxStack: 64,
+  },
+  bluebell: {
+    id: 'bluebell',
+    name: 'Glockenblume',
+    description: 'Zarte Wald-Glockenblume.',
+    category: 'block',
+    blockId: BLOCK_IDS.BLUEBELL,
+    maxStack: 64,
+  },
   gravel: {
     id: 'gravel',
     name: 'Gravel',
     description: 'Grobe Kiesel, fällt ohne Auflage.',
     category: 'block',
     blockId: BLOCK_IDS.GRAVEL,
+    maxStack: 64,
+  },
+  cactus: {
+    id: 'cactus',
+    name: 'Kaktus',
+    description: 'Stacheliger Wüstenkaktus. Verursacht Schaden bei Kontakt; nur auf Sand platzierbar.',
+    category: 'block',
+    blockId: BLOCK_IDS.CACTUS,
+    maxStack: 64,
+  },
+  snow_layer: {
+    id: 'snow_layer',
+    name: 'Schneeschicht',
+    description: 'Schichtbarer Pulverschnee. Rechtsklick auf vorhandenen Schnee lässt die Schicht anwachsen.',
+    category: 'block',
+    blockId: BLOCK_IDS.SNOW_LAYER,
     maxStack: 64,
   },
   planks: {
@@ -1665,6 +1910,13 @@ export const AI_CONFIG = {
   maxAnimals: 28,
   maxFish: 14,
   maxDolphins: 8,
+  maxTurtles: 12,
+  maxBirds: 16,
+  maxTurtleNests: 10,
+  turtleEggIncubationSec: 20,
+  turtleSwimDurationSec: 26,
+  turtleEggLayCooldownSec: 55,
+  turtleHatchlingGrowthSec: 24,
   maxPathCalcsPerFrame: 4,
   maxPerceptionRaycastsPerFrame: 64,
   pathServerBudgetMs: 1.5,

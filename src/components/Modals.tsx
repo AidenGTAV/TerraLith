@@ -1,19 +1,33 @@
 import React from 'react';
 import {
   QUALITY_ORDER,
+  WEATHER_DEFS,
   type GameSettings,
   type Language,
   type QualityPresetName,
+  type WeatherId,
 } from '../game/constants';
-import { getQualityLabel, getUI } from '../game/i18n';
+import { getQualityLabel, getUI, getWeatherLabel } from '../game/i18n';
 
 interface SettingsModalProps {
   settings: GameSettings;
   onChange: (next: GameSettings) => void;
   onClose: () => void;
+  weatherId?: WeatherId;
+  weatherIntensity?: number;
+  onChangeWeather?: (id: WeatherId, intensity: number) => void;
+  onChangeWeatherIntensity?: (intensity: number) => void;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange, onClose }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  onChange,
+  onClose,
+  weatherId,
+  weatherIntensity,
+  onChangeWeather,
+  onChangeWeatherIntensity,
+}) => {
   const lang = settings.language;
   const ui = getUI(lang);
 
@@ -151,6 +165,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
             />
           </label>
 
+          {/* In-Game Weather & Intensity (1–10) */}
+          {weatherId && weatherIntensity !== undefined && onChangeWeather && onChangeWeatherIntensity && (
+            <div className="border-t border-white/10 pt-3 space-y-3">
+              <div>
+                <div className="text-xs font-semibold text-slate-300 mb-1.5">{ui.weatherSetting}</div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(Object.keys(WEATHER_DEFS) as WeatherId[]).map((wId) => (
+                    <button
+                      key={wId}
+                      type="button"
+                      onClick={() => onChangeWeather(wId, weatherIntensity)}
+                      className={`game-btn py-1.5 px-2 text-[11px] truncate ${
+                        weatherId === wId ? 'game-btn-primary' : ''
+                      }`}
+                    >
+                      {getWeatherLabel(wId, lang)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <label className="block">
+                <div className="flex justify-between text-xs mb-1">
+                  <span>{ui.weatherIntensityLabel}</span>
+                  <span className="font-mono-tabular text-amber-300">
+                    {ui.weatherStagePrefix} {weatherIntensity} / 10
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  step={1}
+                  value={weatherIntensity}
+                  onChange={(e) => onChangeWeatherIntensity(Number(e.target.value))}
+                  className="voxel-range w-full"
+                />
+              </label>
+            </div>
+          )}
+
           {/* Toggles */}
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
@@ -270,7 +324,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
 };
 
 interface DeathModalProps {
-  cause?: 'generic' | 'drowning';
+  cause?: 'generic' | 'drowning' | 'cactus';
   language: Language;
   onRespawn: () => void;
   onMainMenu: () => void;
@@ -288,12 +342,20 @@ export const DeathModal: React.FC<DeathModalProps> = ({
       ? language === 'en'
         ? 'You Drowned'
         : 'Du bist ertrunken'
+      : cause === 'cactus'
+      ? language === 'en'
+        ? 'Pricked to Death'
+        : 'Vom Kaktus gestochen'
       : ui.deathTitle;
   const sub =
     cause === 'drowning'
       ? language === 'en'
         ? 'You ran out of oxygen underwater. Your world & blocks are safe.'
         : 'Dir ist unter Wasser die Luft ausgegangen. Deine Welt bleibt erhalten.'
+      : cause === 'cactus'
+      ? language === 'en'
+        ? 'You walked into a spiky desert cactus. Your world & blocks remain safe.'
+        : 'Ein stacheliger Wüstenkaktus hat dich zu oft gestochen. Deine Welt bleibt erhalten.'
       : ui.deathSubtitle;
 
   return (

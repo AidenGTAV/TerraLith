@@ -2,21 +2,30 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BLOCK_IDS,
+  BLOCKS,
+  FLOWER_BLOCK_IDS,
   ITEMS,
   PLACEABLE_BLOCK_IDS,
   RECIPES,
   QUALITY_PRESETS,
+  TILE_INDEX,
   WATER_LEVEL,
   WEATHER_DEFS,
+  isFlowerBlock,
+  isLandPlant,
 } from './constants';
 import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, fbm2D, worley2D } from './noise';
 import { injectSaveIntoStandaloneHtml } from './exportHtml';
 import {
   addItemToInventory,
   applyArmorDamageReduction,
+  CACTUS_CONTACT_DAMAGE,
+  CACTUS_INSET,
   canSprintWithHunger,
+  clampWeatherIntensity,
   computeArmorDefense,
   computeDayNightAtmosphere,
+  computeSunDirection,
   craftFromGrid,
   createBoatPhysicsState,
   createFurnaceState,
@@ -24,25 +33,43 @@ import {
   createInitialInventory,
   damageEquippedArmor,
   damageToolInSlot,
+  DEFAULT_WEATHER_INTENSITY,
+  doesPlayerAabbOverlapBlock,
+  EAT_BITE_INTERVAL_SEC,
+  EAT_DURATION_SEC,
   equipArmorFromSlot,
   executeQuickCraft,
+  findTouchingCactus,
   generateBuriedTreasureChestLoot,
   generateSunkenRuinChestLoot,
   getBlockDrop,
   getBuriedTreasureSiteForRuin,
   getDurabilityInfo,
+  canSnowAccumulateOn,
   getMeleeDamage,
   getMiningDuration,
   getRuinSiteForRegion,
+  getSnowLayerHeight,
+  getWeatherIntensityFactor,
   handleArmorSlotClick,
   handleSlotInteraction,
+  isCactusSupportedOn,
+  isEdibleNow,
+  isSnowLayerSupportedOn,
   isValidFuel,
   MAX_AIR,
   matchCraftingRecipe,
+  pickWeatherIntensity,
+  scaleWeatherParamsByIntensity,
+  SNOW_MAX_LAYERS,
+  SNOW_NATURAL_MAX_LAYERS,
   smootherstep01,
   stepBoatPhysics,
   stepDrowningVitals,
+  stepEatingProgress,
   stepFurnace,
+  stepSnowLayerGrowth,
+  stepSnowLayerMelt,
   stepSurvivalVitals,
 } from './rules';
 import {
@@ -842,3 +869,447 @@ test('day-night atmosphere transitions smoothly across golden hour, twilight, an
   assert.equal(midnight.sunIntensity, 0);
   assert.ok(midnight.moonIntensity > 0.4 && midnight.hemiIntensity >= 0.3);
 });
+
+test('all 7 flower varieties have valid blocks, atlas tiles, drops, DE/EN i18n, and clustered worldgen', async () => {
+  const { VoxelWorld, pickMeadowFlower } = await import('./world');
+  const maxAtlasTiles = 36;
+  const tileSet = new Set<number>();
+
+  assert.equal(FLOWER_BLOCK_IDS.length, 7);
+  assert.equal(isLandPlant(BLOCK_IDS.TALL_GRASS), true);
+  assert.equal(isLandPlant(BLOCK_IDS.STONE), false);
+  assert.equal(isFlowerBlock(BLOCK_IDS.TALL_GRASS), false);
+
+  for (const bid of FLOWER_BLOCK_IDS) {
+    const bdef = BLOCKS[bid];
+    assert.ok(bdef, `Missing BlockDef for flower ${bid}`);
+    assert.equal(bdef.crossBillboard, true);
+    assert.equal(bdef.solid, false);
+    assert.equal(bdef.transparent, true);
+    assert.equal(bdef.materialClass, 'plant');
+    assert.ok(!bdef.tintTop, `Flower ${bdef.key} must not apply green foliage tint`);
+    assert.ok(bdef.tileTop >= 0 && bdef.tileTop < maxAtlasTiles, `Tile index ${bdef.tileTop} exceeds 6x6 atlas`);
+    assert.equal(tileSet.has(bdef.tileTop), false, `Duplicate tile index ${bdef.tileTop} for ${bdef.key}`);
+    tileSet.add(bdef.tileTop);
+
+    assert.equal(isFlowerBlock(bid), true);
+    assert.equal(isLandPlant(bid), true);
+
+    const dropId = getBlockDrop(bid, null);
+    assert.equal(dropId, bdef.key);
+    const idef = ITEMS[dropId!];
+    assert.ok(idef, `Missing ItemDef for ${dropId}`);
+    assert.equal(idef.blockId, bid);
+    assert.equal(idef.category, 'block');
+
+    const deName = getItemName(idef.id, 'de');
+    const enName = getItemName(idef.id, 'en');
+    assert.ok(deName.length > 0 && enName.length > 0);
+    assert.equal(getBlockName(bid, 'en'), enName);
+  }
+
+  assert.equal(TILE_INDEX.BLUEBELL, 33);
+
+  // Worldgen generates multiple distinct flower varieties around spawn meadows and breaks unsupported flowers
+  const world = new VoxelWorld(424242, null as never, null as never, null as never, null as never);
+  const foundFlowers = new Set<number>();
+  let samplePos: { x: number; y: number; z: number } | null = null;
+
+  for (let cz = -3; cz <= 3; cz++) {
+    for (let cx = -3; cx <= 3; cx++) {
+      world.generateChunkData(cx, cz);
+      for (let lz = 0; lz < 16; lz++) {
+        for (let lx = 0; lx < 16; lx++) {
+          const wx = cx * 16 + lx;
+          const wz = cz * 16 + lz;
+          for (let y = WATER_LEVEL + 1; y < 70; y++) {
+            const bid = world.getBlock(wx, y, wz);
+            if (isFlowerBlock(bid)) {
+              foundFlowers.add(bid);
+              if (!samplePos) samplePos = { x: wx, y, z: wz };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(
+    foundFlowers.size >= 5,
+    `Expected at least 5 distinct flower varieties across chunks, found ${foundFlowers.size}`
+  );
+  assert.ok(samplePos, 'Expected at least one flower block in generated chunks');
+
+  // Verify pickMeadowFlower covers all 7 species deterministically across sampled coordinates
+  const pickedSet = new Set<number>();
+  for (let i = 0; i < 200; i++) {
+    pickedSet.add(pickMeadowFlower(i * 11, i * 17, 0.1, 424242));
+  }
+  assert.equal(pickedSet.size, 7);
+
+  // Breaking supporting block underneath a flower clears the unsupported flower cleanly
+  world.setBlock(samplePos.x, samplePos.y - 1, samplePos.z, BLOCK_IDS.AIR, true, false);
+  assert.equal(world.getBlock(samplePos.x, samplePos.y, samplePos.z), BLOCK_IDS.AIR);
+});
+
+test('desert cacti have valid atlas tiles, inset contact detection, desert worldgen, and support cascading', async () => {
+  const { VoxelWorld } = await import('./world');
+  const cactusDef = BLOCKS[BLOCK_IDS.CACTUS];
+  assert.ok(cactusDef);
+  assert.equal(cactusDef.key, 'cactus');
+  assert.equal(cactusDef.solid, true);
+  assert.equal(cactusDef.transparent, true);
+  assert.equal(TILE_INDEX.CACTUS_SIDE, 34);
+  assert.equal(TILE_INDEX.CACTUS_TOP, 35);
+  assert.equal(getBlockDrop(BLOCK_IDS.CACTUS, null), 'cactus');
+  assert.equal(ITEMS.cactus.blockId, BLOCK_IDS.CACTUS);
+  assert.equal(getBlockName(BLOCK_IDS.CACTUS, 'de'), 'Kaktus');
+  assert.equal(getBlockName(BLOCK_IDS.CACTUS, 'en'), 'Cactus');
+  assert.equal(PLACEABLE_BLOCK_IDS.length, 9);
+
+  // Support rules: only sand or another cactus
+  assert.equal(isCactusSupportedOn(BLOCK_IDS.SAND), true);
+  assert.equal(isCactusSupportedOn(BLOCK_IDS.CACTUS), true);
+  assert.equal(isCactusSupportedOn(BLOCK_IDS.GRASS_BLOCK), false);
+  assert.equal(isCactusSupportedOn(BLOCK_IDS.DIRT), false);
+  assert.equal(isCactusSupportedOn(BLOCK_IDS.STONE), false);
+  assert.equal(isCactusSupportedOn(BLOCK_IDS.AIR), false);
+
+  // Contact & inset collision math
+  const radius = 0.32;
+  const height = 1.8;
+  const singleCactusAt = (wx: number, wy: number, wz: number) =>
+    wx === 10 && wy === 27 && wz === 10 ? BLOCK_IDS.CACTUS : BLOCK_IDS.AIR;
+
+  // Player stopped against the inset west edge (x = 10 + 0.0625 - 0.32 = 9.7425) -> no solid penetration, yet contact triggers!
+  const edgeX = 10 + CACTUS_INSET - radius;
+  assert.equal(doesPlayerAabbOverlapBlock(edgeX, 27, 10.5, radius, height, 10, 27, 10, BLOCK_IDS.CACTUS, 0), false);
+  const sideHit = findTouchingCactus(edgeX, 27, 10.5, radius, height, singleCactusAt);
+  assert.deepEqual(sideHit, { wx: 10, wy: 27, wz: 10 });
+  assert.ok(CACTUS_CONTACT_DAMAGE >= 2);
+
+  // Standing on top of cactus triggers contact damage too
+  const topHit = findTouchingCactus(10.5, 28.0, 10.5, radius, height, singleCactusAt);
+  assert.deepEqual(topHit, { wx: 10, wy: 27, wz: 10 });
+
+  // Player walking 0.2m clear of cactus does not take damage
+  const clearHit = findTouchingCactus(9.5, 27, 10.5, radius, height, singleCactusAt);
+  assert.equal(clearHit, null);
+
+  // Desert worldgen spawns spaced 1..3 block tall cacti on SAND
+  const seed = 424242;
+  const world = new VoxelWorld(seed, null as never, null as never, null as never, null as never);
+  let desertCx = 0;
+  let desertCz = 0;
+  let foundDesert = false;
+  for (let rad = 80; rad <= 360 && !foundDesert; rad += 16) {
+    for (let a = 0; a < 16; a++) {
+      const ang = (a / 16) * Math.PI * 2;
+      const tx = Math.round(Math.cos(ang) * rad);
+      const tz = Math.round(Math.sin(ang) * rad);
+      if (getBiomeBlend(tx, tz, seed) > 0.68 && getOceanBlend(tx, tz, seed) < 0.14) {
+        desertCx = Math.floor(tx / 16);
+        desertCz = Math.floor(tz / 16);
+        foundDesert = true;
+        break;
+      }
+    }
+  }
+  assert.ok(foundDesert, 'Expected to locate a desert biome chunk');
+
+  const cactusBases: Array<{ x: number; y: number; z: number; h: number }> = [];
+  for (let dz = -2; dz <= 2; dz++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const cx = desertCx + dx;
+      const cz = desertCz + dz;
+      world.generateChunkData(cx, cz);
+      for (let lz = 0; lz < 16; lz++) {
+        for (let lx = 0; lx < 16; lx++) {
+          const wx = cx * 16 + lx;
+          const wz = cz * 16 + lz;
+          for (let y = WATER_LEVEL + 1; y < 80; y++) {
+            if (world.getBlock(wx, y, wz) === BLOCK_IDS.CACTUS && world.getBlock(wx, y - 1, wz) !== BLOCK_IDS.CACTUS) {
+              assert.equal(world.getBlock(wx, y - 1, wz), BLOCK_IDS.SAND);
+              let h = 1;
+              while (world.getBlock(wx, y + h, wz) === BLOCK_IDS.CACTUS) h++;
+              assert.ok(h >= 1 && h <= 3, `Expected cactus height 1..3, got ${h}`);
+              // Never spawn directly adjacent to another cactus horizontally
+              assert.notEqual(world.getBlock(wx + 1, y, wz), BLOCK_IDS.CACTUS);
+              assert.notEqual(world.getBlock(wx - 1, y, wz), BLOCK_IDS.CACTUS);
+              assert.notEqual(world.getBlock(wx, y, wz + 1), BLOCK_IDS.CACTUS);
+              assert.notEqual(world.getBlock(wx, y, wz - 1), BLOCK_IDS.CACTUS);
+              cactusBases.push({ x: wx, y, z: wz, h });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(cactusBases.length >= 2, `Expected multiple desert cacti, found ${cactusBases.length}`);
+
+  // Breaking supporting sand below cactus clears all stacked cactus blocks above
+  const sampleCactus = cactusBases.find((c) => c.h >= 2) ?? cactusBases[0];
+  world.setBlock(sampleCactus.x, sampleCactus.y - 1, sampleCactus.z, BLOCK_IDS.AIR, true, false);
+  for (let dy = 0; dy < sampleCactus.h; dy++) {
+    assert.equal(world.getBlock(sampleCactus.x, sampleCactus.y + dy, sampleCactus.z), BLOCK_IDS.AIR);
+  }
+});
+
+test('snow layers have valid block/item/tile metadata, fractional AABB heights, growth, melting, and world persistence', async () => {
+  const { VoxelWorld } = await import('./world');
+  const snowDef = BLOCKS[BLOCK_IDS.SNOW_LAYER];
+  assert.ok(snowDef);
+  assert.equal(snowDef.key, 'snow_layer');
+  assert.equal(snowDef.solid, true);
+  assert.equal(snowDef.transparent, true);
+  assert.equal(snowDef.materialClass, 'snow');
+  assert.equal(TILE_INDEX.SNOW, 36);
+  assert.equal(ITEMS.snow_layer.blockId, BLOCK_IDS.SNOW_LAYER);
+  assert.equal(getBlockDrop(BLOCK_IDS.SNOW_LAYER, null), 'snow_layer');
+  assert.equal(getBlockName(BLOCK_IDS.SNOW_LAYER, 'de'), 'Schneeschicht');
+  assert.equal(getBlockName(BLOCK_IDS.SNOW_LAYER, 'en'), 'Snow Layer');
+  assert.equal(PLACEABLE_BLOCK_IDS.length, 9);
+
+  // Shovels clear snow layers noticeably faster than bare hand
+  assert.ok(getMiningDuration(BLOCK_IDS.SNOW_LAYER, 'shovel', false) < getMiningDuration(BLOCK_IDS.SNOW_LAYER, null, false) * 0.4);
+
+  // Fractional height curve (1/8 to 8/8)
+  assert.equal(SNOW_MAX_LAYERS, 8);
+  assert.equal(SNOW_NATURAL_MAX_LAYERS, 6);
+  assert.equal(getSnowLayerHeight(1), 0.125);
+  assert.equal(getSnowLayerHeight(4), 0.5);
+  assert.equal(getSnowLayerHeight(8), 1.0);
+
+  // Accumulation eligibility: meadows/stone/sand(coast) yes, hot desert sand/water/cactus no
+  assert.equal(canSnowAccumulateOn(BLOCK_IDS.GRASS_BLOCK, 0.1), true);
+  assert.equal(canSnowAccumulateOn(BLOCK_IDS.SAND, 0.2), true);
+  assert.equal(canSnowAccumulateOn(BLOCK_IDS.SAND, 0.9), false);
+  assert.equal(canSnowAccumulateOn(BLOCK_IDS.WATER, 0.0), false);
+  assert.equal(canSnowAccumulateOn(BLOCK_IDS.CACTUS, 0.0), false);
+  assert.equal(isSnowLayerSupportedOn(BLOCK_IDS.GRASS_BLOCK), true);
+  assert.equal(isSnowLayerSupportedOn(BLOCK_IDS.AIR), false);
+  assert.equal(isSnowLayerSupportedOn(BLOCK_IDS.WATER), false);
+
+  // Growth steps 0 -> 1 -> ... -> SNOW_NATURAL_MAX_LAYERS (6), then caps
+  let bid: number = BLOCK_IDS.AIR;
+  let layers = 0;
+  for (let i = 1; i <= SNOW_NATURAL_MAX_LAYERS; i++) {
+    const g = stepSnowLayerGrowth(bid, layers, BLOCK_IDS.GRASS_BLOCK, 0.1);
+    assert.equal(g.changed, true);
+    assert.equal(g.nextBlockId, BLOCK_IDS.SNOW_LAYER);
+    assert.equal(g.nextLayers, i);
+    bid = g.nextBlockId;
+    layers = g.nextLayers;
+  }
+  const capped = stepSnowLayerGrowth(bid, layers, BLOCK_IDS.GRASS_BLOCK, 0.1);
+  assert.equal(capped.changed, false);
+  assert.equal(capped.nextLayers, SNOW_NATURAL_MAX_LAYERS);
+
+  // Melting steps down cleanly 3 -> 2 -> 1 -> AIR
+  const m1 = stepSnowLayerMelt(BLOCK_IDS.SNOW_LAYER, 3);
+  assert.equal(m1.changed, true);
+  assert.equal(m1.nextBlockId, BLOCK_IDS.SNOW_LAYER);
+  assert.equal(m1.nextLayers, 2);
+  const mLast = stepSnowLayerMelt(BLOCK_IDS.SNOW_LAYER, 1);
+  assert.equal(mLast.changed, true);
+  assert.equal(mLast.nextBlockId, BLOCK_IDS.AIR);
+  assert.equal(mLast.nextLayers, 0);
+
+  // Fractional AABB overlap respects layer thickness (2 layers = 0.25m)
+  assert.equal(doesPlayerAabbOverlapBlock(10.5, 27.24, 10.5, 0.32, 1.8, 10, 27, 10, BLOCK_IDS.SNOW_LAYER, 0, 2), true);
+  assert.equal(doesPlayerAabbOverlapBlock(10.5, 27.26, 10.5, 0.32, 1.8, 10, 27, 10, BLOCK_IDS.SNOW_LAYER, 0, 2), false);
+
+  // VoxelWorld deposits snow at surface, increments layers, supports breaking below, and round-trips export/load
+  const world = new VoxelWorld(424242, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+  // Clear a known flat sky-exposed spot at (2, *, 2)
+  const groundTop = Math.floor(world.getSurfaceY(2.5, 2.5) - 0.01);
+  if (world.getBlock(2, groundTop + 1, 2) !== BLOCK_IDS.AIR) {
+    world.setBlock(2, groundTop + 1, 2, BLOCK_IDS.AIR, true, false);
+  }
+  const baseId = world.getBlock(2, groundTop, 2);
+  if (baseId === BLOCK_IDS.AIR || baseId === BLOCK_IDS.WATER) {
+    world.setBlock(2, groundTop, 2, BLOCK_IDS.GRASS_BLOCK, true, false);
+  }
+  assert.equal(world.depositSnowAt(2, 2), true);
+  assert.equal(world.getBlock(2, groundTop + 1, 2), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(2, groundTop + 1, 2), 1);
+  assert.ok(Math.abs(world.getSurfaceY(2.5, 2.5) - (groundTop + 1 + 0.125)) < 1e-6);
+
+  assert.equal(world.depositSnowAt(2, 2), true);
+  assert.equal(world.getSnowLayers(2, groundTop + 1, 2), 2);
+  assert.ok(Math.abs(world.getSurfaceY(2.5, 2.5) - (groundTop + 1 + 0.25)) < 1e-6);
+
+  // Export & reload preserves snow layer depth
+  const exportedLayers = world.exportSnowLayers();
+  const world2 = new VoxelWorld(424242, null as never, null as never, null as never, null as never);
+  world2.loadDiffs(world.exportDiffs());
+  world2.loadSnowLayers(exportedLayers);
+  world2.generateChunkData(0, 0);
+  assert.equal(world2.getBlock(2, groundTop + 1, 2), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world2.getSnowLayers(2, groundTop + 1, 2), 2);
+
+  // Breaking supporting block underneath clears snow layer cleanly
+  world2.setBlock(2, groundTop, 2, BLOCK_IDS.AIR, true, false);
+  assert.equal(world2.getBlock(2, groundTop + 1, 2), BLOCK_IDS.AIR);
+  assert.equal(world2.getSnowLayers(2, groundTop + 1, 2), 0);
+});
+
+test('realistic held-to-eat state machine requires sustained hold, triggers chewing bites, and resets on cancel', () => {
+  assert.ok(EAT_DURATION_SEC >= 1.2 && EAT_DURATION_SEC <= 2.5);
+  assert.ok(EAT_BITE_INTERVAL_SEC > 0.15 && EAT_BITE_INTERVAL_SEC < EAT_DURATION_SEC);
+
+  assert.equal(isEdibleNow('cooked_beef', 12, false), true);
+  assert.equal(isEdibleNow('cooked_beef', 20, false), false);
+  assert.equal(isEdibleNow('cooked_beef', 20, true), true);
+  assert.equal(isEdibleNow('golden_apple', 20, false), true); // healRestore allows eating at full hunger
+  assert.equal(isEdibleNow('stone', 10, false), false);
+  assert.equal(isEdibleNow(null, 10, false), false);
+
+  let state = { progress: 0, biteTimer: 0 };
+  let bites = 0;
+  let completed = false;
+
+  // Brief click (0.2s) does NOT complete eating
+  for (let i = 0; i < 4; i++) {
+    const res = stepEatingProgress(state, true, 0.05);
+    state = { progress: res.progress, biteTimer: res.biteTimer };
+    if (res.biteTriggered) bites++;
+    if (res.completed) completed = true;
+  }
+  assert.equal(completed, false);
+  assert.ok(state.progress > 0 && state.progress < 0.25);
+  assert.ok(bites >= 1);
+
+  // Releasing RMB cancels progress cleanly
+  const cancelled = stepEatingProgress(state, false, 0.05);
+  assert.equal(cancelled.progress, 0);
+  assert.equal(cancelled.biteTimer, 0);
+  assert.equal(cancelled.completed, false);
+
+  // Holding full duration completes eating cleanly and fires multiple chew bites
+  state = { progress: 0, biteTimer: 0 };
+  bites = 0;
+  for (let i = 0; i < 40; i++) {
+    const res = stepEatingProgress(state, true, 0.05);
+    state = { progress: res.progress, biteTimer: res.biteTimer };
+    if (res.biteTriggered) bites++;
+    if (res.completed) {
+      completed = true;
+      break;
+    }
+  }
+  assert.equal(completed, true);
+  assert.equal(state.progress, 0);
+  assert.ok(bites >= 4, `Expected multiple chew bites over ${EAT_DURATION_SEC}s, got ${bites}`);
+});
+
+test('sun direction wraps seamlessly across midnight 0.999 -> 0.001 with zero sudden jumps', () => {
+  const beforeMidnight = computeSunDirection(0.999);
+  const afterMidnight = computeSunDirection(0.001);
+  const distMidnight = Math.hypot(
+    beforeMidnight.x - afterMidnight.x,
+    beforeMidnight.y - afterMidnight.y,
+    beforeMidnight.z - afterMidnight.z
+  );
+  assert.ok(distMidnight < 0.02, `Sun direction jumped at midnight wraparound: ${distMidnight}`);
+
+  // Also continuous across 0.249 -> 0.251 (sunrise) and 0.749 -> 0.751 (sunset)
+  const preSet = computeSunDirection(0.749);
+  const postSet = computeSunDirection(0.751);
+  assert.ok(Math.hypot(preSet.x - postSet.x, preSet.y - postSet.y, preSet.z - postSet.z) < 0.02);
+});
+
+test('weather intensity levels 1..10 scale monotonically from weakest (1) to strongest (10)', () => {
+  assert.equal(clampWeatherIntensity(0), 1);
+  assert.equal(clampWeatherIntensity(-5), 1);
+  assert.equal(clampWeatherIntensity(15), 10);
+  assert.equal(clampWeatherIntensity(4.6), 5);
+  assert.equal(clampWeatherIntensity(Number.NaN), DEFAULT_WEATHER_INTENSITY);
+
+  let prevFactor = 0;
+  for (let lv = 1; lv <= 10; lv++) {
+    const f = getWeatherIntensityFactor(lv);
+    assert.ok(f > prevFactor && f <= 1.0001, `Intensity factor must strictly increase at ${lv}`);
+    prevFactor = f;
+  }
+
+  for (const wId of ['rain', 'snow', 'hail', 'thunderstorm', 'windy'] as const) {
+    const base = WEATHER_DEFS[wId];
+    const weak = scaleWeatherParamsByIntensity(base, 1);
+    const mid = scaleWeatherParamsByIntensity(base, 5);
+    const strong = scaleWeatherParamsByIntensity(base, 10);
+
+    assert.ok(weak.windSpeed < mid.windSpeed && mid.windSpeed < strong.windSpeed);
+    assert.ok(weak.cloudDensity <= mid.cloudDensity && mid.cloudDensity <= strong.cloudDensity);
+    assert.ok(weak.lightMultiplier >= mid.lightMultiplier && mid.lightMultiplier >= strong.lightMultiplier);
+    if (base.precipIntensity > 0) {
+      assert.ok(weak.precipIntensity > 0 && weak.precipIntensity < mid.precipIntensity && mid.precipIntensity < strong.precipIntensity);
+    }
+    if (base.snowTarget > 0) {
+      assert.ok(weak.snowTarget < mid.snowTarget && mid.snowTarget < strong.snowTarget);
+    }
+  }
+
+  for (const wId of ['sunny', 'thunderstorm', 'snow'] as const) {
+    for (let i = 0; i < 10; i++) {
+      const p = pickWeatherIntensity(wId, () => i / 10);
+      assert.ok(p >= 1 && p <= 10);
+    }
+  }
+});
+
+test('snow accumulates and melts both on tree canopies and on terrain beneath trees, while opaque roofs block snow', async () => {
+  const { VoxelWorld } = await import('./world');
+  const world = new VoxelWorld(777777, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+
+  // Column (6, *, 6): synthetic open tree canopy above grassy ground
+  const bx = 6;
+  const bz = 6;
+  const groundY = 26;
+  for (let y = groundY + 1; y <= groundY + 12; y++) {
+    world.setBlock(bx, y, bz, BLOCK_IDS.AIR, true, false);
+  }
+  world.setBlock(bx, groundY, bz, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(bx, groundY + 4, bz, BLOCK_IDS.LEAVES, true, false); // Leaf canopy at y=30
+
+  // Deposit snow twice -> canopy tops get snow (<=2 layers) AND ground underneath gets snow layer
+  assert.equal(world.depositSnowAt(bx, bz), true);
+  assert.equal(world.getBlock(bx, groundY + 5, bz), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(bx, groundY + 5, bz), 1);
+  assert.equal(world.getBlock(bx, groundY + 1, bz), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(bx, groundY + 1, bz), 1);
+
+  assert.equal(world.depositSnowAt(bx, bz), true);
+  assert.equal(world.depositSnowAt(bx, bz), true);
+  // Leaves cap gently at 2 layers while ground under tree grows up to 3 layers
+  assert.equal(world.getSnowLayers(bx, groundY + 5, bz), 2);
+  assert.equal(world.getSnowLayers(bx, groundY + 1, bz), 3);
+
+  // Column (7, *, 6): opaque stone roof at y=30 keeps ground cave interior dry & snow-free
+  const rx = 7;
+  for (let y = groundY + 1; y <= groundY + 12; y++) {
+    world.setBlock(rx, y, bz, BLOCK_IDS.AIR, true, false);
+  }
+  world.setBlock(rx, groundY, bz, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(rx, groundY + 4, bz, BLOCK_IDS.STONE, true, false);
+  assert.equal(world.depositSnowAt(rx, bz), true);
+  assert.equal(world.getBlock(rx, groundY + 5, bz), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getBlock(rx, groundY + 1, bz), BLOCK_IDS.AIR);
+
+  // seedSnowAround also seeds snow under trees cleanly
+  const cx = 8;
+  for (let y = groundY + 1; y <= groundY + 12; y++) {
+    world.setBlock(cx, y, bz, BLOCK_IDS.AIR, true, false);
+  }
+  world.setBlock(cx, groundY, bz, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(cx, groundY + 4, bz, BLOCK_IDS.LEAVES, true, false);
+  world.seedSnowAround(cx, bz, 3, 4);
+  assert.equal(world.getBlock(cx, groundY + 1, bz), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(cx, groundY + 1, bz), 3);
+  assert.equal(world.getSnowLayers(cx, groundY + 5, bz), 2);
+});
+
+

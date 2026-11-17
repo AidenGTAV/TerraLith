@@ -9,14 +9,25 @@ import {
   BLOCKS,
   CHUNK_HEIGHT,
   CHUNK_SIZE,
+  TILE_INDEX,
   WATER_LEVEL,
+  isLandPlant,
   type BlockId,
 } from './constants';
 import { clamp, getBiomeBlend, getOceanBlend, getTerrainHeight, hash2D, hash3D, smoothstep } from './noise';
 import {
+  CACTUS_INSET,
+  SNOW_MAX_LAYERS,
+  SNOW_NATURAL_MAX_LAYERS,
   SUNKEN_RUIN_REGION_SIZE,
+  canSnowAccumulateOn,
   getBuriedTreasureSiteForRuin,
   getRuinSiteForRegion,
+  getSnowLayerHeight,
+  isCactusSupportedOn,
+  isSnowLayerSupportedOn,
+  stepSnowLayerGrowth,
+  stepSnowLayerMelt,
 } from './rules';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
 
@@ -31,6 +42,34 @@ export function isWaterLoggedPlant(id: number): boolean {
     id === BLOCK_IDS.CORAL_BLUE ||
     id === BLOCK_IDS.CORAL_GOLD
   );
+}
+
+const PLAINS_FLOWERS: BlockId[] = [
+  BLOCK_IDS.DANDELION,
+  BLOCK_IDS.DAISY,
+  BLOCK_IDS.CORNFLOWER,
+  BLOCK_IDS.ROSE,
+  BLOCK_IDS.TULIP_ORANGE,
+  BLOCK_IDS.BLUEBELL,
+  BLOCK_IDS.LAVENDER,
+];
+
+const BORDER_FLOWERS: BlockId[] = [
+  BLOCK_IDS.LAVENDER,
+  BLOCK_IDS.TULIP_ORANGE,
+  BLOCK_IDS.DANDELION,
+  BLOCK_IDS.CORNFLOWER,
+  BLOCK_IDS.ROSE,
+];
+
+export function pickMeadowFlower(wx: number, wz: number, biome: number, seed: number): BlockId {
+  const pool = biome >= 0.24 ? BORDER_FLOWERS : PLAINS_FLOWERS;
+  const patchRoll = hash2D(wx >> 3, wz >> 3, seed + 1933);
+  const localMix = hash2D(wx, wz, seed + 1951);
+  // 76% dominant species per ~8x8 meadow patch, 24% companion wildflower variety
+  const pickRoll = localMix < 0.76 ? patchRoll : hash2D(wx, wz, seed + 1979);
+  const idx = Math.min(pool.length - 1, Math.floor(pickRoll * pool.length));
+  return pool[idx];
 }
 
 export interface Chunk {
@@ -213,6 +252,7 @@ export class VoxelWorld {
   public grazedAt = new Map<string, number>(); // "wx,wy,wz" -> simTime when grazed
   public playerPlacedBlocks = new Set<string>(); // tracks player-built blocks for Zombie siege/path logic
   public blockMeta = new Map<string, { facing?: 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
+  public snowLayers = new Map<string, number>(); // "wx,wy,wz" -> 1..8 layers
   public generatedChests = new Map<string, { kind: 'ruin' | 'buried'; ruinX?: number; ruinZ?: number }>();
   public newlyGeneratedChests: Array<{
     key: string;
@@ -296,6 +336,64 @@ export class VoxelWorld {
     return out;
   }
 
+  public loadSnowLayers(entries?: Array<[string, number]>): void {
+    this.snowLayers.clear();
+    if (!entries) return;
+    for (const [posKey, layers] of entries) {
+      const clamped = Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers)));
+      this.snowLayers.set(posKey, clamped);
+    }
+  }
+
+  public exportSnowLayers(): Array<[string, number]> {
+    return Array.from(this.snowLayers.entries());
+  }
+
+  public getSnowLayers(wx: number, wy: number, wz: number): number {
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const saved = this.snowLayers.get(`${bx},${by},${bz}`);
+    if (saved !== undefined) return saved;
+    return this.getBlock(bx, by, bz) === BLOCK_IDS.SNOW_LAYER ? 1 : 0;
+  }
+
+  public setSnowLayer(
+    wx: number,
+    wy: number,
+    wz: number,
+    layers: number,
+    recordDiff = true,
+    byPlayer = false
+  ): void {
+    if (wy <= 0 || wy >= CHUNK_HEIGHT) return;
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const clamped = Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers)));
+    const posKey = `${bx},${by},${bz}`;
+    const curBlock = this.getBlock(bx, by, bz);
+    if (curBlock !== BLOCK_IDS.SNOW_LAYER) {
+      this.snowLayers.set(posKey, clamped);
+      this.setBlock(bx, by, bz, BLOCK_IDS.SNOW_LAYER, recordDiff, byPlayer);
+      return;
+    }
+    const prevLayers = this.snowLayers.get(posKey) ?? 1;
+    if (prevLayers === clamped) return;
+    this.snowLayers.set(posKey, clamped);
+    if (byPlayer) this.playerPlacedBlocks.add(posKey);
+    const cx = Math.floor(bx / CHUNK_SIZE);
+    const cz = Math.floor(bz / CHUNK_SIZE);
+    this.markDirty(cx, cz);
+    const lx = bx - cx * CHUNK_SIZE;
+    const lz = bz - cz * CHUNK_SIZE;
+    if (lx === 0) this.markDirty(cx - 1, cz);
+    if (lx === CHUNK_SIZE - 1) this.markDirty(cx + 1, cz);
+    if (lz === 0) this.markDirty(cx, cz - 1);
+    if (lz === CHUNK_SIZE - 1) this.markDirty(cx, cz + 1);
+    this.worldVersion++;
+  }
+
   public getChunk(cx: number, cz: number): Chunk | undefined {
     return this.chunks.get(chunkKey(cx, cz));
   }
@@ -365,6 +463,12 @@ export class VoxelWorld {
     }
 
     const posKey = `${bx},${by},${bz}`;
+    if (blockId !== BLOCK_IDS.SNOW_LAYER) {
+      this.snowLayers.delete(posKey);
+    } else if (!this.snowLayers.has(posKey)) {
+      this.snowLayers.set(posKey, 1);
+    }
+
     if (byPlayer && blockId !== BLOCK_IDS.AIR) {
       this.playerPlacedBlocks.add(posKey);
     } else if (blockId === BLOCK_IDS.AIR) {
@@ -383,15 +487,32 @@ export class VoxelWorld {
     if (BLOCKS[blockId]?.gravity) {
       this.enqueueFalling(bx, by, bz);
     }
+    if (blockId !== BLOCK_IDS.AIR && by + 1 < CHUNK_HEIGHT) {
+      const aboveImmediate = this.getBlock(bx, by + 1, bz);
+      if (aboveImmediate === BLOCK_IDS.CACTUS && !isCactusSupportedOn(blockId)) {
+        this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+      } else if (aboveImmediate === BLOCK_IDS.SNOW_LAYER && !isSnowLayerSupportedOn(blockId, 0)) {
+        this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+      }
+    }
     if (blockId === BLOCK_IDS.AIR) {
       for (let yy = by + 1; yy < Math.min(CHUNK_HEIGHT, by + 24); yy++) {
         const above = this.getBlock(bx, yy, bz);
         if (BLOCKS[above]?.gravity) {
           this.enqueueFalling(bx, yy, bz);
-        } else if (above === BLOCK_IDS.TALL_GRASS || above === BLOCK_IDS.ROSE || isWaterLoggedPlant(above)) {
+        } else if (isLandPlant(above) || isWaterLoggedPlant(above)) {
           // Break unsupported plants (restoring water if submerged)
           const replacement = yy <= WATER_LEVEL && isWaterLoggedPlant(above) ? BLOCK_IDS.WATER : BLOCK_IDS.AIR;
           this.setBlock(bx, yy, bz, replacement, recordDiff, false);
+        } else if (above === BLOCK_IDS.SNOW_LAYER) {
+          this.setBlock(bx, yy, bz, BLOCK_IDS.AIR, recordDiff, false);
+        } else if (above === BLOCK_IDS.CACTUS) {
+          const belowAbove = this.getBlock(bx, yy - 1, bz);
+          if (!isCactusSupportedOn(belowAbove)) {
+            this.setBlock(bx, yy, bz, BLOCK_IDS.AIR, recordDiff, false);
+          } else {
+            break;
+          }
         } else if (above !== BLOCK_IDS.AIR) {
           break;
         }
@@ -454,6 +575,9 @@ export class VoxelWorld {
     for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
       const id = chunk.blocks[localIndex(lx, y, lz)];
       if (id !== BLOCK_IDS.AIR && BLOCKS[id]?.solid) {
+        if (id === BLOCK_IDS.SNOW_LAYER) {
+          return y + getSnowLayerHeight(this.getSnowLayers(bx, y, bz));
+        }
         return y + 1;
       }
     }
@@ -561,16 +685,56 @@ export class VoxelWorld {
             ? BLOCK_IDS.GRAVEL
             : BLOCK_IDS.GRASS_BLOCK;
 
-          // Tall grass & wild roses in Plains & transition zone (above shoreline)
+          // Tall grass & clustered multi-species wildflowers in Plains & transition zone (above shoreline)
           if (!shoreSand && !gravelPatch && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
             const vegRoll = hash2D(wx, wz, this.seed + 1889);
             const density = 1.0 - smoothstep(0.35, 0.7, biome);
-            if (vegRoll < 0.015 * density) {
-              blocks[localIndex(lx, h + 1, lz)] = BLOCK_IDS.ROSE;
-            } else if (vegRoll < 0.16 * density) {
+            const meadowBoost = hash2D(wx >> 3, wz >> 3, this.seed + 1913) > 0.65 ? 1.55 : 1.0;
+            if (vegRoll < 0.038 * density * meadowBoost) {
+              blocks[localIndex(lx, h + 1, lz)] = pickMeadowFlower(wx, wz, biome, this.seed);
+            } else if (vegRoll < 0.17 * density) {
               blocks[localIndex(lx, h + 1, lz)] = BLOCK_IDS.TALL_GRASS;
             }
           }
+        }
+      }
+    }
+
+    // Desert Cacti (spaced 1..3 block columns standing on open dry desert sand dunes)
+    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+      const wz = baseWz + lz;
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        const wx = baseWx + lx;
+        if (Math.hypot(wx, wz) < 10) continue;
+
+        // Jittered 5x5 grid guarantees cacti never spawn directly adjacent to each other
+        const cellX = Math.floor(wx / 5);
+        const cellZ = Math.floor(wz / 5);
+        const targetX = cellX * 5 + 1 + Math.floor(hash2D(cellX, cellZ, this.seed + 4177) * 3);
+        const targetZ = cellZ * 5 + 1 + Math.floor(hash2D(cellX, cellZ, this.seed + 4189) * 3);
+        if (wx !== targetX || wz !== targetZ) continue;
+
+        const biome = getBiomeBlend(wx, wz, this.seed);
+        if (biome <= 0.56 || getOceanBlend(wx, wz, this.seed) >= 0.22) continue;
+        if (hash2D(wx, wz, this.seed + 4211) > 0.42) continue;
+
+        const groundY = getTerrainHeight(wx, wz, this.seed);
+        if (groundY <= WATER_LEVEL + 1 || groundY + 4 >= CHUNK_HEIGHT) continue;
+        if (blocks[localIndex(lx, groundY, lz)] !== BLOCK_IDS.SAND) continue;
+        if (blocks[localIndex(lx, groundY + 1, lz)] !== BLOCK_IDS.AIR) continue;
+
+        // Avoid clipping into desert stone outcrops right next to the base
+        const hasAdjacentObstacle =
+          (lx > 0 && blocks[localIndex(lx - 1, groundY + 1, lz)] !== BLOCK_IDS.AIR) ||
+          (lx < CHUNK_SIZE - 1 && blocks[localIndex(lx + 1, groundY + 1, lz)] !== BLOCK_IDS.AIR) ||
+          (lz > 0 && blocks[localIndex(lx, groundY + 1, lz - 1)] !== BLOCK_IDS.AIR) ||
+          (lz < CHUNK_SIZE - 1 && blocks[localIndex(lx, groundY + 1, lz + 1)] !== BLOCK_IDS.AIR);
+        if (hasAdjacentObstacle) continue;
+
+        const heightRoll = hash2D(wx, wz, this.seed + 4231);
+        const cactusH = heightRoll < 0.22 ? 1 : heightRoll < 0.66 ? 2 : 3;
+        for (let dy = 1; dy <= cactusH; dy++) {
+          blocks[localIndex(lx, groundY + dy, lz)] = BLOCK_IDS.CACTUS;
         }
       }
     }
@@ -896,6 +1060,7 @@ export class VoxelWorld {
     const sky: number[] = [];
     const tint: number[] = [];
     const sway: number[] = [];
+    const snowWeight: number[] = [];
     const uvRect: number[] = [];
     const idx: number[] = [];
 
@@ -920,12 +1085,13 @@ export class VoxelWorld {
         sky.push(1.0);
         tint.push(1.0, 1.0, 1.0);
         sway.push(0.0);
+        snowWeight.push(0.0);
         uvRect.push(rect.u0, rect.v0, rw, rh);
       }
       idx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
     }
 
-    const geo = this.buildBufferGeo(pos, norm, uv, ao, sky, tint, sway, uvRect, idx);
+    const geo = this.buildBufferGeo(pos, norm, uv, ao, sky, tint, sway, snowWeight, uvRect, idx);
     this.fallingGeos.set(blockId, geo);
     return geo;
   }
@@ -940,13 +1106,13 @@ export class VoxelWorld {
       if (!BLOCKS[id]?.gravity || by <= 1) continue;
 
       const below = this.getBlock(bx, by - 1, bz);
-      const belowEmpty = below === BLOCK_IDS.AIR || below === BLOCK_IDS.TALL_GRASS || below === BLOCK_IDS.ROSE;
+      const belowEmpty = below === BLOCK_IDS.AIR || isLandPlant(below);
       // Also collapse if the block below is already detached/falling
       const belowFalling = this.fallingBlocks.some((f) => f.x === bx && f.z === bz && Math.abs(f.y - (by - 1)) < 1.15);
       if (!belowEmpty && !belowFalling) continue;
 
       // Clear unsupported plant below first if present
-      if (below === BLOCK_IDS.TALL_GRASS || below === BLOCK_IDS.ROSE) {
+      if (isLandPlant(below)) {
         this.setBlock(bx, by - 1, bz, BLOCK_IDS.AIR, true, false);
       }
 
@@ -996,7 +1162,7 @@ export class VoxelWorld {
         }
         // Clear any cross-plant at landing spot
         const atLand = this.getBlock(fb.x, landY, fb.z);
-        if (atLand === BLOCK_IDS.TALL_GRASS || atLand === BLOCK_IDS.ROSE) {
+        if (isLandPlant(atLand)) {
           this.setBlock(fb.x, landY, fb.z, BLOCK_IDS.AIR, true, false);
         }
         this.sceneGroup.remove(fb.mesh);
@@ -1019,7 +1185,7 @@ export class VoxelWorld {
   private canFallThrough(bx: number, by: number, bz: number): boolean {
     if (by <= 0) return false;
     const id = this.getBlock(bx, by, bz);
-    return id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER || id === BLOCK_IDS.TALL_GRASS || id === BLOCK_IDS.ROSE || isWaterLoggedPlant(id);
+    return id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER || isLandPlant(id) || isWaterLoggedPlant(id);
   }
 
   private stepEnvironmentTicks(px: number, pz: number): void {
@@ -1040,7 +1206,7 @@ export class VoxelWorld {
     for (let k = 0; k < 4; k++) {
       const rx = pcx * CHUNK_SIZE + Math.floor(Math.random() * 48) - 16;
       const rz = pcz * CHUNK_SIZE + Math.floor(Math.random() * 48) - 16;
-      const topY = this.getSurfaceY(rx, rz) - 1;
+      const topY = Math.floor(this.getSurfaceY(rx, rz) - 0.01);
       const bid = this.getBlock(rx, topY, rz);
       if (bid === BLOCK_IDS.DIRT && this.isSkyExposed(rx, topY + 1, rz)) {
         // Spread grass if adjacent grass exists
@@ -1074,6 +1240,182 @@ export class VoxelWorld {
         }
       }
     }
+  }
+
+  public depositSnowAt(wx: number, wz: number, maxLayers = SNOW_NATURAL_MAX_LAYERS): boolean {
+    const bx = Math.floor(wx);
+    const bz = Math.floor(wz);
+    const cx = Math.floor(bx / CHUNK_SIZE);
+    const cz = Math.floor(bz / CHUNK_SIZE);
+    const chunk = this.chunks.get(chunkKey(cx, cz));
+    if (!chunk || !chunk.generated) return false;
+    const lx = bx - cx * CHUNK_SIZE;
+    const lz = bz - cz * CHUNK_SIZE;
+
+    let changed = false;
+    for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
+      const bid = chunk.blocks[localIndex(lx, y, lz)];
+      if (bid === BLOCK_IDS.AIR) continue;
+
+      if (bid === BLOCK_IDS.SNOW_LAYER) {
+        if (!this.isSkyExposed(bx, y + 1, bz)) return changed;
+        const curLayers = this.getSnowLayers(bx, y, bz);
+        const belowId = this.getBlock(bx, y - 1, bz);
+        const cap = belowId === BLOCK_IDS.LEAVES ? Math.min(maxLayers, 2) : maxLayers;
+        const step = stepSnowLayerGrowth(
+          bid,
+          curLayers,
+          belowId,
+          getBiomeBlend(bx, bz, this.seed),
+          cap
+        );
+        if (step.changed) {
+          this.setSnowLayer(bx, y, bz, step.nextLayers, true, false);
+          changed = true;
+        }
+        // Keep scanning downward through tree canopies so ground under trees also gets snow
+        if (belowId === BLOCK_IDS.LEAVES) continue;
+        return changed;
+      }
+
+      if (bid === BLOCK_IDS.LEAVES) {
+        if (y + 1 < CHUNK_HEIGHT - 1) {
+          const aboveId = chunk.blocks[localIndex(lx, y + 1, lz)];
+          if (aboveId === BLOCK_IDS.AIR && this.isSkyExposed(bx, y + 1, bz)) {
+            const step = stepSnowLayerGrowth(
+              aboveId,
+              0,
+              bid,
+              getBiomeBlend(bx, bz, this.seed),
+              Math.min(maxLayers, 2)
+            );
+            if (step.changed) {
+              this.setSnowLayer(bx, y + 1, bz, step.nextLayers, true, false);
+              changed = true;
+            }
+          }
+        }
+        // Traverse past canopy leaves to deposit physical snow on ground beneath trees
+        continue;
+      }
+
+      if (bid === BLOCK_IDS.WATER || isLandPlant(bid) || isWaterLoggedPlant(bid) || bid === BLOCK_IDS.CACTUS) {
+        return changed;
+      }
+      if (y + 1 >= CHUNK_HEIGHT - 1) return changed;
+      const aboveId = chunk.blocks[localIndex(lx, y + 1, lz)];
+      if (aboveId !== BLOCK_IDS.AIR || !this.isSkyExposed(bx, y + 1, bz)) return changed;
+      const step = stepSnowLayerGrowth(aboveId, 0, bid, getBiomeBlend(bx, bz, this.seed), maxLayers);
+      if (step.changed) {
+        this.setSnowLayer(bx, y + 1, bz, step.nextLayers, true, false);
+        changed = true;
+      }
+      return changed;
+    }
+    return changed;
+  }
+
+  public stepSnowAccumulation(px: number, pz: number, sampleAttempts: number, maxLayers = SNOW_NATURAL_MAX_LAYERS): number {
+    let changed = 0;
+    const radius = 26;
+    for (let i = 0; i < sampleAttempts; i++) {
+      const wx = Math.floor(px + (Math.random() - 0.5) * radius * 2);
+      const wz = Math.floor(pz + (Math.random() - 0.5) * radius * 2);
+      if (this.depositSnowAt(wx, wz, maxLayers)) {
+        changed++;
+      }
+    }
+    return changed;
+  }
+
+  public stepSnowMelting(px: number, pz: number, sampleAttempts: number): number {
+    let changed = 0;
+    const radius = 26;
+    for (let i = 0; i < sampleAttempts; i++) {
+      const bx = Math.floor(px + (Math.random() - 0.5) * radius * 2);
+      const bz = Math.floor(pz + (Math.random() - 0.5) * radius * 2);
+      const cx = Math.floor(bx / CHUNK_SIZE);
+      const cz = Math.floor(bz / CHUNK_SIZE);
+      const chunk = this.chunks.get(chunkKey(cx, cz));
+      if (!chunk || !chunk.generated) continue;
+      const lx = bx - cx * CHUNK_SIZE;
+      const lz = bz - cz * CHUNK_SIZE;
+      for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
+        const bid = chunk.blocks[localIndex(lx, y, lz)];
+        if (bid === BLOCK_IDS.AIR || bid === BLOCK_IDS.LEAVES) continue;
+        if (bid === BLOCK_IDS.SNOW_LAYER) {
+          const belowId = this.getBlock(bx, y - 1, bz);
+          const curLayers = this.getSnowLayers(bx, y, bz);
+          const melt = stepSnowLayerMelt(bid, curLayers);
+          if (melt.changed) {
+            if (melt.nextBlockId === BLOCK_IDS.AIR) {
+              this.setBlock(bx, y, bz, BLOCK_IDS.AIR, true, false);
+            } else {
+              this.setSnowLayer(bx, y, bz, melt.nextLayers, true, false);
+            }
+            changed++;
+          }
+          if (belowId === BLOCK_IDS.LEAVES) continue;
+        }
+        break;
+      }
+    }
+    return changed;
+  }
+
+  public seedSnowAround(px: number, pz: number, layers: number, radius = 28): number {
+    const target = Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers)));
+    let placed = 0;
+    const minX = Math.floor(px - radius);
+    const maxX = Math.floor(px + radius);
+    const minZ = Math.floor(pz - radius);
+    const maxZ = Math.floor(pz + radius);
+    const rSq = radius * radius;
+    for (let bz = minZ; bz <= maxZ; bz++) {
+      for (let bx = minX; bx <= maxX; bx++) {
+        const dx = bx - px;
+        const dz = bz - pz;
+        if (dx * dx + dz * dz > rSq) continue;
+        const cx = Math.floor(bx / CHUNK_SIZE);
+        const cz = Math.floor(bz / CHUNK_SIZE);
+        const chunk = this.chunks.get(chunkKey(cx, cz));
+        if (!chunk || !chunk.generated) continue;
+        const lx = bx - cx * CHUNK_SIZE;
+        const lz = bz - cz * CHUNK_SIZE;
+        for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
+          const bid = chunk.blocks[localIndex(lx, y, lz)];
+          if (bid === BLOCK_IDS.AIR) continue;
+          if (bid === BLOCK_IDS.SNOW_LAYER) {
+            const belowId = this.getBlock(bx, y - 1, bz);
+            const tLayers = belowId === BLOCK_IDS.LEAVES ? Math.min(target, 2) : target;
+            this.setSnowLayer(bx, y, bz, tLayers, true, false);
+            placed++;
+            if (belowId === BLOCK_IDS.LEAVES) continue;
+          } else if (bid === BLOCK_IDS.LEAVES) {
+            if (
+              y + 1 < CHUNK_HEIGHT - 1 &&
+              chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
+              this.isSkyExposed(bx, y + 1, bz) &&
+              canSnowAccumulateOn(bid, getBiomeBlend(bx, bz, this.seed))
+            ) {
+              this.setSnowLayer(bx, y + 1, bz, Math.min(target, 2), true, false);
+              placed++;
+            }
+            continue;
+          } else if (
+            y + 1 < CHUNK_HEIGHT - 1 &&
+            chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
+            this.isSkyExposed(bx, y + 1, bz) &&
+            canSnowAccumulateOn(bid, getBiomeBlend(bx, bz, this.seed))
+          ) {
+            this.setSnowLayer(bx, y + 1, bz, target, true, false);
+            placed++;
+          }
+          break;
+        }
+      }
+    }
+    return placed;
   }
 
   public markBlockGrazed(wx: number, wy: number, wz: number): void {
@@ -1114,6 +1456,7 @@ export class VoxelWorld {
     const oSky: number[] = [];
     const oTint: number[] = [];
     const oSway: number[] = [];
+    const oSnowWeight: number[] = [];
     const oUvRect: number[] = [];
     const oIdx: number[] = [];
 
@@ -1124,6 +1467,7 @@ export class VoxelWorld {
     const cSky: number[] = [];
     const cTint: number[] = [];
     const cSway: number[] = [];
+    const cSnowWeight: number[] = [];
     const cUvRect: number[] = [];
     const cIdx: number[] = [];
 
@@ -1301,7 +1645,17 @@ export class VoxelWorld {
 
             const jx = (hash2D(wx, wz, 51) - 0.5) * 0.24;
             const jz = (hash2D(wx, wz, 79) - 0.5) * 0.24;
-            const topH = isSubmerged ? 0.78 + hash2D(wx, wz, 137) * 0.24 : 0.95;
+            const flowerScale =
+              bid === BLOCK_IDS.LAVENDER
+                ? 0.98
+                : bid === BLOCK_IDS.DANDELION || bid === BLOCK_IDS.DAISY
+                ? 0.86
+                : 0.93;
+            const topH = isSubmerged
+              ? 0.78 + hash2D(wx, wz, 137) * 0.24
+              : bid === BLOCK_IDS.TALL_GRASS
+              ? 0.95
+              : flowerScale + (hash2D(wx, wz, 137) - 0.5) * 0.08;
             const topSway = isSubmerged ? (bid === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) : 1.0;
             const planes: [[number, number], [number, number]][] = [
               [[0.15, 0.15], [0.85, 0.85]],
@@ -1323,9 +1677,271 @@ export class VoxelWorld {
                 cSky.push(skyExposed);
                 cTint.push(tint[0], tint[1], tint[2]);
                 cSway.push(sway);
+                cSnowWeight.push(0.0);
                 cUvRect.push(rect.u0, rect.v0, rw, rh);
               }
               cIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+            }
+            continue;
+          }
+
+          // Inset 3D Cactus Column ([CACTUS_INSET .. 1 - CACTUS_INSET] on X/Z)
+          if (bid === BLOCK_IDS.CACTUS) {
+            const cMin = CACTUS_INSET;
+            const cMax = 1.0 - CACTUS_INSET;
+            const sideRect = getTileUVRect(TILE_INDEX.CACTUS_SIDE, this.atlas);
+            const sideRw = sideRect.u1 - sideRect.u0;
+            const sideRh = sideRect.v1 - sideRect.v0;
+            const topRect = getTileUVRect(TILE_INDEX.CACTUS_TOP, this.atlas);
+            const topRw = topRect.u1 - topRect.u0;
+            const topRh = topRect.v1 - topRect.v0;
+
+            const cactusFaces: Array<{
+              dir: [number, number, number];
+              corners: [number, number, number][];
+              uvs: [number, number][];
+              rect: { u0: number; v0: number };
+              rw: number;
+              rh: number;
+              shade: number;
+              skip: boolean;
+            }> = [
+              // +Y Top (only when no cactus stacked directly above)
+              {
+                dir: [0, 1, 0],
+                corners: [
+                  [cMin, 1, cMax],
+                  [cMax, 1, cMax],
+                  [cMax, 1, cMin],
+                  [cMin, 1, cMin],
+                ],
+                uvs: [
+                  [0, 0],
+                  [1, 0],
+                  [1, 1],
+                  [0, 1],
+                ],
+                rect: topRect,
+                rw: topRw,
+                rh: topRh,
+                shade: 1.0,
+                skip: getFast(lx, ly + 1, lz) === BLOCK_IDS.CACTUS,
+              },
+              // -Y Bottom
+              {
+                dir: [0, -1, 0],
+                corners: [
+                  [cMin, 0, cMin],
+                  [cMax, 0, cMin],
+                  [cMax, 0, cMax],
+                  [cMin, 0, cMax],
+                ],
+                uvs: [
+                  [0, 0],
+                  [1, 0],
+                  [1, 1],
+                  [0, 1],
+                ],
+                rect: topRect,
+                rw: topRw,
+                rh: topRh,
+                shade: 0.58,
+                skip: getFast(lx, ly - 1, lz) === BLOCK_IDS.CACTUS || isOpaqueFast(lx, ly - 1, lz),
+              },
+              // +X East (inset)
+              {
+                dir: [1, 0, 0],
+                corners: [
+                  [cMax, 0, cMax],
+                  [cMax, 0, cMin],
+                  [cMax, 1, cMin],
+                  [cMax, 1, cMax],
+                ],
+                uvs: [
+                  [0, 1],
+                  [1, 1],
+                  [1, 0],
+                  [0, 0],
+                ],
+                rect: sideRect,
+                rw: sideRw,
+                rh: sideRh,
+                shade: 0.86,
+                skip: false,
+              },
+              // -X West (inset)
+              {
+                dir: [-1, 0, 0],
+                corners: [
+                  [cMin, 0, cMin],
+                  [cMin, 0, cMax],
+                  [cMin, 1, cMax],
+                  [cMin, 1, cMin],
+                ],
+                uvs: [
+                  [0, 1],
+                  [1, 1],
+                  [1, 0],
+                  [0, 0],
+                ],
+                rect: sideRect,
+                rw: sideRw,
+                rh: sideRh,
+                shade: 0.86,
+                skip: false,
+              },
+              // +Z South (inset)
+              {
+                dir: [0, 0, 1],
+                corners: [
+                  [cMin, 0, cMax],
+                  [cMax, 0, cMax],
+                  [cMax, 1, cMax],
+                  [cMin, 1, cMax],
+                ],
+                uvs: [
+                  [0, 1],
+                  [1, 1],
+                  [1, 0],
+                  [0, 0],
+                ],
+                rect: sideRect,
+                rw: sideRw,
+                rh: sideRh,
+                shade: 0.78,
+                skip: false,
+              },
+              // -Z North (inset)
+              {
+                dir: [0, 0, -1],
+                corners: [
+                  [cMax, 0, cMin],
+                  [cMin, 0, cMin],
+                  [cMin, 1, cMin],
+                  [cMax, 1, cMin],
+                ],
+                uvs: [
+                  [0, 1],
+                  [1, 1],
+                  [1, 0],
+                  [0, 0],
+                ],
+                rect: sideRect,
+                rw: sideRw,
+                rh: sideRh,
+                shade: 0.78,
+                skip: false,
+              },
+            ];
+
+            for (const cf of cactusFaces) {
+              if (cf.skip) continue;
+              const nlx = lx + cf.dir[0];
+              const nly = ly + cf.dir[1];
+              const nlz = lz + cf.dir[2];
+              const skyExposed = isSkyFast(nlx, nly, nlz) ? 1.0 : 0.36;
+              const vStart = oPos.length / 3;
+              for (let ci = 0; ci < 4; ci++) {
+                const c = cf.corners[ci];
+                const uv = cf.uvs[ci];
+                oPos.push(lx + c[0], ly + c[1], lz + c[2]);
+                oNorm.push(cf.dir[0], cf.dir[1], cf.dir[2]);
+                oUv.push(cf.rect.u0 + uv[0] * cf.rw, cf.rect.v0 + uv[1] * cf.rh);
+                oAO.push(cf.shade);
+                oSky.push(skyExposed);
+                oTint.push(1.0, 1.0, 1.0);
+                oSway.push(0.0);
+                oSnowWeight.push(0.0);
+                oUvRect.push(cf.rect.u0, cf.rect.v0, cf.rw, cf.rh);
+              }
+              oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+            }
+            continue;
+          }
+
+          // Variable-height Fractional Snow Layer ([0 .. layers/8] on Y)
+          if (bid === BLOCK_IDS.SNOW_LAYER) {
+            const layers = this.getSnowLayers(wx, ly, wz);
+            const topH = getSnowLayerHeight(layers);
+            const rect = getTileUVRect(TILE_INDEX.SNOW, this.atlas);
+            const rw = rect.u1 - rect.u0;
+            const rh = rect.v1 - rect.v0;
+            const topSky = isSkyFast(lx, ly + 1, lz) ? 1.0 : 0.36;
+
+            for (const face of FACE_DIRS) {
+              const nlx = lx + face.dir[0];
+              const nly = ly + face.dir[1];
+              const nlz = lz + face.dir[2];
+              const neighborId = getFast(nlx, nly, nlz);
+
+              let botH = 0.0;
+              if (face.faceKind === 'top') {
+                if (layers >= SNOW_MAX_LAYERS && neighborId !== BLOCK_IDS.AIR && !(BLOCKS[neighborId]?.transparent)) {
+                  continue;
+                }
+              } else if (face.faceKind === 'bottom') {
+                if (neighborId !== BLOCK_IDS.AIR && !(BLOCKS[neighborId]?.transparent)) continue;
+              } else {
+                if (neighborId !== BLOCK_IDS.AIR && !(BLOCKS[neighborId]?.transparent)) continue;
+                if (neighborId === BLOCK_IDS.SNOW_LAYER) {
+                  const nLayers = this.getSnowLayers(baseWx + nlx, nly, baseWz + nlz);
+                  if (nLayers >= layers) continue;
+                  botH = getSnowLayerHeight(nLayers);
+                }
+              }
+
+              const skyExposed = face.faceKind === 'top' ? topSky : isSkyFast(nlx, nly, nlz) ? 1.0 : 0.36;
+              const vStart = oPos.length / 3;
+              for (let ci = 0; ci < 4; ci++) {
+                const c = face.corners[ci];
+                const fuv = face.uvs[ci];
+                const cy = face.faceKind === 'top' ? topH : face.faceKind === 'bottom' ? 0.0 : c[1] > 0.5 ? topH : botH;
+                const uCoord = fuv[0];
+                const vCoord =
+                  face.faceKind === 'side' ? (c[1] > 0.5 ? 1.0 - topH : 1.0 - botH) : fuv[1];
+
+                oPos.push(lx + c[0], ly + cy, lz + c[2]);
+                oNorm.push(face.dir[0], face.dir[1], face.dir[2]);
+                oUv.push(rect.u0 + uCoord * rw, rect.v0 + vCoord * rh);
+
+                // Contact AO along neighboring walls / snow banks
+                let aoVal = 1.0;
+                const sdx = c[0] === 0 ? -1 : 1;
+                const sdz = c[2] === 0 ? -1 : 1;
+                if (face.faceKind === 'top') {
+                  const aoY = layers >= SNOW_MAX_LAYERS ? ly + 1 : ly;
+                  const s1 = isOpaqueFast(lx + sdx, aoY, lz);
+                  const s2 = isOpaqueFast(lx, aoY, lz + sdz);
+                  const cr = isOpaqueFast(lx + sdx, aoY, lz + sdz);
+                  aoVal = this.vertexAO(s1, s2, cr);
+                } else if (face.faceKind === 'side') {
+                  const sdy = c[1] === 0 ? -1 : 1;
+                  if (face.dir[0] !== 0) {
+                    const s1 = isOpaqueFast(nlx, ly + sdy, lz);
+                    const s2 = isOpaqueFast(nlx, ly, lz + sdz);
+                    const cr = isOpaqueFast(nlx, ly + sdy, lz + sdz);
+                    aoVal = this.vertexAO(s1, s2, cr);
+                  } else {
+                    const s1 = isOpaqueFast(lx + sdx, ly, nlz);
+                    const s2 = isOpaqueFast(lx, ly + sdy, nlz);
+                    const cr = isOpaqueFast(lx + sdx, ly + sdy, nlz);
+                    aoVal = this.vertexAO(s1, s2, cr);
+                  }
+                }
+                const combinedAO = clamp(aoVal * face.shade, 0.34, 1.0);
+                _cornerAOs[ci] = combinedAO;
+                oAO.push(combinedAO);
+                oSky.push(skyExposed);
+                oTint.push(1.0, 1.0, 1.0);
+                oSway.push(0.0);
+                oSnowWeight.push(0.0);
+                oUvRect.push(rect.u0, rect.v0, rw, rh);
+              }
+              if (_cornerAOs[0] + _cornerAOs[2] > _cornerAOs[1] + _cornerAOs[3]) {
+                oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+              } else {
+                oIdx.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
+              }
             }
             continue;
           }
@@ -1338,6 +1954,7 @@ export class VoxelWorld {
           const skyArr = isCutout ? cSky : oSky;
           const tintArr = isCutout ? cTint : oTint;
           const swayArr = isCutout ? cSway : oSway;
+          const snowWeightArr = isCutout ? cSnowWeight : oSnowWeight;
           const rectArr = isCutout ? cUvRect : oUvRect;
           const idxArr = isCutout ? cIdx : oIdx;
 
@@ -1415,6 +2032,7 @@ export class VoxelWorld {
               skyArr.push(skyExposed);
               tintArr.push(tint[0], tint[1], tint[2]);
               swayArr.push(isCutout ? 0.16 : 0.0);
+              snowWeightArr.push(bid === BLOCK_IDS.LEAVES ? 1.0 : 0.0);
               rectArr.push(rect.u0, rect.v0, rw, rh);
             }
 
@@ -1430,7 +2048,7 @@ export class VoxelWorld {
     }
 
     if (oPos.length > 0) {
-      const geo = this.buildBufferGeo(oPos, oNorm, oUv, oAO, oSky, oTint, oSway, oUvRect, oIdx);
+      const geo = this.buildBufferGeo(oPos, oNorm, oUv, oAO, oSky, oTint, oSway, oSnowWeight, oUvRect, oIdx);
       const mesh = new THREE.Mesh(geo, this.opaqueMat);
       mesh.position.set(baseWx, 0, baseWz);
       mesh.castShadow = true;
@@ -1442,7 +2060,7 @@ export class VoxelWorld {
     }
 
     if (cPos.length > 0) {
-      const geo = this.buildBufferGeo(cPos, cNorm, cUv, cAO, cSky, cTint, cSway, cUvRect, cIdx);
+      const geo = this.buildBufferGeo(cPos, cNorm, cUv, cAO, cSky, cTint, cSway, cSnowWeight, cUvRect, cIdx);
       const mesh = new THREE.Mesh(geo, this.cutoutMat);
       mesh.position.set(baseWx, 0, baseWz);
       mesh.castShadow = true;
@@ -1481,6 +2099,7 @@ export class VoxelWorld {
     sky: number[],
     tint: number[],
     sway: number[],
+    snowWeight: number[],
     uvRect: number[],
     idx: number[]
   ): THREE.BufferGeometry {
@@ -1492,6 +2111,7 @@ export class VoxelWorld {
     geo.setAttribute('aSkyOcc', new THREE.Float32BufferAttribute(sky, 1));
     geo.setAttribute('aTint', new THREE.Float32BufferAttribute(tint, 3));
     geo.setAttribute('aSway', new THREE.Float32BufferAttribute(sway, 1));
+    geo.setAttribute('aSnowWeight', new THREE.Float32BufferAttribute(snowWeight, 1));
     geo.setAttribute('aUvRect', new THREE.Float32BufferAttribute(uvRect, 4));
     geo.setIndex(idx);
     geo.computeBoundingSphere();
@@ -1565,7 +2185,40 @@ export class VoxelWorld {
       if (by >= 0 && by < CHUNK_HEIGHT) {
         const bid = this.getBlock(bx, by, bz);
         if (bid !== BLOCK_IDS.AIR && bid !== BLOCK_IDS.WATER) {
-          return { wx: bx, wy: by, wz: bz, nx, ny, nz, blockId: bid, distance: dist };
+          if (bid === BLOCK_IDS.SNOW_LAYER) {
+            const topY = by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz));
+            const invX = vx !== 0 ? 1 / vx : 1e9;
+            const invY = vy !== 0 ? 1 / vy : 1e9;
+            const invZ = vz !== 0 ? 1 / vz : 1e9;
+            const tx1 = (bx - origin.x) * invX;
+            const tx2 = (bx + 1 - origin.x) * invX;
+            const ty1 = (by - origin.y) * invY;
+            const ty2 = (topY - origin.y) * invY;
+            const tz1 = (bz - origin.z) * invZ;
+            const tz2 = (bz + 1 - origin.z) * invZ;
+            const txMin = Math.min(tx1, tx2);
+            const tyMin = Math.min(ty1, ty2);
+            const tzMin = Math.min(tz1, tz2);
+            const tEnter = Math.max(txMin, tyMin, tzMin);
+            const tExit = Math.min(Math.max(tx1, tx2), Math.max(ty1, ty2), Math.max(tz1, tz2));
+            if (tExit >= Math.max(0, tEnter) && Math.max(0, tEnter) <= maxDist) {
+              let hnx = nx;
+              let hny = ny;
+              let hnz = nz;
+              if (tEnter >= 0) {
+                if (tyMin >= txMin && tyMin >= tzMin) {
+                  hnx = 0; hny = vy > 0 ? -1 : 1; hnz = 0;
+                } else if (txMin >= tzMin) {
+                  hnx = vx > 0 ? -1 : 1; hny = 0; hnz = 0;
+                } else {
+                  hnx = 0; hny = 0; hnz = vz > 0 ? -1 : 1;
+                }
+              }
+              return { wx: bx, wy: by, wz: bz, nx: hnx, ny: hny, nz: hnz, blockId: bid, distance: Math.max(0, tEnter) };
+            }
+          } else {
+            return { wx: bx, wy: by, wz: bz, nx, ny, nz, blockId: bid, distance: dist };
+          }
         }
       }
       if (tMaxX < tMaxY) {

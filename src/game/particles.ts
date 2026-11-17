@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import { type VoxelWorld } from './world';
 
-const MAX_PARTICLES = 600;
+const MAX_PARTICLES = 960;
 const _dummy = new THREE.Object3D();
 const _col = new THREE.Color();
 

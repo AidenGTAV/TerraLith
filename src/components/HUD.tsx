@@ -87,7 +87,24 @@ export const HUD: React.FC<HUDProps> = ({
           </div>
         </div>
       )}
-      {telemetry.targetInteractionHint && (
+      {telemetry.eatProgress > 0 && (
+        <div
+          role="progressbar"
+          aria-label={ui.eatingLabel}
+          aria-valuenow={Math.round(telemetry.eatProgress * 100)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="absolute top-1/2 left-1/2 -translate-x-1/2 translate-y-4 pointer-events-none flex flex-col items-center gap-1"
+        >
+          <div className="w-24 h-1.5 rounded-full bg-slate-950/85 border border-amber-300/35 overflow-hidden shadow-md">
+            <div
+              className="h-full bg-gradient-to-r from-amber-500 to-amber-300 transition-[width] duration-75"
+              style={{ width: `${Math.min(100, Math.round(telemetry.eatProgress * 100))}%` }}
+            />
+          </div>
+        </div>
+      )}
+      {telemetry.targetInteractionHint && telemetry.eatProgress <= 0 && (
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 translate-y-6 pointer-events-none">
           <div className="glass-hud px-2.5 py-1 rounded text-[11px] font-medium text-amber-200 border border-amber-400/25 shadow-md">
             {telemetry.targetInteractionHint}
@@ -151,7 +168,9 @@ export const HUD: React.FC<HUDProps> = ({
         <div className="glass-hud rounded-lg px-3 py-1.5 text-xs flex items-center gap-2.5 text-slate-200 font-mono-tabular">
           <span className="text-amber-300 font-semibold">{formatClock(telemetry.timeOfDay)}</span>
           <span className="text-slate-400">·</span>
-          <span>{telemetry.weatherLabel}</span>
+          <span>
+            {telemetry.weatherLabel} ({ui.weatherStagePrefix} {telemetry.weatherIntensity}/10)
+          </span>
           {telemetry.muted && (
             <>
               <span className="text-slate-400">·</span>
@@ -209,8 +228,8 @@ export const HUD: React.FC<HUDProps> = ({
           </div>
           <div>
             {language === 'en' ? 'Biome' : 'Biom'}: {telemetry.biome} ·{' '}
-            {language === 'en' ? 'Weather' : 'Wetter'}: {telemetry.weatherLabel} ·{' '}
-            {formatClock(telemetry.timeOfDay)}
+            {language === 'en' ? 'Weather' : 'Wetter'}: {telemetry.weatherLabel} ({ui.weatherStagePrefix}{' '}
+            {telemetry.weatherIntensity}/10) · {formatClock(telemetry.timeOfDay)}
           </div>
           <div>
             Seed: {telemetry.seed} · {getQualityLabel(telemetry.quality, language)}{' '}

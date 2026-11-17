@@ -9,25 +9,52 @@ import {
   BLOCKS,
   CHUNK_HEIGHT,
   CHUNK_SIZE,
+  FLOWER_BLOCK_IDS,
   WATER_LEVEL,
   type BlockId,
 } from './constants';
 import { clamp, getBiomeBlend, getOceanBlend, hash2D } from './noise';
 import {
   createAnimalRig,
+  createBirdRig,
   createDolphinRig,
   createFishRig,
+  createTurtleEggClutchMesh,
+  createTurtleRig,
   createZombieRig,
   type AnimalSpecies,
+  type BirdSpecies,
   type CreatureRig,
   type FishSpecies,
 } from './models';
+import {
+  createBirdFlightState,
+  getBirdPhaseLabel,
+  selectBirdSpawnPosition,
+  stepBirdFlight,
+  type BirdFlightState,
+} from './birds';
+import {
+  createAdultTurtleState,
+  createHatchlingTurtleState,
+  findNearestBeachSandCell,
+  findNearestWaterCell,
+  getTurtlePhaseLabel,
+  selectBeachTurtleSpawn,
+  stepTurtleLifecycle,
+  type TurtleLifecycleState,
+} from './turtle';
+import { getSnowLayerHeight } from './rules';
 import { type VoxelWorld } from './world';
 import { type ParticleSystem } from './particles';
 import { type ProceduralAudioEngine } from './audio';
 import { type DirectorSavedStats, type PlayerProfileStats, computePreferredStyle } from './storage';
 
-export type AgentKind = 'animal' | 'zombie' | 'fish' | 'dolphin';
+const _turtleSandCol = new THREE.Color(0xe5cd92);
+const _turtleShellCol = new THREE.Color(0xf4ecd6);
+const _turtleSplashCol = new THREE.Color(0xdbf0ff);
+
+export type AgentKind = 'animal' | 'zombie' | 'fish' | 'dolphin' | 'turtle' | 'bird';
 export type ZombieState = 'Dormant' | 'Wander' | 'Suspicious' | 'Investigate' | 'Hunt' | 'Siege' | 'Attack' | 'Retreat' | 'Burn';
 export type PackRole = 'none' | 'binder' | 'flanker' | 'rear';
 
@@ -80,8 +107,10 @@ export interface PersonalityTraits {
 export interface AIAgent {
   id: number;
   kind: AgentKind;
-  species: AnimalSpecies | FishSpecies | 'dolphin' | 'zombie';
+  species: AnimalSpecies | FishSpecies | BirdSpecies | 'dolphin' | 'turtle' | 'zombie';
   isBaby: boolean;
+  turtle?: TurtleLifecycleState;
+  bird?: BirdFlightState;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   yaw: number;
@@ -164,6 +193,16 @@ export interface DroppedItemEntity {
   rareGlow: boolean;
 }
 
+export interface TurtleNestEntity {
+  id: number;
+  pos: THREE.Vector3;
+  mesh: THREE.Group;
+  eggCount: number;
+  incubationTimer: number;
+  maxIncubation: number;
+  wobblePhase: number;
+}
+
 export interface AIDebugSnapshot {
   totalAgents: number;
   animalCount: number;
@@ -220,7 +259,7 @@ const SOFT_DIGGABLE_BLOCKS = new Set<number>([
   BLOCK_IDS.WOOD,
   BLOCK_IDS.LEAVES,
   BLOCK_IDS.TALL_GRASS,
-  BLOCK_IDS.ROSE,
+  ...FLOWER_BLOCK_IDS,
 ]);
 
 // ============================================================================
@@ -539,6 +578,7 @@ export class PathServer {
 
 export class AIManager {
   public agents: AIAgent[] = [];
+  public turtleNests: TurtleNestEntity[] = [];
   public droppedItems: DroppedItemEntity[] = [];
   public soundEvents: SoundEvent[] = [];
   public playerTrail: TrailNode[] = [];
@@ -559,6 +599,8 @@ export class AIManager {
   private populatedWildlifeChunks = new Set<string>();
   private populatedFishChunks = new Set<string>();
   private populatedDolphinChunks = new Set<string>();
+  private populatedTurtleChunks = new Set<string>();
+  private populatedBirdChunks = new Set<string>();
 
   // Performance telemetry for F3/F6
   public lastPerceptionMs = 0;
@@ -656,6 +698,12 @@ export class AIManager {
         }
       }
     }
+
+    // Spawn sea turtles on any coastal sandy beaches near spawn
+    this.spawnBeachTurtlesNear(playerPos, 2, false);
+
+    // Spawn coastal seagulls over nearby water & land songbirds over meadows/forests
+    this.spawnBirdsNear(playerPos, 3, 4);
   }
 
   public spawnFish(species: FishSpecies, pos: THREE.Vector3): AIAgent {
@@ -843,6 +891,286 @@ export class AIManager {
     const spawnY = WATER_LEVEL - 0.85;
     if (this.world.isSolid(bx, Math.floor(spawnY), bz)) return null;
     return new THREE.Vector3(bx + 0.5, spawnY, bz + 0.5);
+  }
+
+  public spawnTurtle(
+    pos: THREE.Vector3,
+    isBaby = false,
+    homeBeachPos?: THREE.Vector3,
+    readyToNest = false
+  ): AIAgent {
+    const rig = createTurtleRig(isBaby);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const homePt = homeBeachPos
+      ? { x: homeBeachPos.x, y: homeBeachPos.y, z: homeBeachPos.z }
+      : { x: pos.x, y: pos.y, z: pos.z };
+    const turtleState = isBaby
+      ? createHatchlingTurtleState(homePt)
+      : createAdultTurtleState(homePt, readyToNest, AI_CONFIG.turtleEggLayCooldownSec);
+
+    const agent: AIAgent = {
+      id: this.nextEntityId++,
+      kind: 'turtle',
+      species: 'turtle',
+      isBaby,
+      turtle: turtleState,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: isBaby ? 6 : 16,
+      maxHp: isBaby ? 6 : 16,
+      hunger: 0.3,
+      age: isBaby ? 0 : 40 + Math.random() * 120,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.45 + Math.random() * 0.35,
+        timidity: 0.4 + Math.random() * 0.3,
+        sociability: 0.55,
+        metabolism: 0.3,
+        stamina: 0.9,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0.6,
+      currentGoal: turtleState.phase,
+      candidateGoal: turtleState.phase,
+      candidateGoalTime: 0,
+      currentAction: getTurtlePhaseLabel(turtleState.phase, 'de'),
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Dormant',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6.28,
+      blinkTimer: 2 + Math.random() * 4,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 8 + Math.random() * 14,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 999999,
+      nextUtilityTick: 999999,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnTurtleNest(
+    pos: THREE.Vector3,
+    eggCount = 2 + Math.floor(Math.random() * 2),
+    incubationSec: number = AI_CONFIG.turtleEggIncubationSec
+  ): TurtleNestEntity | null {
+    if (this.turtleNests.length >= AI_CONFIG.maxTurtleNests) return null;
+    const clampedCount = Math.max(1, Math.min(3, eggCount));
+    const mesh = createTurtleEggClutchMesh(clampedCount);
+    mesh.position.copy(pos);
+    this.scene.add(mesh);
+
+    const nest: TurtleNestEntity = {
+      id: this.nextEntityId++,
+      pos: pos.clone(),
+      mesh,
+      eggCount: clampedCount,
+      incubationTimer: incubationSec,
+      maxIncubation: Math.max(1, incubationSec),
+      wobblePhase: Math.random() * 6.28,
+    };
+    this.turtleNests.push(nest);
+    return nest;
+  }
+
+  public spawnBeachTurtlesNear(centerPos: THREE.Vector3, maxCount = 3, withSampleNest = true): number {
+    const activeTurtles = this.agents.filter((a) => a.kind === 'turtle' && !a.dead).length;
+    if (activeTurtles >= AI_CONFIG.maxTurtles) return 0;
+
+    const chosenSpots: THREE.Vector3[] = [];
+    for (let r = 3; r <= 28 && chosenSpots.length < maxCount + (withSampleNest ? 1 : 0); r += 3) {
+      for (let k = 0; k < 14 && chosenSpots.length < maxCount + (withSampleNest ? 1 : 0); k++) {
+        const ang = (k / 14) * Math.PI * 2 + r * 0.27;
+        const wx = Math.floor(centerPos.x + Math.cos(ang) * r) + 0.5;
+        const wz = Math.floor(centerPos.z + Math.sin(ang) * r) + 0.5;
+        const pt = selectBeachTurtleSpawn(this.world, wx, wz, WATER_LEVEL);
+        if (!pt) continue;
+        if (chosenSpots.some((p) => Math.hypot(p.x - pt.x, p.z - pt.z) < 4.0)) continue;
+        chosenSpots.push(new THREE.Vector3(pt.x, pt.y, pt.z));
+      }
+    }
+
+    let placed = 0;
+    for (let i = 0; i < Math.min(maxCount, chosenSpots.length); i++) {
+      if (activeTurtles + placed >= AI_CONFIG.maxTurtles) break;
+      const spot = chosenSpots[i];
+      this.spawnTurtle(spot, false, spot, i === 0);
+      placed++;
+    }
+
+    if (withSampleNest && chosenSpots.length > maxCount) {
+      const nestSpot = chosenSpots[maxCount];
+      this.spawnTurtleNest(nestSpot, 2, AI_CONFIG.turtleEggIncubationSec * 0.55);
+    } else if (withSampleNest && chosenSpots.length >= 2) {
+      const first = chosenSpots[0];
+      const nestAlt = findNearestBeachSandCell(this.world, first.x + 1.5, first.z + 1.5, WATER_LEVEL, 4);
+      if (nestAlt) {
+        this.spawnTurtleNest(
+          new THREE.Vector3(nestAlt.x, nestAlt.y, nestAlt.z),
+          2,
+          AI_CONFIG.turtleEggIncubationSec * 0.55
+        );
+      }
+    }
+    return placed;
+  }
+
+  public spawnBird(species: BirdSpecies, pos: THREE.Vector3): AIAgent {
+    const rig = createBirdRig(species);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const id = this.nextEntityId++;
+    const flight = createBirdFlightState(species, id * 1.73 + Math.random() * 2.5);
+    const maxHp = species === 'seagull' ? 6 : 4;
+    const initSpeed = species === 'seagull' ? 6.5 : 5.8;
+    const initYaw = Math.random() * Math.PI * 2;
+
+    const agent: AIAgent = {
+      id,
+      kind: 'bird',
+      species,
+      isBaby: false,
+      bird: flight,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(Math.sin(initYaw) * initSpeed, 0, Math.cos(initYaw) * initSpeed),
+      yaw: initYaw,
+      hp: maxHp,
+      maxHp,
+      hunger: 0.25,
+      age: Math.random() * 120,
+      onGround: false,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.55 + Math.random() * 0.35,
+        timidity: 0.75,
+        sociability: 0.65,
+        metabolism: 0.4,
+        stamina: 0.95,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0.3,
+      currentGoal: flight.phase,
+      candidateGoal: flight.phase,
+      candidateGoalTime: 0,
+      currentAction: getBirdPhaseLabel(species, flight.phase, 'de'),
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Dormant',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: flight.wingPhase,
+      blinkTimer: 2 + Math.random() * 4,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 2.5 + Math.random() * 7,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 999999,
+      nextUtilityTick: 999999,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnBirdsNear(centerPos: THREE.Vector3, maxSeagulls = 3, maxSongbirds = 4): void {
+    const activeBirds = this.agents.filter((a) => a.kind === 'bird' && !a.dead);
+    let currentTotal = activeBirds.length;
+    if (currentTotal >= AI_CONFIG.maxBirds) return;
+
+    let gullsPlaced = 0;
+    let songbirdsPlaced = 0;
+
+    for (let r = 8; r <= 44 && (gullsPlaced < maxSeagulls || songbirdsPlaced < maxSongbirds); r += 6) {
+      for (let k = 0; k < 12 && (gullsPlaced < maxSeagulls || songbirdsPlaced < maxSongbirds); k++) {
+        if (currentTotal >= AI_CONFIG.maxBirds) return;
+        const ang = (k / 12) * Math.PI * 2 + r * 0.37;
+        const wx = centerPos.x + Math.cos(ang) * r;
+        const wz = centerPos.z + Math.sin(ang) * r;
+
+        if (gullsPlaced < maxSeagulls) {
+          const gPt = selectBirdSpawnPosition(this.world, wx, wz, WATER_LEVEL, 'seagull', ((k * 3 + r) % 10) / 10);
+          if (gPt) {
+            this.spawnBird('seagull', new THREE.Vector3(gPt.x, gPt.y, gPt.z));
+            gullsPlaced++;
+            currentTotal++;
+            continue;
+          }
+        }
+        if (songbirdsPlaced < maxSongbirds && currentTotal < AI_CONFIG.maxBirds) {
+          const sPt = selectBirdSpawnPosition(this.world, wx, wz, WATER_LEVEL, 'songbird', ((k * 7 + r) % 10) / 10);
+          if (sPt) {
+            this.spawnBird('songbird', new THREE.Vector3(sPt.x, sPt.y, sPt.z));
+            songbirdsPlaced++;
+            currentTotal++;
+          }
+        }
+      }
+    }
   }
 
   public spawnAnimal(species: AnimalSpecies, pos: THREE.Vector3, isBaby = false): AIAgent {
@@ -1044,8 +1372,17 @@ export class AIManager {
     });
     if (agent.dangerMap.length > 16) agent.dangerMap.shift();
 
-    if (agent.kind === 'fish' || agent.kind === 'dolphin') {
+    if (agent.kind === 'fish' || agent.kind === 'dolphin' || agent.kind === 'turtle') {
       agent.panicUntil = this.simTime + 6.0;
+    } else if (agent.kind === 'bird') {
+      agent.panicUntil = this.simTime + 6.5;
+      if (agent.bird) {
+        agent.bird.phase = 'flap';
+        agent.bird.phaseTimer = 2.6;
+        agent.bird.targetAltOffset = 10.5;
+      }
+      this.audio.playSpatialBirdCall(agent.species as BirdSpecies, agent.pos, agent.id);
+      this.audio.playBirdWingFlap(agent.pos, agent.species === 'seagull');
     } else if (agent.kind === 'animal') {
       agent.playerFamiliarity = 0; // Hit resets habituation immediately
       agent.panicUntil = this.simTime + 8.5;
@@ -1151,10 +1488,12 @@ export class AIManager {
     // 3. AI-Director Pacing & Sector Spawning (§10.8)
     this.updateDirector(dt, playerPos, playerLookDir, playerHealth, playerHunger, sunElevation, renderScale);
 
-    // 4. Spatial hash busy tiles for group collision penalty (skip aquatic creatures)
+    // 4. Spatial hash busy tiles for group collision penalty (skip aquatic & flying creatures)
     this.pathServer.clearBusyTiles();
     for (const a of this.agents) {
-      if (!a.dead && a.kind !== 'fish' && a.kind !== 'dolphin') this.pathServer.markBusyTile(a.pos.x, a.pos.z);
+      if (!a.dead && a.kind !== 'fish' && a.kind !== 'dolphin' && a.kind !== 'turtle' && a.kind !== 'bird') {
+        this.pathServer.markBusyTile(a.pos.x, a.pos.z);
+      }
     }
 
     // 5. Auction-based Pack Role Assignment for Zombies (§9 & §10.6)
@@ -1171,7 +1510,7 @@ export class AIManager {
     const isDawnOrDay = sunElevation > 0.08;
 
     for (const a of this.agents) {
-      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin') continue;
+      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin' || a.kind === 'turtle' || a.kind === 'bird') continue;
       if (this.simTime >= a.nextPerceptionTick) {
         const dist = a.pos.distanceTo(playerPos);
         const interval = dist > AI_CONFIG.lodHalfDist ? 1 / AI_CONFIG.farTickHz : dist > AI_CONFIG.lodFullDist ? 0.4 : 1 / AI_CONFIG.perceptionHz;
@@ -1184,7 +1523,7 @@ export class AIManager {
     // 7. Layer 2: Utility & Layer 3: HTN
     const tU0 = performance.now();
     for (const a of this.agents) {
-      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin') continue;
+      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin' || a.kind === 'turtle' || a.kind === 'bird') continue;
       if (this.simTime >= a.nextUtilityTick) {
         const dist = a.pos.distanceTo(playerPos);
         a.nextUtilityTick = this.simTime + (dist > AI_CONFIG.lodHalfDist ? 2.0 : 0.32 + Math.random() * 0.12);
@@ -1195,10 +1534,13 @@ export class AIManager {
 
     const tH0 = performance.now();
     for (const a of this.agents) {
-      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin') continue;
+      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin' || a.kind === 'turtle' || a.kind === 'bird') continue;
       this.stepHTN(a, playerPos, playerLookDir, isDawnOrDay, dt, onDamagePlayer);
     }
     this.lastHTNMs = performance.now() - tH0;
+
+    // 7b. Incubate & Hatch Sea Turtle Egg Nests on Beaches
+    this.updateTurtleNests(dt, playerPos);
 
     // 8. Layer 4: Path Server Budget
     this.lastPathMs = this.pathServer.processBudget(this.world, this.simTime, dt);
@@ -1244,6 +1586,27 @@ export class AIManager {
           continue;
         }
         this.updateDolphinLocomotionAndAnim(a, dt, playerPos, playerInBoat);
+        continue;
+      }
+      if (a.kind === 'turtle') {
+        const homeDist = a.turtle?.homeBeachPos
+          ? Math.hypot(a.turtle.homeBeachPos.x - playerPos.x, a.turtle.homeBeachPos.z - playerPos.z)
+          : distP;
+        if (distP > 110 && homeDist > 110) {
+          this.removeAgentScene(a);
+          this.agents.splice(i, 1);
+          continue;
+        }
+        this.updateTurtleLocomotionAndAnim(a, dt, playerPos);
+        continue;
+      }
+      if (a.kind === 'bird') {
+        if (distP > 112) {
+          this.removeAgentScene(a);
+          this.agents.splice(i, 1);
+          continue;
+        }
+        this.updateBirdLocomotionAndAnim(a, dt, playerPos, sunElevation);
         continue;
       }
 
@@ -1324,8 +1687,12 @@ export class AIManager {
     const fishCap = Math.round(AI_CONFIG.maxFish * (renderScale < 0.8 ? 0.72 : 1.0));
     const dolphinAgents = this.agents.filter((a) => a.kind === 'dolphin' && !a.dead);
     const dolphinCap = Math.round(AI_CONFIG.maxDolphins * (renderScale < 0.8 ? 0.75 : 1.0));
+    const turtleAgents = this.agents.filter((a) => a.kind === 'turtle' && !a.dead);
+    const turtleCap = Math.round(AI_CONFIG.maxTurtles * (renderScale < 0.8 ? 0.75 : 1.0));
+    const birdAgents = this.agents.filter((a) => a.kind === 'bird' && !a.dead);
+    const birdCap = Math.round(AI_CONFIG.maxBirds * (renderScale < 0.8 ? 0.75 : 1.0));
 
-    // Prune unloaded chunks from wildlife/fish/dolphin memory so revisiting areas later repopulates cleanly
+    // Prune unloaded chunks from wildlife/fish/dolphin/turtle/bird memory so revisiting areas later repopulates cleanly
     for (const cKey of this.populatedWildlifeChunks) {
       if (!this.world.chunks.has(cKey)) {
         this.populatedWildlifeChunks.delete(cKey);
@@ -1341,8 +1708,18 @@ export class AIManager {
         this.populatedDolphinChunks.delete(cKey);
       }
     }
+    for (const cKey of this.populatedTurtleChunks) {
+      if (!this.world.chunks.has(cKey)) {
+        this.populatedTurtleChunks.delete(cKey);
+      }
+    }
+    for (const cKey of this.populatedBirdChunks) {
+      if (!this.world.chunks.has(cKey)) {
+        this.populatedBirdChunks.delete(cKey);
+      }
+    }
 
-    // Populate water chunks with swimming fish shoals & ocean dolphin pods
+    // Populate water chunks with swimming fish shoals, ocean dolphin pods & beach sea turtles
     for (const chunk of this.world.chunks.values()) {
       if (!chunk.generated) continue;
       if (!this.populatedFishChunks.has(chunk.key)) {
@@ -1377,6 +1754,40 @@ export class AIManager {
               dolphinAgents.push(dol);
               placedDolphins++;
             }
+          }
+        }
+      }
+
+      if (!this.populatedTurtleChunks.has(chunk.key)) {
+        this.populatedTurtleChunks.add(chunk.key);
+        if (turtleAgents.length < turtleCap && hash2D(chunk.cx, chunk.cz, this.world.seed + 8713) < 0.58) {
+          let placedTurtles = 0;
+          for (let attempt = 0; attempt < 7 && placedTurtles < 2 && turtleAgents.length < turtleCap; attempt++) {
+            const tx = chunk.cx * CHUNK_SIZE + 2 + Math.floor(hash2D(chunk.cx + attempt, chunk.cz, this.world.seed + 8731) * 12);
+            const tz = chunk.cz * CHUNK_SIZE + 2 + Math.floor(hash2D(chunk.cx, chunk.cz + attempt, this.world.seed + 8747) * 12);
+            const beachPt = selectBeachTurtleSpawn(this.world, tx, tz, WATER_LEVEL);
+            if (beachPt) {
+              const tPos = new THREE.Vector3(beachPt.x, beachPt.y, beachPt.z);
+              const t = this.spawnTurtle(tPos, false, tPos, placedTurtles === 0 && hash2D(chunk.cx, chunk.cz, this.world.seed + 8761) < 0.45);
+              turtleAgents.push(t);
+              placedTurtles++;
+            }
+          }
+        }
+      }
+
+      if (!this.populatedBirdChunks.has(chunk.key)) {
+        this.populatedBirdChunks.add(chunk.key);
+        if (birdAgents.length < birdCap && hash2D(chunk.cx, chunk.cz, this.world.seed + 9011) < 0.46) {
+          const bx = chunk.cx * CHUNK_SIZE + 4 + Math.floor(hash2D(chunk.cx, chunk.cz, this.world.seed + 9041) * 8);
+          const bz = chunk.cz * CHUNK_SIZE + 4 + Math.floor(hash2D(chunk.cx, chunk.cz, this.world.seed + 9067) * 8);
+          const jitter = hash2D(chunk.cx, chunk.cz, this.world.seed + 9091);
+          const isWaterChunk = this.world.isWater(bx, WATER_LEVEL, bz);
+          const sp: BirdSpecies = isWaterChunk ? 'seagull' : 'songbird';
+          const pt = selectBirdSpawnPosition(this.world, bx, bz, WATER_LEVEL, sp, jitter);
+          if (pt) {
+            const b = this.spawnBird(sp, new THREE.Vector3(pt.x, pt.y, pt.z));
+            birdAgents.push(b);
           }
         }
       }
@@ -1497,6 +1908,12 @@ export class AIManager {
             break;
           }
         }
+      }
+
+      // Replenish nearby coastal gulls & land songbirds as player explores
+      const nearbyBirds = birdAgents.filter((b) => b.pos.distanceTo(playerPos) < 62).length;
+      if (nearbyBirds < 5 && birdAgents.length < birdCap) {
+        this.spawnBirdsNear(playerPos, 2, 2);
       }
     }
   }
@@ -2202,11 +2619,22 @@ export class AIManager {
 
     const nx = a.pos.x + a.vel.x * dt;
     const nz = a.pos.z + a.vel.z * dt;
-    const footY = Math.floor(a.pos.y);
+    const probeY = Math.floor(a.pos.y + 0.08);
+    const probeBlock = this.world.getBlock(nx, probeY, nz);
 
-    // Step up 1-block ledges automatically
-    if (this.world.isSolid(nx, footY, nz)) {
-      if (!this.world.isSolid(nx, footY + 1, nz) && !this.world.isSolid(nx, footY + 2, nz) && (a.onGround || inWater)) {
+    // Step smoothly onto fractional snow layers or jump up 1-block ledges
+    if (probeBlock === BLOCK_IDS.SNOW_LAYER) {
+      const snowTop = probeY + getSnowLayerHeight(this.world.getSnowLayers(nx, probeY, nz));
+      if (snowTop - a.pos.y <= 0.56) {
+        a.pos.x = nx;
+        a.pos.z = nz;
+        if (snowTop > a.pos.y) a.pos.y = snowTop;
+      } else if (!this.world.isSolid(nx, probeY + 1, nz) && !this.world.isSolid(nx, probeY + 2, nz) && (a.onGround || inWater)) {
+        a.vel.y = 7.0;
+        a.onGround = false;
+      }
+    } else if (this.world.isSolid(nx, probeY, nz)) {
+      if (!this.world.isSolid(nx, probeY + 1, nz) && !this.world.isSolid(nx, probeY + 2, nz) && (a.onGround || inWater)) {
         a.vel.y = 7.0;
         a.onGround = false;
       }
@@ -2216,13 +2644,37 @@ export class AIManager {
     }
 
     const ny = a.pos.y + a.vel.y * dt;
-    if (a.vel.y < 0 && this.world.isSolid(a.pos.x, ny - 0.05, a.pos.z)) {
-      a.pos.y = Math.floor(ny - 0.05) + 1;
+    const groundProbeY = ny - 0.05;
+    const groundCellY = Math.floor(groundProbeY);
+    const groundBid = this.world.getBlock(a.pos.x, groundCellY, a.pos.z);
+    if (groundBid === BLOCK_IDS.SNOW_LAYER) {
+      const snowTop = groundCellY + getSnowLayerHeight(this.world.getSnowLayers(a.pos.x, groundCellY, a.pos.z));
+      if (a.vel.y <= 0 && ny <= snowTop + 0.03) {
+        a.pos.y = snowTop;
+        a.vel.y = 0;
+        a.onGround = true;
+      } else {
+        a.pos.y = Math.max(2, ny);
+        a.onGround = false;
+      }
+    } else if (a.vel.y < 0 && this.world.isSolid(a.pos.x, groundProbeY, a.pos.z)) {
+      a.pos.y = groundCellY + 1;
       a.vel.y = 0;
       a.onGround = true;
     } else {
       a.pos.y = Math.max(2, ny);
       a.onGround = false;
+    }
+
+    // Keep creatures lifted if a snow layer accumulates/seeds directly beneath their feet
+    const footCellY = Math.floor(a.pos.y + 0.02);
+    if (this.world.getBlock(a.pos.x, footCellY, a.pos.z) === BLOCK_IDS.SNOW_LAYER) {
+      const snowTop = footCellY + getSnowLayerHeight(this.world.getSnowLayers(a.pos.x, footCellY, a.pos.z));
+      if (a.pos.y < snowTop) {
+        a.pos.y = snowTop;
+        a.vel.y = Math.max(0, a.vel.y);
+        a.onGround = true;
+      }
     }
 
     // Smooth yaw orientation
@@ -2627,6 +3079,503 @@ export class AIManager {
     }
   }
 
+  private removeTurtleNestScene(nest: TurtleNestEntity): void {
+    this.scene.remove(nest.mesh);
+    nest.mesh.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        (obj as THREE.Mesh).geometry.dispose();
+      }
+    });
+  }
+
+  private updateTurtleNests(dt: number, playerPos: THREE.Vector3): void {
+    for (let i = this.turtleNests.length - 1; i >= 0; i--) {
+      const nest = this.turtleNests[i];
+      nest.incubationTimer -= dt;
+
+      // Gentle pre-hatch wiggle animation when close to hatching
+      const progress = 1 - Math.max(0, nest.incubationTimer) / nest.maxIncubation;
+      if (progress > 0.65) {
+        nest.wobblePhase += dt * (10 + progress * 12);
+        nest.mesh.rotation.z = Math.sin(nest.wobblePhase) * 0.06 * (progress - 0.65) * 3;
+      }
+
+      if (nest.incubationTimer <= 0) {
+        const distP = nest.pos.distanceTo(playerPos);
+        if (distP < 54) {
+          this.audio.playTurtleSound(nest.pos, 'hatch');
+          this.particles.spawnBurst(nest.pos.x, nest.pos.y + 0.18, nest.pos.z, _turtleShellCol, 10, 2.2, 0.08, 0.65);
+          this.particles.spawnBurst(nest.pos.x, nest.pos.y + 0.12, nest.pos.z, _turtleSandCol, 8, 1.8, 0.08, 0.55);
+        }
+
+        const currentTurtles = this.agents.filter((a) => a.kind === 'turtle' && !a.dead).length;
+        const hatchBudget = Math.max(1, Math.min(nest.eggCount, AI_CONFIG.maxTurtles + 4 - currentTurtles));
+        for (let k = 0; k < hatchBudget; k++) {
+          const ang = (k / hatchBudget) * Math.PI * 2 + Math.random() * 0.6;
+          const spawnPos = new THREE.Vector3(
+            nest.pos.x + Math.cos(ang) * 0.35,
+            nest.pos.y + 0.04,
+            nest.pos.z + Math.sin(ang) * 0.35
+          );
+          const baby = this.spawnTurtle(spawnPos, true, nest.pos);
+          // Point newly hatched baby turtle immediately toward water if found
+          const waterCell = findNearestWaterCell(this.world, spawnPos.x, spawnPos.z, WATER_LEVEL, 20);
+          if (waterCell) {
+            baby.yaw = Math.atan2(waterCell.x - spawnPos.x, waterCell.z - spawnPos.z);
+          }
+        }
+
+        this.removeTurtleNestScene(nest);
+        this.turtleNests.splice(i, 1);
+      }
+    }
+  }
+
+  private updateTurtleLocomotionAndAnim(a: AIAgent, dt: number, playerPos: THREE.Vector3): void {
+    const t = this.simTime;
+    const distToPlayer = a.pos.distanceTo(playerPos);
+    if (a.hitFlashTimer > 0) a.hitFlashTimer = Math.max(0, a.hitFlashTimer - dt);
+
+    if (!a.turtle) {
+      a.turtle = createAdultTurtleState({ x: a.pos.x, y: a.pos.y, z: a.pos.z });
+    }
+
+    const inWater =
+      this.world.isWater(a.pos.x, Math.floor(a.pos.y + 0.12), a.pos.z) ||
+      this.world.isWater(a.pos.x, Math.floor(a.pos.y - 0.12), a.pos.z);
+    const groundBlock = this.world.getBlock(Math.floor(a.pos.x), Math.floor(a.pos.y - 0.15), Math.floor(a.pos.z));
+    const onSand = !inWater && groundBlock === BLOCK_IDS.SAND;
+
+    const prevPhase = a.turtle.phase;
+    const stepRes = stepTurtleLifecycle(a.turtle, {
+      dt,
+      pos: a.pos,
+      inWater,
+      onSand,
+      swimDurationSec: AI_CONFIG.turtleSwimDurationSec,
+      eggCooldownSec: AI_CONFIG.turtleEggLayCooldownSec,
+      hatchlingGrowthSec: AI_CONFIG.turtleHatchlingGrowthSec,
+    });
+    a.turtle = stepRes.state;
+    a.isBaby = stepRes.state.isBaby;
+    a.currentGoal = stepRes.state.phase;
+    a.currentAction = getTurtlePhaseLabel(stepRes.state.phase, 'de');
+
+    // Smooth visual growth from hatchling (0.42) up to full adult sea turtle (1.0)
+    const visualScale = 0.42 + 0.58 * stepRes.state.growthProgress;
+    a.rig.root.scale.setScalar(visualScale);
+    a.rig.headPivot.scale.setScalar(THREE.MathUtils.lerp(1.24, 1.0, stepRes.state.growthProgress));
+
+    if (stepRes.layNestHere) {
+      const sy = this.world.getSurfaceY(a.pos.x, a.pos.z);
+      const nestPos = new THREE.Vector3(a.pos.x, Math.max(WATER_LEVEL + 1, sy), a.pos.z);
+      this.spawnTurtleNest(nestPos, 2 + Math.floor(Math.random() * 2), AI_CONFIG.turtleEggIncubationSec);
+      if (distToPlayer < 36) {
+        this.audio.playTurtleSound(nestPos, 'dig');
+        this.particles.spawnBurst(nestPos.x, nestPos.y + 0.15, nestPos.z, _turtleSandCol, 10, 1.9, 0.09, 0.6);
+      }
+    }
+
+    if (prevPhase !== 'nesting' && a.turtle.phase === 'nesting' && distToPlayer < 30) {
+      this.audio.playTurtleSound(a.pos, 'dig');
+    }
+
+    // Soft periodic vocalization near player
+    if (t >= a.nextCallTime) {
+      a.nextCallTime = t + 11 + Math.random() * 14;
+      if (distToPlayer < 22 && a.turtle.phase !== 'ocean_swim') {
+        this.audio.playTurtleSound(a.pos, a.turtle.phase === 'nesting' ? 'dig' : 'chirp');
+      }
+    }
+
+    const isPanic = a.panicUntil > t;
+    let desiredSpeed = 0;
+
+    if (a.turtle.phase === 'nesting') {
+      // Stationary while digging sand nest; kick up gentle sand bursts
+      desiredSpeed = 0;
+      if (Math.floor(a.turtle.nestDugTime * 2.2) !== Math.floor((a.turtle.nestDugTime - dt) * 2.2) && distToPlayer < 30) {
+        this.particles.spawnBurst(a.pos.x, a.pos.y + 0.12, a.pos.z, _turtleSandCol, 4, 1.4, 0.07, 0.45);
+        this.audio.playTurtleSound(a.pos, 'dig');
+      }
+    } else if (a.turtle.phase === 'sea_find') {
+      // Baby hatchlings & post-nesting adults crawl purposefully toward nearest water
+      const waterTarget = findNearestWaterCell(this.world, a.pos.x, a.pos.z, WATER_LEVEL, 20);
+      if (waterTarget) {
+        const targetYaw = Math.atan2(waterTarget.x - a.pos.x, waterTarget.z - a.pos.z);
+        let diff = targetYaw - a.yaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        a.yaw += diff * Math.min(1, dt * 4.5);
+      } else {
+        a.yaw += Math.sin(t * 0.8 + a.id) * dt * 0.6;
+      }
+      desiredSpeed = (a.isBaby ? 1.08 : 0.95) * (isPanic ? 1.45 : 1.0);
+    } else if (a.turtle.phase === 'return_home' && a.turtle.homeBeachPos) {
+      // Natal homing back to birth/home beach coordinates!
+      const hx = a.turtle.homeBeachPos.x;
+      const hz = a.turtle.homeBeachPos.z;
+      const targetYaw = Math.atan2(hx - a.pos.x, hz - a.pos.z);
+      let diff = targetYaw - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 3.8);
+      desiredSpeed = inWater ? (isPanic ? 2.6 : 1.95) : 0.92;
+    } else if (a.turtle.phase === 'ocean_swim') {
+      // Open-water sea turtle swimming with smooth obstacle/shore avoidance
+      a.yaw += Math.sin(t * 0.45 + a.id * 2.3) * dt * 0.55;
+      const aheadX = a.pos.x + Math.sin(a.yaw) * 2.4;
+      const aheadZ = a.pos.z + Math.cos(a.yaw) * 2.4;
+      const aheadWater = this.world.isWater(aheadX, WATER_LEVEL, aheadZ);
+      if (!aheadWater) {
+        const leftYaw = a.yaw + Math.PI * 0.45;
+        const rightYaw = a.yaw - Math.PI * 0.45;
+        const lOk = this.world.isWater(a.pos.x + Math.sin(leftYaw) * 2.4, WATER_LEVEL, a.pos.z + Math.cos(leftYaw) * 2.4);
+        const rOk = this.world.isWater(a.pos.x + Math.sin(rightYaw) * 2.4, WATER_LEVEL, a.pos.z + Math.cos(rightYaw) * 2.4);
+        if (lOk) a.yaw += dt * 3.8;
+        else if (rOk) a.yaw -= dt * 3.8;
+        else a.yaw += Math.PI * dt * 2.8;
+      }
+      desiredSpeed = (a.isBaby ? 1.45 : 1.85) * (isPanic ? 1.45 : 1.0);
+    } else {
+      // 'beach_bask': slow peaceful basking & wandering on sand
+      const cycle = (t + a.id * 3.7) % 9.0;
+      if (cycle < 4.5) {
+        a.yaw += Math.sin(t * 0.6 + a.id * 1.4) * dt * 0.5;
+        desiredSpeed = isPanic ? 1.25 : 0.58;
+        // Keep basking turtles mostly near sand rather than wandering deep inland
+        const nextX = a.pos.x + Math.sin(a.yaw) * 1.4;
+        const nextZ = a.pos.z + Math.cos(a.yaw) * 1.4;
+        const nextGround = this.world.getBlock(Math.floor(nextX), Math.floor(this.world.getSurfaceY(nextX, nextZ) - 0.01), Math.floor(nextZ));
+        if (nextGround !== BLOCK_IDS.SAND && !this.world.isWater(nextX, WATER_LEVEL, nextZ)) {
+          a.yaw += dt * 2.4;
+        }
+      } else {
+        desiredSpeed = isPanic ? 1.25 : 0;
+      }
+    }
+
+    const dirX = Math.sin(a.yaw);
+    const dirZ = Math.cos(a.yaw);
+    a.vel.x = THREE.MathUtils.lerp(a.vel.x, dirX * desiredSpeed, Math.min(1, dt * 6));
+    a.vel.z = THREE.MathUtils.lerp(a.vel.z, dirZ * desiredSpeed, Math.min(1, dt * 6));
+
+    const wasInWater = inWater;
+    const nx = a.pos.x + a.vel.x * dt;
+    const nz = a.pos.z + a.vel.z * dt;
+    const footY = Math.floor(a.pos.y + 0.08);
+    const canClimbShore = inWater && a.turtle.phase === 'return_home';
+
+    // X movement + beach step-up (including 1-2 block shoreline climb when returning ashore)
+    if (!this.world.isSolid(nx, footY, a.pos.z)) {
+      a.pos.x = nx;
+    } else if (!this.world.isSolid(nx, footY + 1, a.pos.z) && !this.world.isSolid(nx, footY + 2, a.pos.z)) {
+      a.pos.x = nx;
+      a.pos.y = footY + 1.02;
+    } else if (
+      canClimbShore &&
+      !this.world.isSolid(nx, footY + 2, a.pos.z) &&
+      !this.world.isSolid(nx, footY + 3, a.pos.z)
+    ) {
+      a.pos.x = nx;
+      a.pos.y = footY + 2.02;
+    } else {
+      a.yaw += Math.PI * 0.45;
+    }
+
+    // Z movement + beach step-up
+    const curFootY = Math.floor(a.pos.y + 0.08);
+    if (!this.world.isSolid(a.pos.x, curFootY, nz)) {
+      a.pos.z = nz;
+    } else if (!this.world.isSolid(a.pos.x, curFootY + 1, nz) && !this.world.isSolid(a.pos.x, curFootY + 2, nz)) {
+      a.pos.z = nz;
+      a.pos.y = curFootY + 1.02;
+    } else if (
+      canClimbShore &&
+      !this.world.isSolid(a.pos.x, curFootY + 2, nz) &&
+      !this.world.isSolid(a.pos.x, curFootY + 3, nz)
+    ) {
+      a.pos.z = nz;
+      a.pos.y = curFootY + 2.02;
+    } else {
+      a.yaw += Math.PI * 0.45;
+    }
+
+    const nowInWater =
+      this.world.isWater(a.pos.x, Math.floor(a.pos.y + 0.12), a.pos.z) ||
+      (this.world.isWater(a.pos.x, WATER_LEVEL, a.pos.z) && a.pos.y <= WATER_LEVEL + 0.35);
+
+    if (!wasInWater && nowInWater && distToPlayer < 36) {
+      this.audio.playWaterSplash(0.28 * visualScale, a.pos, false);
+      this.particles.spawnBurst(a.pos.x, WATER_LEVEL + 0.92, a.pos.z, _turtleSplashCol, 5, 1.6, 0.07, 0.45);
+    }
+
+    if (nowInWater) {
+      const seabedWater = this.world.isWater(a.pos.x, WATER_LEVEL - 1, a.pos.z);
+      const breathBob = Math.sin(t * 0.8 + a.id * 1.7) * 0.18;
+      // Swim slightly below surface, rising up to the waterline when homing onto shore
+      const targetSwimY =
+        a.turtle.phase === 'return_home'
+          ? WATER_LEVEL + 0.82
+          : (seabedWater ? WATER_LEVEL - 0.55 : WATER_LEVEL - 0.15) + breathBob;
+      a.vel.y = THREE.MathUtils.lerp(a.vel.y, (targetSwimY - a.pos.y) * 2.6, Math.min(1, dt * 4));
+      const ny = a.pos.y + a.vel.y * dt;
+      if (!this.world.isSolid(a.pos.x, Math.floor(ny - 0.05), a.pos.z)) {
+        a.pos.y = ny;
+      } else {
+        a.pos.y = Math.floor(ny - 0.05) + 1.05;
+        a.vel.y = 0;
+      }
+      a.onGround = false;
+    } else {
+      a.vel.y -= 20 * dt;
+      const ny = a.pos.y + a.vel.y * dt;
+      if (this.world.isSolid(a.pos.x, ny - 0.05, a.pos.z) && a.vel.y <= 0) {
+        a.pos.y = Math.floor(ny - 0.05) + 1.0;
+        a.vel.y = 0;
+        a.onGround = true;
+      } else {
+        a.pos.y = ny;
+        a.onGround = false;
+      }
+    }
+
+    // Apply transform & amphibious flipper/crawl animations
+    a.rig.root.position.copy(a.pos);
+    a.rig.root.rotation.y = a.yaw;
+
+    const speed = Math.hypot(a.vel.x, a.vel.z);
+    if (nowInWater) {
+      // Graceful sea-turtle pectoral wing strokes!
+      a.walkPhase += dt * (4.6 + speed * 2.2);
+      const wingSweep = Math.sin(a.walkPhase);
+      const wingFeather = Math.cos(a.walkPhase);
+      if (a.rig.wingPivots.length >= 2) {
+        a.rig.wingPivots[0].rotation.set(wingFeather * 0.25, -wingFeather * 0.28, wingSweep * 0.52);
+        a.rig.wingPivots[1].rotation.set(wingFeather * 0.25, wingFeather * 0.28, -wingSweep * 0.52);
+      }
+      if (a.rig.arms.length >= 2) {
+        a.rig.arms[0].shoulder.rotation.set(wingSweep * 0.18, 0.2, 0);
+        a.rig.arms[1].shoulder.rotation.set(-wingSweep * 0.18, -0.2, 0);
+      }
+      a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, -a.vel.y * 0.18, Math.min(1, dt * 6));
+      a.rig.bodyPivot.rotation.z = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.z, 0, Math.min(1, dt * 6));
+    } else {
+      // Terrestrial beach crawl + nesting dig wiggle
+      const isDigging = a.turtle.phase === 'nesting';
+      a.walkPhase += dt * (isDigging ? 8.5 : speed * 7.2);
+      const crawl = Math.sin(a.walkPhase);
+      const moveAmp = isDigging ? 0.52 : Math.min(1, speed * 1.15);
+      if (a.rig.wingPivots.length >= 2) {
+        a.rig.wingPivots[0].rotation.set(0, crawl * 0.48 * moveAmp, 0.08 * moveAmp);
+        a.rig.wingPivots[1].rotation.set(0, crawl * 0.48 * moveAmp, -0.08 * moveAmp);
+      }
+      if (a.rig.arms.length >= 2) {
+        a.rig.arms[0].shoulder.rotation.set(0, -crawl * 0.42 * moveAmp, 0);
+        a.rig.arms[1].shoulder.rotation.set(0, -crawl * 0.42 * moveAmp, 0);
+      }
+      a.rig.bodyPivot.rotation.x = isDigging ? 0.14 : 0;
+      a.rig.bodyPivot.rotation.z = Math.sin(a.walkPhase * 0.5) * (isDigging ? 0.12 : 0.06 * moveAmp);
+    }
+
+    a.rig.headPivot.rotation.y = Math.sin(t * 0.9 + a.id * 1.3) * 0.14;
+    a.rig.headPivot.rotation.x = nowInWater ? -0.08 : 0.04 + Math.sin(t * 1.2 + a.id) * 0.05;
+    if (a.rig.tailPivot) {
+      a.rig.tailPivot.rotation.y = Math.sin(a.walkPhase) * 0.15;
+    }
+
+    // Eye blink & hit flash
+    a.blinkTimer -= dt;
+    if (a.blinkTimer <= 0) {
+      a.blinking = 0.14;
+      a.blinkTimer = 2.5 + Math.random() * 4.5;
+    }
+    if (a.blinking > 0) a.blinking -= dt;
+    const lidScale = a.blinking > 0 ? 1.0 : 0.05;
+    for (const lid of a.rig.eyelids) {
+      lid.scale.y = lidScale;
+    }
+
+    for (const mat of a.rig.materials) {
+      if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
+      else mat.emissive.setHex(0x000000);
+    }
+  }
+
+  private updateBirdLocomotionAndAnim(
+    a: AIAgent,
+    dt: number,
+    playerPos: THREE.Vector3,
+    sunElevation: number
+  ): void {
+    const t = this.simTime;
+    const distToPlayer = a.pos.distanceTo(playerPos);
+    if (a.hitFlashTimer > 0) a.hitFlashTimer = Math.max(0, a.hitFlashTimer - dt);
+
+    const species: BirdSpecies = a.species === 'seagull' ? 'seagull' : 'songbird';
+    if (!a.bird) {
+      a.bird = createBirdFlightState(species, a.id * 1.7);
+    }
+
+    const groundY = this.world.getSurfaceY(a.pos.x, a.pos.z);
+    const inWaterCol = this.world.isWater(a.pos.x, WATER_LEVEL, a.pos.z);
+    const probeDist = species === 'seagull' ? 5.5 : 4.2;
+    const aheadX = a.pos.x + Math.sin(a.yaw) * probeDist;
+    const aheadZ = a.pos.z + Math.cos(a.yaw) * probeDist;
+    const aheadGroundY = this.world.getSurfaceY(aheadX, aheadZ);
+    const aheadIsWater = this.world.isWater(aheadX, WATER_LEVEL, aheadZ);
+    const isNight = sunElevation < -0.16;
+
+    const flightRes = stepBirdFlight(a.bird, {
+      dt,
+      posY: a.pos.y,
+      groundY,
+      waterLevel: WATER_LEVEL,
+      inWaterCol,
+      aheadGroundY,
+      aheadIsWater,
+      inRainOrStorm: false,
+    });
+    a.bird = flightRes.state;
+    a.currentGoal = flightRes.state.phase;
+    a.currentAction = getBirdPhaseLabel(species, flightRes.state.phase, 'de');
+
+    // Wingbeat burst audio when taking off or flying close overhead
+    if (flightRes.flapBurstTriggered && distToPlayer < 26) {
+      this.audio.playBirdWingFlap(a.pos, species === 'seagull');
+    }
+
+    // Spatial bird calls (Seagulls cry along coast anytime; songbirds sing actively from dawn to dusk)
+    if (t >= a.nextCallTime) {
+      const canSing = species === 'seagull' || !isNight;
+      a.nextCallTime =
+        t +
+        (species === 'seagull'
+          ? 5.0 + Math.random() * 8.5
+          : isNight
+            ? 14.0 + Math.random() * 12.0
+            : 3.8 + Math.random() * 6.5);
+      if (canSing && distToPlayer < 56) {
+        a.callAnimTimer = 0.45;
+        this.audio.playSpatialBirdCall(species, a.pos, a.id + Math.floor(t * 0.25));
+      }
+    }
+    a.callAnimTimer = Math.max(0, a.callAnimTimer - dt);
+
+    const isPanic = a.panicUntil > t;
+    const desiredSpeed = flightRes.desiredSpeed * (isPanic ? 1.45 : 1.0);
+    a.yaw += flightRes.yawTurnRate * dt;
+
+    // Scare perched songbirds into flight if player approaches closely
+    if (a.bird.phase === 'perch' && distToPlayer < 5.5) {
+      a.bird.phase = 'flap';
+      a.bird.phaseTimer = 2.2;
+      a.vel.y = 3.2;
+      this.audio.playBirdWingFlap(a.pos, false);
+      this.audio.playSpatialBirdCall('songbird', a.pos, a.id);
+    }
+
+    const dirX = Math.sin(a.yaw);
+    const dirZ = Math.cos(a.yaw);
+    a.vel.x = THREE.MathUtils.lerp(a.vel.x, dirX * desiredSpeed, Math.min(1, dt * 4.5));
+    a.vel.z = THREE.MathUtils.lerp(a.vel.z, dirZ * desiredSpeed, Math.min(1, dt * 4.5));
+    a.vel.y = THREE.MathUtils.lerp(a.vel.y, flightRes.desiredVy + (isPanic ? 1.4 : 0), Math.min(1, dt * 4.2));
+
+    const nx = a.pos.x + a.vel.x * dt;
+    const nz = a.pos.z + a.vel.z * dt;
+    const ny = Math.max(WATER_LEVEL + 1.05, Math.min(CHUNK_HEIGHT - 6, a.pos.y + a.vel.y * dt));
+
+    if (!this.world.isSolid(nx, Math.floor(a.pos.y + 0.12), a.pos.z)) {
+      a.pos.x = nx;
+    } else {
+      a.yaw += Math.PI * 0.45;
+    }
+    if (!this.world.isSolid(a.pos.x, Math.floor(a.pos.y + 0.12), nz)) {
+      a.pos.z = nz;
+    } else {
+      a.yaw += Math.PI * 0.45;
+    }
+
+    const minSafeY = Math.max(WATER_LEVEL + (inWaterCol ? 1.5 : 0.05), groundY);
+    if (a.bird.phase === 'perch' && !inWaterCol) {
+      a.pos.y = Math.max(groundY, ny);
+    } else if (!this.world.isSolid(a.pos.x, Math.floor(ny), a.pos.z)) {
+      a.pos.y = Math.max(minSafeY, ny);
+    } else {
+      a.pos.y = groundY + 1.2;
+      a.vel.y = Math.max(2.0, a.vel.y);
+    }
+
+    // Apply Transform, Turn Banking, Pitch & Wing Articulation
+    a.rig.root.position.copy(a.pos);
+    a.rig.root.rotation.y = a.yaw;
+
+    const horizSpeed = Math.hypot(a.vel.x, a.vel.z);
+    const targetBank =
+      a.bird.phase === 'perch' ? 0 : THREE.MathUtils.clamp(-flightRes.yawTurnRate * 0.34, -0.52, 0.52);
+    a.bird.bankAngle = THREE.MathUtils.lerp(a.bird.bankAngle, targetBank, Math.min(1, dt * 6));
+    a.rig.bodyPivot.rotation.z = a.bird.bankAngle;
+
+    const targetPitch =
+      a.bird.phase === 'perch'
+        ? 0
+        : -THREE.MathUtils.clamp(Math.atan2(a.vel.y, Math.max(1.5, horizSpeed)), -0.45, 0.45);
+    a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, targetPitch, Math.min(1, dt * 6));
+
+    // Wingbeat & Soaring Dihedral
+    a.bird.wingPhase += dt * (flightRes.wingFlapFreq * (isPanic ? 1.25 : 1.0));
+    if (a.rig.wingPivots.length >= 2) {
+      const lw = a.rig.wingPivots[0];
+      const rw = a.rig.wingPivots[1];
+      if (a.bird.phase === 'perch' && Math.abs(a.pos.y - groundY) < 0.25) {
+        // Fold wings neatly alongside body when perched
+        lw.rotation.set(0, -0.22, -1.05);
+        rw.rotation.set(0, 0.22, 1.05);
+      } else if (flightRes.isGliding) {
+        // Gentle seagull V-dihedral or quick songbird wing-tuck glide
+        const dihedral = species === 'seagull' ? 0.14 + Math.sin(t * 1.4 + a.id) * 0.04 : -0.35;
+        lw.rotation.set(0, 0, dihedral);
+        rw.rotation.set(0, 0, -dihedral);
+      } else {
+        const amp = species === 'seagull' ? 0.62 : 0.78;
+        const flap = Math.sin(a.bird.wingPhase) * amp;
+        const twist = Math.cos(a.bird.wingPhase) * 0.16;
+        lw.rotation.set(twist, 0, flap);
+        rw.rotation.set(twist, 0, -flap);
+      }
+    }
+
+    // Tail stabilizing fan & head curiosity scan
+    if (a.rig.tailPivot) {
+      a.rig.tailPivot.rotation.x = a.bird.phase === 'perch' ? Math.sin(t * 3 + a.id) * 0.12 : -a.vel.y * 0.08;
+    }
+    a.rig.headPivot.rotation.y =
+      a.bird.phase === 'perch' ? Math.sin(t * 2.2 + a.id) * 0.45 : Math.sin(t * 1.1 + a.id) * 0.12;
+    a.rig.headPivot.rotation.x = a.callAnimTimer > 0 ? -0.25 : 0;
+
+    // Legs tucked in flight, vertical when perched
+    const legPitch = a.bird.phase === 'perch' && Math.abs(a.pos.y - groundY) < 0.35 ? 0 : 0.95;
+    for (const leg of a.rig.legs) {
+      leg.hip.rotation.x = THREE.MathUtils.lerp(leg.hip.rotation.x, legPitch, Math.min(1, dt * 8));
+    }
+
+    // Eye blink & hit emissive flash
+    a.blinkTimer -= dt;
+    if (a.blinkTimer <= 0) {
+      a.blinking = 0.14;
+      a.blinkTimer = 2.5 + Math.random() * 4.5;
+    }
+    if (a.blinking > 0) a.blinking -= dt;
+    const lidScale = a.blinking > 0 ? 1.0 : 0.05;
+    for (const lid of a.rig.eyelids) {
+      lid.scale.y = lidScale;
+    }
+    for (const mat of a.rig.materials) {
+      if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
+      else mat.emissive.setHex(0x000000);
+    }
+  }
+
   private rallyNearbyZombies(caller: AIAgent, targetPos: THREE.Vector3): void {
     if (this.simTime - caller.lastRallyTime < 4.5) return;
     caller.lastRallyTime = this.simTime;
@@ -2672,6 +3621,13 @@ export class AIManager {
     } else if (a.kind === 'dolphin') {
       const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.25, 0));
       this.spawnDroppedItem('raw_cod', 1 + (Math.random() < 0.5 ? 1 : 0), dropPos, createItemMeshFn('raw_cod'));
+    } else if (a.kind === 'turtle') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.22, 0));
+      this.spawnDroppedItem('seagrass', 1 + (Math.random() < 0.45 ? 1 : 0), dropPos, createItemMeshFn('seagrass'));
+    } else if (a.kind === 'bird') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.22, 0));
+      const count = a.species === 'seagull' ? 1 + (Math.random() < 0.55 ? 1 : 0) : 1;
+      this.spawnDroppedItem('feather', count, dropPos, createItemMeshFn('feather'));
     }
     this.particles.spawnBurst(a.pos.x, a.pos.y + 0.6, a.pos.z, new THREE.Color(0.85, 0.85, 0.85), 10, 2.2, 0.16);
     this.removeAgentScene(a);
@@ -2698,7 +3654,7 @@ export class AIManager {
 
     for (const a of this.agents) {
       if (a.dead) continue;
-      if (a.kind === 'animal' || a.kind === 'fish' || a.kind === 'dolphin') {
+      if (a.kind === 'animal' || a.kind === 'fish' || a.kind === 'dolphin' || a.kind === 'turtle' || a.kind === 'bird') {
         animals++;
         animalActs[a.currentAction] = (animalActs[a.currentAction] || 0) + 1;
       } else {
@@ -2736,7 +3692,14 @@ export class AIManager {
             label: `${closest.species}${closest.isBaby ? ' (Jungtier)' : ''}`,
             goal: closest.currentGoal,
             action: closest.currentAction,
-            role: closest.kind === 'zombie' ? `${closest.zombieState} / ${closest.packRole}` : `Fam:${closest.playerFamiliarity.toFixed(2)}`,
+            role:
+              closest.kind === 'zombie'
+                ? `${closest.zombieState} / ${closest.packRole}`
+                : closest.kind === 'turtle' && closest.turtle
+                  ? getTurtlePhaseLabel(closest.turtle.phase, 'de')
+                  : closest.kind === 'bird' && closest.bird
+                    ? getBirdPhaseLabel(closest.species as BirdSpecies, closest.bird.phase, 'de')
+                    : `Fam:${closest.playerFamiliarity.toFixed(2)}`,
             detection: closest.detection,
             hp: closest.hp,
             htnTasks: closest.htnQueue.map((t) => t.name),
@@ -2759,6 +3722,8 @@ export class AIManager {
   public dispose(): void {
     for (const a of this.agents) this.removeAgentScene(a);
     this.agents = [];
+    for (const n of this.turtleNests) this.removeTurtleNestScene(n);
+    this.turtleNests = [];
     for (const d of this.droppedItems) {
       this.scene.remove(d.mesh);
     }
