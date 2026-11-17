@@ -1,0 +1,2173 @@
+// ============================================================================
+// UNIFIED 4-LAYER ADAPTIVE AI SYSTEM: PERCEPTION, UTILITY, HTN, HPA* PATH SERVER, DIRECTOR
+// ============================================================================
+
+import * as THREE from 'three';
+import {
+  AI_CONFIG,
+  BLOCK_IDS,
+  BLOCKS,
+  CHUNK_HEIGHT,
+  CHUNK_SIZE,
+  WATER_LEVEL,
+  type BlockId,
+} from './constants';
+import { clamp, getBiomeBlend, hash2D } from './noise';
+import { createAnimalRig, createZombieRig, type AnimalSpecies, type CreatureRig } from './models';
+import { type VoxelWorld } from './world';
+import { type ParticleSystem } from './particles';
+import { type ProceduralAudioEngine } from './audio';
+import { type DirectorSavedStats, type PlayerProfileStats, computePreferredStyle } from './storage';
+
+export type AgentKind = 'animal' | 'zombie';
+export type ZombieState = 'Dormant' | 'Wander' | 'Suspicious' | 'Investigate' | 'Hunt' | 'Siege' | 'Attack' | 'Retreat' | 'Burn';
+export type PackRole = 'none' | 'binder' | 'flanker' | 'rear';
+
+export interface BlackboardEntry<T = unknown> {
+  value: T;
+  confidence: number;
+  timestamp: number;
+  source: string;
+}
+
+export interface SoundEvent {
+  pos: THREE.Vector3;
+  radius: number;
+  intensity: number;
+  tag: string;
+  timestamp: number;
+  sourceId?: number;
+}
+
+export interface TrailNode {
+  pos: THREE.Vector3;
+  timestamp: number;
+}
+
+export interface DangerNode {
+  x: number;
+  y: number;
+  z: number;
+  weight: number;
+  timestamp: number;
+}
+
+export interface HTNTask {
+  name: string;
+  targetPos?: THREE.Vector3;
+  targetBlock?: [number, number, number];
+  precondition: () => boolean;
+  duration?: number;
+  startedAt: number;
+}
+
+export interface PersonalityTraits {
+  curiosity: number;
+  timidity: number;
+  sociability: number;
+  metabolism: number;
+  stamina: number;
+}
+
+export interface AIAgent {
+  id: number;
+  kind: AgentKind;
+  species: AnimalSpecies | 'zombie';
+  isBaby: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  hunger: number;
+  age: number;
+  onGround: boolean;
+  burning: boolean;
+  fireLight?: THREE.PointLight;
+  rig: CreatureRig;
+  traits: PersonalityTraits;
+
+  // Layer 1: Perception & Memory Blackboard
+  blackboard: Record<string, BlackboardEntry>;
+  detection: number; // 0..1 sight build-up
+  lastKnownPlayerPos: THREE.Vector3 | null;
+  lastKnownPlayerTime: number;
+  memoryRing: Array<{ entityId: number; pos: THREE.Vector3; vel: THREE.Vector3; confidence: number; time: number }>;
+  dangerMap: DangerNode[];
+  pathCache: Map<string, { path: THREE.Vector3[]; successCount: number; time: number }>;
+  playerFamiliarity: number; // 0..1 for animals
+
+  // Layer 2 & 3: Utility & HTN
+  currentGoal: string;
+  candidateGoal: string;
+  candidateGoalTime: number;
+  currentAction: string;
+  actionCommitUntil: number;
+  htnQueue: HTNTask[];
+  zombieState: ZombieState;
+  packRole: PackRole;
+  tacticPenalty: Record<string, number>;
+
+  // Layer 4: Path & Locomotion
+  path: THREE.Vector3[];
+  pathIndex: number;
+  lastPathGoal: THREE.Vector3 | null;
+  lastPathWorldVer: number;
+  stuckTimer: number;
+  lastProgressPos: THREE.Vector3;
+  attackCooldown: number;
+  attackWindup: number;
+  lungeCooldown: number;
+  lastRallyTime: number;
+  strafeTimer: number;
+  strafeDir: number;
+  digProgress: number;
+  digTarget: [number, number, number] | null;
+  pillarBlocks: number;
+  enclosedTimer: number;
+  panicUntil: number;
+  sleepPhase: boolean;
+  eggTimer: number;
+
+  // Animation timers
+  walkPhase: number;
+  blinkTimer: number;
+  blinking: number;
+  eatAnimTimer: number;
+  hitFlashTimer: number;
+  callAnimTimer: number;
+  nextCallTime: number;
+  dead: boolean;
+  deathTimer: number;
+
+  // Tick scheduling
+  nextPerceptionTick: number;
+  nextUtilityTick: number;
+}
+
+export interface DroppedItemEntity {
+  id: number;
+  itemId: string;
+  count: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  mesh: THREE.Group;
+  age: number;
+  rareGlow: boolean;
+}
+
+export interface AIDebugSnapshot {
+  totalAgents: number;
+  animalCount: number;
+  zombieCount: number;
+  huntingCount: number;
+  siegingCount: number;
+  topAnimalAction: string;
+  topZombieAction: string;
+  perceptionMs: number;
+  utilityMs: number;
+  htnMs: number;
+  pathMs: number;
+  pathRequestsPerSec: number;
+  closestAgentDump: {
+    id: number;
+    label: string;
+    goal: string;
+    action: string;
+    role: string;
+    detection: number;
+    hp: number;
+    htnTasks: string[];
+    blackboardKeys: Array<[string, string]>;
+    pathPoints: Array<[number, number, number]>;
+  } | null;
+  recentSoundNodes: Array<{ x: number; y: number; z: number; radius: number; tag: string }>;
+  directorSectorHeat: number[];
+  directorAggression: number;
+}
+
+export function selectWildlifeChunkSpawnCoords(
+  cx: number,
+  cz: number,
+  seed: number
+): { spawn: boolean; wx: number; wz: number; species: AnimalSpecies; count: number } {
+  const roll = hash2D(cx, cz, seed + 7919);
+  if (roll > 0.44) {
+    return { spawn: false, wx: 0, wz: 0, species: 'sheep', count: 0 };
+  }
+  const wx = cx * CHUNK_SIZE + 3 + Math.floor(hash2D(cx, cz, seed + 7927) * 10);
+  const wz = cz * CHUNK_SIZE + 3 + Math.floor(hash2D(cx, cz, seed + 7933) * 10);
+  const speciesList: AnimalSpecies[] = ['pig', 'cow', 'sheep', 'chicken'];
+  const sIdx = Math.min(3, Math.floor(hash2D(cx, cz, seed + 7949) * 4));
+  const species = speciesList[sIdx];
+  const count = species === 'chicken' ? 3 : hash2D(cx, cz, seed + 7951) > 0.55 ? 3 : 2;
+  return { spawn: true, wx, wz, species, count };
+}
+
+const SOFT_DIGGABLE_BLOCKS = new Set<number>([
+  BLOCK_IDS.GRASS_BLOCK,
+  BLOCK_IDS.DIRT,
+  BLOCK_IDS.SAND,
+  BLOCK_IDS.GRAVEL,
+  BLOCK_IDS.WOOD,
+  BLOCK_IDS.LEAVES,
+  BLOCK_IDS.TALL_GRASS,
+  BLOCK_IDS.ROSE,
+]);
+
+// ============================================================================
+// HIERARCHICAL PATHFINDER (HPA* 4x4 CLUSTERS + SMOOTHED PATH SERVER)
+// ============================================================================
+
+interface PathRequest {
+  agentId: number;
+  start: THREE.Vector3;
+  goal: THREE.Vector3;
+  allowDig: boolean;
+  allowTwoBlockDrop: boolean;
+  dangerMap: DangerNode[];
+  priority: number;
+  callback: (path: THREE.Vector3[] | null) => void;
+}
+
+export class PathServer {
+  private queue: PathRequest[] = [];
+  private cache = new Map<string, { path: THREE.Vector3[]; worldVer: number; time: number }>();
+  private busyTiles = new Map<string, number>(); // spatial hash cell -> count
+  public requestsLastSec = 0;
+  private reqCounter = 0;
+  private secTimer = 0;
+
+  public clearBusyTiles(): void {
+    this.busyTiles.clear();
+  }
+
+  public markBusyTile(x: number, z: number): void {
+    const k = `${Math.floor(x)},${Math.floor(z)}`;
+    this.busyTiles.set(k, (this.busyTiles.get(k) || 0) + 1);
+  }
+
+  public requestPath(req: PathRequest): void {
+    this.reqCounter++;
+    // Replace existing queued request for same agent
+    const idx = this.queue.findIndex((q) => q.agentId === req.agentId);
+    if (idx >= 0) this.queue[idx] = req;
+    else this.queue.push(req);
+  }
+
+  public processBudget(world: VoxelWorld, simTime: number, dt: number): number {
+    this.secTimer += dt;
+    if (this.secTimer >= 1.0) {
+      this.requestsLastSec = this.reqCounter;
+      this.reqCounter = 0;
+      this.secTimer = 0;
+    }
+
+    const t0 = performance.now();
+    this.queue.sort((a, b) => b.priority - a.priority);
+    let processed = 0;
+
+    while (
+      this.queue.length > 0 &&
+      processed < AI_CONFIG.maxPathCalcsPerFrame &&
+      performance.now() - t0 < AI_CONFIG.pathServerBudgetMs
+    ) {
+      const req = this.queue.shift()!;
+      processed++;
+      const path = this.findPathHPA(world, req, simTime);
+      req.callback(path);
+    }
+    return performance.now() - t0;
+  }
+
+  private findColumnFloor(world: VoxelWorld, bx: number, bz: number, refY: number, maxUp: number, maxDown: number): number | null {
+    const base = Math.floor(refY);
+    for (let dy = maxUp; dy >= -maxDown; dy--) {
+      const y = base + dy;
+      if (y <= 1 || y >= CHUNK_HEIGHT - 2) continue;
+      const belowSolid = world.isSolid(bx, y - 1, bz);
+      const feetClear = !world.isSolid(bx, y, bz);
+      const headClear = !world.isSolid(bx, y + 1, bz);
+      if (belowSolid && feetClear && headClear) return y;
+    }
+    return null;
+  }
+
+  // HPA* Two-tier search: 4x4 Cluster coarse guidance + fine A* with Funnel line-of-sight smoothing
+  public findPathHPA(world: VoxelWorld, req: PathRequest, simTime: number): THREE.Vector3[] | null {
+    const sx = Math.floor(req.start.x);
+    const sy = Math.floor(req.start.y);
+    const sz = Math.floor(req.start.z);
+    const gx = Math.floor(req.goal.x);
+    const gz = Math.floor(req.goal.z);
+
+    const cacheKey = `${sx},${sy},${sz}->${gx},${gz}:${req.allowDig ? 1 : 0}`;
+    const cached = this.cache.get(cacheKey);
+    if (cached && cached.worldVer === world.worldVersion && simTime - cached.time < 3.5) {
+      return cached.path.map((p) => p.clone());
+    }
+
+    const totalDist = Math.hypot(gx - sx, gz - sz);
+    if (totalDist < 1.5) {
+      return [req.goal.clone()];
+    }
+
+    // Coarse 4x4 cluster waypoint when distance > 14 blocks (HPA* cluster abstraction)
+    let targetX = gx;
+    let targetZ = gz;
+    if (totalDist > 16) {
+      const clSx = Math.floor(sx / 4);
+      const clSz = Math.floor(sz / 4);
+      const clGx = Math.floor(gx / 4);
+      const clGz = Math.floor(gz / 4);
+      const nextCluster = this.findCoarseClusterStep(world, clSx, clSz, clGx, clGz);
+      if (nextCluster) {
+        targetX = nextCluster[0] * 4 + 2;
+        targetZ = nextCluster[1] * 4 + 2;
+      }
+    }
+
+    // Fine bounded A* / JPS-style directional search
+    const maxNodes = 260;
+    const open: Array<{ x: number; y: number; z: number; g: number; f: number; parent: number }> = [];
+    const closed = new Map<string, number>();
+
+    const startY = this.findColumnFloor(world, sx, sz, sy, 1, 2) ?? sy;
+    open.push({
+      x: sx,
+      y: startY,
+      z: sz,
+      g: 0,
+      f: Math.hypot(targetX - sx, targetZ - sz),
+      parent: -1,
+    });
+
+    const dirs: [number, number][] = [
+      [1, 0], [-1, 0], [0, 1], [0, -1],
+      [1, 1], [1, -1], [-1, 1], [-1, -1],
+    ];
+
+    let bestIdx = 0;
+    let bestH = Infinity;
+    const expanded: typeof open = [];
+
+    while (open.length > 0 && expanded.length < maxNodes) {
+      // Pop lowest f
+      let minI = 0;
+      for (let i = 1; i < open.length; i++) {
+        if (open[i].f < open[minI].f) minI = i;
+      }
+      const cur = open.splice(minI, 1)[0];
+      const curIdx = expanded.length;
+      expanded.push(cur);
+
+      const h = Math.hypot(targetX - cur.x, targetZ - cur.z);
+      if (h < bestH) {
+        bestH = h;
+        bestIdx = curIdx;
+      }
+      if (h <= 1.2) {
+        bestIdx = curIdx;
+        break;
+      }
+
+      const ck = `${cur.x},${cur.y},${cur.z}`;
+      if (closed.has(ck)) continue;
+      closed.set(ck, curIdx);
+
+      for (const [dx, dz] of dirs) {
+        const nx = cur.x + dx;
+        const nz = cur.z + dz;
+        // Prevent diagonal corner cutting through solid blocks
+        if (dx !== 0 && dz !== 0) {
+          if (world.isSolid(cur.x + dx, cur.y, cur.z) || world.isSolid(cur.x, cur.y, cur.z + dz)) continue;
+        }
+
+        let ny = this.findColumnFloor(world, nx, nz, cur.y, 1, req.allowTwoBlockDrop ? 2 : 1);
+        let stepCost = dx !== 0 && dz !== 0 ? 1.414 : 1.0;
+
+        // Zombie soft-block digging option
+        if (ny === null && req.allowDig && dx * dz === 0) {
+          const bFeet = world.getBlock(nx, cur.y, nz);
+          const bHead = world.getBlock(nx, cur.y + 1, nz);
+          const feetSoft = bFeet === BLOCK_IDS.AIR || SOFT_DIGGABLE_BLOCKS.has(bFeet);
+          const headSoft = bHead === BLOCK_IDS.AIR || SOFT_DIGGABLE_BLOCKS.has(bHead);
+          if (feetSoft && headSoft && world.isSolid(nx, cur.y - 1, nz)) {
+            ny = cur.y;
+            stepCost += world.playerPlacedBlocks.has(`${nx},${cur.y},${nz}`) ? 6.5 : 3.2;
+          }
+        }
+
+        if (ny === null) continue;
+        // Animals avoid steep cliffs > 2 ahead
+        if (!req.allowTwoBlockDrop && !world.isSolid(nx, ny - 2, nz) && !world.isSolid(nx, ny - 1, nz)) {
+          continue;
+        }
+
+        const nk = `${nx},${ny},${nz}`;
+        if (closed.has(nk)) continue;
+
+        // Slope cost
+        if (ny > cur.y) stepCost += 0.55;
+        // Group busy-tile collision penalty
+        const busy = this.busyTiles.get(`${nx},${nz}`) || 0;
+        if (busy > 0) stepCost += busy * 0.65;
+        // Danger-node avoidance penalty (§9 & §10.3)
+        for (const dn of req.dangerMap) {
+          if (Math.abs(dn.x - nx) + Math.abs(dn.z - nz) < 4 && simTime - dn.timestamp < AI_CONFIG.dangerNodeDurationSec) {
+            stepCost += dn.weight * 2.5;
+          }
+        }
+
+        const g = cur.g + stepCost;
+        const nh = Math.hypot(targetX - nx, targetZ - nz);
+        open.push({ x: nx, y: ny, z: nz, g, f: g + nh * 1.15, parent: curIdx });
+      }
+    }
+
+    // Reconstruct raw path
+    const raw: THREE.Vector3[] = [];
+    let trace = bestIdx;
+    while (trace >= 0) {
+      const n = expanded[trace];
+      raw.push(new THREE.Vector3(n.x + 0.5, n.y, n.z + 0.5));
+      trace = n.parent;
+    }
+    raw.reverse();
+    if (raw.length === 0) return null;
+
+    // Funnel / Line-of-sight string-pulling smoothing
+    const smoothed = this.smoothPathFunnel(world, raw);
+    if (this.cache.size > 160) this.cache.clear();
+    this.cache.set(cacheKey, {
+      path: smoothed.map((p) => p.clone()),
+      worldVer: world.worldVersion,
+      time: simTime,
+    });
+    return smoothed;
+  }
+
+  private findCoarseClusterStep(
+    world: VoxelWorld,
+    sx: number,
+    sz: number,
+    gx: number,
+    gz: number
+  ): [number, number] | null {
+    const open: Array<{ x: number; z: number; g: number; f: number; first: [number, number] | null }> = [
+      { x: sx, z: sz, g: 0, f: Math.hypot(gx - sx, gz - sz), first: null },
+    ];
+    const visited = new Set<string>();
+    let iter = 0;
+    while (open.length > 0 && iter++ < 64) {
+      open.sort((a, b) => a.f - b.f);
+      const cur = open.shift()!;
+      if (cur.x === gx && cur.z === gz) return cur.first;
+      const k = `${cur.x},${cur.z}`;
+      if (visited.has(k)) continue;
+      visited.add(k);
+
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = cur.x + dx;
+        const nz = cur.z + dz;
+        const nk = `${nx},${nz}`;
+        if (visited.has(nk)) continue;
+        // Sample cluster center height continuity
+        const hCur = world.getSurfaceY(cur.x * 4 + 2, cur.z * 4 + 2);
+        const hNxt = world.getSurfaceY(nx * 4 + 2, nz * 4 + 2);
+        const climbPenalty = Math.abs(hNxt - hCur) > 3 ? 4.0 : 0;
+        const g = cur.g + 1 + climbPenalty;
+        open.push({
+          x: nx,
+          z: nz,
+          g,
+          f: g + Math.hypot(gx - nx, gz - nz),
+          first: cur.first ?? [nx, nz],
+        });
+      }
+    }
+    return null;
+  }
+
+  private smoothPathFunnel(world: VoxelWorld, raw: THREE.Vector3[]): THREE.Vector3[] {
+    if (raw.length <= 2) return raw;
+    const out: THREE.Vector3[] = [raw[0]];
+    let anchor = 0;
+    while (anchor < raw.length - 1) {
+      let farthest = anchor + 1;
+      for (let i = raw.length - 1; i > anchor + 1; i--) {
+        if (Math.abs(raw[i].y - raw[anchor].y) <= 0.5 && this.isFlatWalkableLine(world, raw[anchor], raw[i])) {
+          farthest = i;
+          break;
+        }
+      }
+      out.push(raw[farthest]);
+      anchor = farthest;
+    }
+    return out;
+  }
+
+  private isFlatWalkableLine(world: VoxelWorld, a: THREE.Vector3, b: THREE.Vector3): boolean {
+    const dist = Math.hypot(b.x - a.x, b.z - a.z);
+    const steps = Math.ceil(dist * 2);
+    const y = Math.floor(a.y);
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      const x = a.x + (b.x - a.x) * t;
+      const z = a.z + (b.z - a.z) * t;
+      if (!world.isSolid(x, y - 1, z) || world.isSolid(x, y, z) || world.isSolid(x, y + 1, z)) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+// ============================================================================
+// AI MANAGER + AI DIRECTOR
+// ============================================================================
+
+export class AIManager {
+  public agents: AIAgent[] = [];
+  public droppedItems: DroppedItemEntity[] = [];
+  public soundEvents: SoundEvent[] = [];
+  public playerTrail: TrailNode[] = [];
+  public pathServer = new PathServer();
+  public directorStats: DirectorSavedStats;
+  public playerProfile: PlayerProfileStats;
+
+  private scene: THREE.Scene;
+  private world: VoxelWorld;
+  private particles: ParticleSystem;
+  private audio: ProceduralAudioEngine;
+  private nextEntityId = 1;
+  private simTime = 0;
+  private trailTimer = 0;
+  private spawnCheckTimer = 2.0;
+  private auctionTimer = 0;
+  private playerEstVel = new THREE.Vector3();
+  private populatedWildlifeChunks = new Set<string>();
+
+  // Performance telemetry for F3/F6
+  public lastPerceptionMs = 0;
+  public lastUtilityMs = 0;
+  public lastHTNMs = 0;
+  public lastPathMs = 0;
+
+  private playerEnclosed = false;
+  private enclosedCheckTimer = 0;
+
+  constructor(
+    scene: THREE.Scene,
+    world: VoxelWorld,
+    particles: ParticleSystem,
+    audio: ProceduralAudioEngine,
+    profile: PlayerProfileStats,
+    directorStats: DirectorSavedStats
+  ) {
+    this.scene = scene;
+    this.world = world;
+    this.particles = particles;
+    this.audio = audio;
+    this.playerProfile = profile;
+    this.directorStats = directorStats;
+  }
+
+  public emitSound(pos: THREE.Vector3, tag: string, intensity = 1.0, sourceId?: number): void {
+    const radius = AI_CONFIG.soundRadii[tag] ?? 10;
+    this.soundEvents.push({
+      pos: pos.clone(),
+      radius,
+      intensity,
+      tag,
+      timestamp: this.simTime,
+      sourceId,
+    });
+    if (this.soundEvents.length > 48) {
+      this.soundEvents.shift();
+    }
+  }
+
+  public spawnInitialWildlife(playerPos: THREE.Vector3): void {
+    const speciesList: AnimalSpecies[] = ['pig', 'cow', 'sheep', 'chicken'];
+    // Spawn 4 small herds around player on valid grassy ground (never tree canopies/water)
+    for (let h = 0; h < 4; h++) {
+      const sp = speciesList[h % speciesList.length];
+      const ang = (h / 4) * Math.PI * 2 + 0.4;
+      const dist = 12 + h * 5;
+      const cx = playerPos.x + Math.cos(ang) * dist;
+      const cz = playerPos.z + Math.sin(ang) * dist;
+      const count = sp === 'chicken' ? 4 : 3;
+      for (let i = 0; i < count; i++) {
+        let spawnY: number | null = null;
+        let ax = cx;
+        let az = cz;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          ax = cx + (Math.random() - 0.5) * (6 + attempt * 2);
+          az = cz + (Math.random() - 0.5) * (6 + attempt * 2);
+          spawnY = this.findAnimalSpawnSurfaceY(ax, az);
+          if (spawnY !== null) break;
+        }
+        if (spawnY !== null) {
+          this.spawnAnimal(sp, new THREE.Vector3(ax, spawnY, az), i === count - 1 && sp !== 'chicken' && Math.random() < 0.45);
+        }
+      }
+    }
+  }
+
+  public spawnAnimal(species: AnimalSpecies, pos: THREE.Vector3, isBaby = false): AIAgent {
+    const rig = createAnimalRig(species, isBaby);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const maxHp = species === 'cow' ? 12 : species === 'sheep' || species === 'pig' ? 10 : 5;
+    const agent: AIAgent = {
+      id: this.nextEntityId++,
+      kind: 'animal',
+      species,
+      isBaby,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: maxHp,
+      maxHp,
+      hunger: 0.25 + Math.random() * 0.45,
+      age: isBaby ? 0 : 40 + Math.random() * 180,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.2 + Math.random() * 0.7,
+        timidity: 0.35 + Math.random() * 0.55,
+        sociability: 0.45 + Math.random() * 0.5,
+        metabolism: 0.4 + Math.random() * 0.5,
+        stamina: 0.6 + Math.random() * 0.4,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0.1,
+      currentGoal: 'feed',
+      candidateGoal: 'feed',
+      candidateGoalTime: 0,
+      currentAction: 'wander',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Dormant',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 50 + Math.random() * 70,
+      walkPhase: Math.random() * 6,
+      blinkTimer: 1.5 + Math.random() * 3.5,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 4 + Math.random() * 12,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 0,
+      nextUtilityTick: 0,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnZombie(pos: THREE.Vector3): AIAgent {
+    const id = this.nextEntityId++;
+    const rig = createZombieRig(id);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const agent: AIAgent = {
+      id,
+      kind: 'zombie',
+      species: 'zombie',
+      isBaby: false,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: 20,
+      maxHp: 20,
+      hunger: 1,
+      age: 0,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.5 + Math.random() * 0.4,
+        timidity: 0.1 + Math.random() * 0.2,
+        sociability: 0.6 + Math.random() * 0.3,
+        metabolism: 0.5,
+        stamina: 0.85,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0,
+      currentGoal: 'explore',
+      candidateGoal: 'explore',
+      candidateGoalTime: 0,
+      currentAction: 'wander',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Wander',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: Math.random() < 0.5 ? -1 : 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 6,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6,
+      blinkTimer: 2 + Math.random() * 4,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 5 + Math.random() * 10,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 0,
+      nextUtilityTick: 0,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnDroppedItem(itemId: string, count: number, pos: THREE.Vector3, mesh: THREE.Group, rareGlow = false): void {
+    mesh.position.copy(pos);
+    this.scene.add(mesh);
+    this.droppedItems.push({
+      id: this.nextEntityId++,
+      itemId,
+      count,
+      pos: pos.clone(),
+      vel: new THREE.Vector3((Math.random() - 0.5) * 2.2, 3.2, (Math.random() - 0.5) * 2.2),
+      mesh,
+      age: 0,
+      rareGlow,
+    });
+  }
+
+  public damageAgent(agent: AIAgent, amount: number, attackerPos: THREE.Vector3, isPlayer = true): void {
+    if (agent.dead) return;
+    agent.hp -= amount;
+    agent.hitFlashTimer = 0.14;
+    this.audio.playDamage(agent.pos);
+
+    // Push knockback away from attacker
+    const push = new THREE.Vector3().subVectors(agent.pos, attackerPos).setY(0);
+    if (push.lengthSq() > 0.001) push.normalize();
+    agent.vel.x = push.x * 5.2;
+    agent.vel.z = push.z * 5.2;
+    agent.vel.y = 3.2;
+    agent.onGround = false;
+
+    // Record local danger node (§8, §9)
+    agent.dangerMap.push({
+      x: Math.floor(agent.pos.x),
+      y: Math.floor(agent.pos.y),
+      z: Math.floor(agent.pos.z),
+      weight: 2.5,
+      timestamp: this.simTime,
+    });
+    if (agent.dangerMap.length > 16) agent.dangerMap.shift();
+
+    if (agent.kind === 'animal') {
+      agent.playerFamiliarity = 0; // Hit resets habituation immediately
+      agent.panicUntil = this.simTime + 8.5;
+      agent.callAnimTimer = 0.35;
+      this.audio.playAnimalSound(agent.species as AnimalSpecies, agent.pos, true);
+      this.emitSound(agent.pos, 'animal_alarm', 1.0, agent.id);
+      // Contagious panic wave to nearby kin with short delay (§8)
+      for (const other of this.agents) {
+        if (other.id !== agent.id && other.kind === 'animal' && other.species === agent.species && !other.dead) {
+          if (other.pos.distanceTo(agent.pos) <= AI_CONFIG.soundRadii.animal_alarm) {
+            other.panicUntil = Math.max(other.panicUntil, this.simTime + 7.0);
+            other.dangerMap.push({
+              x: Math.floor(agent.pos.x),
+              y: Math.floor(agent.pos.y),
+              z: Math.floor(agent.pos.z),
+              weight: 1.5,
+              timestamp: this.simTime + AI_CONFIG.panicWaveDelaySec,
+            });
+          }
+        }
+      }
+    } else {
+      // Zombie post-hit strafe dodge + horde rally call
+      agent.strafeTimer = 0.55;
+      agent.strafeDir = Math.random() < 0.5 ? -1 : 1;
+      agent.detection = 1.0;
+      agent.lastKnownPlayerPos = attackerPos.clone();
+      agent.lastKnownPlayerTime = this.simTime;
+      this.rallyNearbyZombies(agent, attackerPos);
+      if (isPlayer) {
+        this.directorStats.lastFightAgoSec = 0;
+      }
+    }
+
+    if (agent.hp <= 0) {
+      agent.dead = true;
+      agent.deathTimer = 0.45;
+      if (isPlayer) {
+        if (agent.kind === 'zombie') this.playerProfile.zombiesKilled++;
+        else this.playerProfile.animalsKilled++;
+      }
+      // Inherit danger-map & successful path-cache to nearby same-kind kin (§9, §10.7)
+      for (const kin of this.agents) {
+        if (kin.id !== agent.id && kin.kind === agent.kind && !kin.dead && kin.pos.distanceTo(agent.pos) < 28) {
+          for (const dn of agent.dangerMap) {
+            kin.dangerMap.push({ ...dn, weight: dn.weight * AI_CONFIG.dangerNodeInheritanceDecay });
+          }
+          for (const [k, v] of agent.pathCache.entries()) {
+            if (!kin.pathCache.has(k)) kin.pathCache.set(k, v);
+          }
+        }
+      }
+    }
+  }
+
+  public update(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerLookDir: THREE.Vector3,
+    playerHealth: number,
+    playerHunger: number,
+    sunElevation: number,
+    isCreative: boolean,
+    renderScale: number,
+    createItemMeshFn: (itemId: string) => THREE.Group,
+    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void
+  ): void {
+    this.simTime += dt;
+    this.directorStats.lastFightAgoSec += dt;
+
+    // 1. Update player scent trail & smoothed velocity estimate every 0.2s
+    this.trailTimer += dt;
+    if (this.trailTimer >= AI_CONFIG.playerTrailIntervalSec) {
+      this.trailTimer = 0;
+      const prevNode = this.playerTrail[this.playerTrail.length - 1];
+      if (prevNode) {
+        const dtTrail = Math.max(0.05, this.simTime - prevNode.timestamp);
+        const instantVx = (playerPos.x - prevNode.pos.x) / dtTrail;
+        const instantVz = (playerPos.z - prevNode.pos.z) / dtTrail;
+        this.playerEstVel.x = THREE.MathUtils.lerp(this.playerEstVel.x, instantVx, 0.5);
+        this.playerEstVel.z = THREE.MathUtils.lerp(this.playerEstVel.z, instantVz, 0.5);
+      }
+      this.playerTrail.push({ pos: playerPos.clone(), timestamp: this.simTime });
+      if (this.playerTrail.length > AI_CONFIG.playerTrailMaxNodes) {
+        this.playerTrail.shift();
+      }
+    }
+
+    // Prune expired sound events
+    while (this.soundEvents.length > 0 && this.simTime - this.soundEvents[0].timestamp > 3.0) {
+      this.soundEvents.shift();
+    }
+
+    // 2. Enclosed-shelter check (for Zombie Siege mode §9)
+    this.enclosedCheckTimer -= dt;
+    if (this.enclosedCheckTimer <= 0) {
+      this.enclosedCheckTimer = 1.5;
+      this.playerEnclosed = this.checkPlayerEnclosed(playerPos);
+      if (this.playerEnclosed) this.playerProfile.enclosedShelterEvents++;
+    }
+
+    // 3. AI-Director Pacing & Sector Spawning (§10.8)
+    this.updateDirector(dt, playerPos, playerLookDir, playerHealth, playerHunger, sunElevation, renderScale);
+
+    // 4. Spatial hash busy tiles for group collision penalty
+    this.pathServer.clearBusyTiles();
+    for (const a of this.agents) {
+      if (!a.dead) this.pathServer.markBusyTile(a.pos.x, a.pos.z);
+    }
+
+    // 5. Auction-based Pack Role Assignment for Zombies (§9 & §10.6)
+    this.auctionTimer -= dt;
+    if (this.auctionTimer <= 0) {
+      this.auctionTimer = 0.8;
+      this.assignZombiePackRoles(playerPos);
+    }
+
+    // 6. Layer 1: Perception (budgeted raycasts)
+    const tP0 = performance.now();
+    let raycastsRemaining: number = AI_CONFIG.maxPerceptionRaycastsPerFrame;
+    const isNight = sunElevation < -0.05;
+    const isDawnOrDay = sunElevation > 0.08;
+
+    for (const a of this.agents) {
+      if (a.dead) continue;
+      if (this.simTime >= a.nextPerceptionTick) {
+        const dist = a.pos.distanceTo(playerPos);
+        const interval = dist > AI_CONFIG.lodHalfDist ? 1 / AI_CONFIG.farTickHz : dist > AI_CONFIG.lodFullDist ? 0.4 : 1 / AI_CONFIG.perceptionHz;
+        a.nextPerceptionTick = this.simTime + interval * (0.85 + Math.random() * 0.3);
+        raycastsRemaining = this.updatePerception(a, playerPos, isNight, isDawnOrDay, isCreative, raycastsRemaining);
+      }
+    }
+    this.lastPerceptionMs = performance.now() - tP0;
+
+    // 7. Layer 2: Utility & Layer 3: HTN
+    const tU0 = performance.now();
+    for (const a of this.agents) {
+      if (a.dead) continue;
+      if (this.simTime >= a.nextUtilityTick) {
+        const dist = a.pos.distanceTo(playerPos);
+        a.nextUtilityTick = this.simTime + (dist > AI_CONFIG.lodHalfDist ? 2.0 : 0.32 + Math.random() * 0.12);
+        this.evaluateUtility(a, playerPos, playerLookDir, isNight, isDawnOrDay, isCreative);
+      }
+    }
+    this.lastUtilityMs = performance.now() - tU0;
+
+    const tH0 = performance.now();
+    for (const a of this.agents) {
+      if (a.dead) continue;
+      this.stepHTN(a, playerPos, playerLookDir, isDawnOrDay, dt, onDamagePlayer);
+    }
+    this.lastHTNMs = performance.now() - tH0;
+
+    // 8. Layer 4: Path Server Budget
+    this.lastPathMs = this.pathServer.processBudget(this.world, this.simTime, dt);
+
+    // 9. Locomotion, Boids, Physics, Burning, & Procedural Animation (60 Hz)
+    for (let i = this.agents.length - 1; i >= 0; i--) {
+      const a = this.agents[i];
+      if (a.dead) {
+        a.deathTimer -= dt;
+        a.rig.root.rotation.z = THREE.MathUtils.lerp(a.rig.root.rotation.z, Math.PI * 0.48, Math.min(1, dt * 10));
+        if (a.deathTimer <= 0) {
+          this.handleAgentDeathCleanup(a, createItemMeshFn);
+          this.agents.splice(i, 1);
+        }
+        continue;
+      }
+
+      // Despawn far idle zombies (§9) and distant wild animals so new chunk herds can spawn as player travels
+      const distP = a.pos.distanceTo(playerPos);
+      if (a.kind === 'zombie' && distP > AI_CONFIG.zombieDespawnDist && this.simTime - a.lastKnownPlayerTime > AI_CONFIG.zombieDespawnIdleSec) {
+        this.removeAgentScene(a);
+        this.agents.splice(i, 1);
+        continue;
+      }
+      if (a.kind === 'animal' && distP > 84) {
+        this.removeAgentScene(a);
+        this.agents.splice(i, 1);
+        continue;
+      }
+
+      this.updateLocomotionAndAnim(a, dt, playerPos, isDawnOrDay, createItemMeshFn);
+    }
+
+    // 10. Dropped Item Physics & Magnetic Pickup handled in GameCanvas (we step physics here)
+    for (const d of this.droppedItems) {
+      d.age += dt;
+      d.vel.y -= 18 * dt;
+      const nx = d.pos.x + d.vel.x * dt;
+      const ny = d.pos.y + d.vel.y * dt;
+      const nz = d.pos.z + d.vel.z * dt;
+      if (this.world.isSolid(nx, ny - 0.16, nz) && d.vel.y < 0) {
+        d.vel.y = 0;
+        d.vel.x *= 0.72;
+        d.vel.z *= 0.72;
+        d.pos.y = Math.floor(ny - 0.16) + 1.18;
+      } else {
+        d.pos.set(nx, ny, nz);
+      }
+      d.mesh.position.set(d.pos.x, d.pos.y + Math.sin(d.age * 3.2) * 0.08, d.pos.z);
+      d.mesh.rotation.y += dt * 1.8;
+    }
+  }
+
+  private checkPlayerEnclosed(playerPos: THREE.Vector3): boolean {
+    const px = Math.floor(playerPos.x);
+    const py = Math.floor(playerPos.y);
+    const pz = Math.floor(playerPos.z);
+    if (this.world.isSkyExposed(px, py + 1, pz)) return false;
+    // Small bounded flood-fill horizontally to see if walls surround player
+    let wallHits = 0;
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      for (let d = 1; d <= 5; d++) {
+        if (this.world.isSolid(px + dx * d, py, pz + dz * d) || this.world.isSolid(px + dx * d, py + 1, pz + dz * d)) {
+          wallHits++;
+          break;
+        }
+      }
+    }
+    return wallHits >= 3;
+  }
+
+  private updateDirector(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerLookDir: THREE.Vector3,
+    playerHealth: number,
+    playerHunger: number,
+    sunElevation: number,
+    renderScale: number
+  ): void {
+    const isNight = sunElevation < 0.02;
+    const style = computePreferredStyle(this.playerProfile);
+
+    // Pacing aggression adapts to player health/hunger/calm duration & GPU load
+    const vitalsFactor = (playerHealth / 20) * 0.5 + (playerHunger / 20) * 0.5;
+    const calmBonus = Math.min(0.4, this.directorStats.lastFightAgoSec / 180);
+    const targetAgg = clamp(vitalsFactor * 0.65 + calmBonus + (style === 'fighter' ? 0.15 : 0), 0.2, 1.0);
+    this.directorStats.aggressionLevel = THREE.MathUtils.lerp(this.directorStats.aggressionLevel, targetAgg, dt * 0.1);
+
+    // Decay sector heat over time
+    for (let s = 0; s < 8; s++) {
+      this.directorStats.sectorHeat[s] = Math.max(0, this.directorStats.sectorHeat[s] - dt * 0.02);
+    }
+
+    // Dynamic zombie budget coupled to GPU renderScale (§10.8)
+    const gpuScaleFactor = renderScale < 0.8 ? 0.55 : 1.0;
+    const nightCap = isNight
+      ? Math.round(clamp((4 + this.directorStats.aggressionLevel * 10) * gpuScaleFactor, 2, AI_CONFIG.maxZombies))
+      : Math.round(2 * gpuScaleFactor);
+
+    const zCount = this.agents.filter((a) => a.kind === 'zombie' && !a.dead).length;
+    let animalAgents = this.agents.filter((a) => a.kind === 'animal' && !a.dead);
+    let nearbyAnimals = animalAgents.filter((a) => a.pos.distanceTo(playerPos) < 64).length;
+
+    // Prune unloaded chunks from wildlife memory so revisiting areas later repopulates cleanly
+    for (const cKey of this.populatedWildlifeChunks) {
+      if (!this.world.chunks.has(cKey)) {
+        this.populatedWildlifeChunks.delete(cKey);
+      }
+    }
+
+    // Populate newly generated/loaded exploration chunks with deterministic wildlife herds
+    for (const chunk of this.world.chunks.values()) {
+      if (!chunk.generated || this.populatedWildlifeChunks.has(chunk.key)) continue;
+      this.populatedWildlifeChunks.add(chunk.key);
+
+      // Avoid doubling up on the initial (0,0) spawn herd right at game start
+      const centerX = chunk.cx * CHUNK_SIZE + CHUNK_SIZE * 0.5;
+      const centerZ = chunk.cz * CHUNK_SIZE + CHUNK_SIZE * 0.5;
+      if (this.simTime < 15 && Math.hypot(centerX, centerZ) < 22) continue;
+
+      if (nearbyAnimals >= 18 || animalAgents.length >= AI_CONFIG.maxAnimals) continue;
+
+      const pick = selectWildlifeChunkSpawnCoords(chunk.cx, chunk.cz, this.world.seed);
+      if (!pick.spawn) continue;
+      if (getBiomeBlend(pick.wx, pick.wz, this.world.seed) > 0.70) continue;
+
+      const baseY = this.findAnimalSpawnSurfaceY(pick.wx, pick.wz);
+      if (baseY === null) continue;
+
+      for (let i = 0; i < pick.count && animalAgents.length < AI_CONFIG.maxAnimals && nearbyAnimals < 18; i++) {
+        const ax = pick.wx + (i === 0 ? 0.5 : (Math.random() - 0.5) * 5.0);
+        const az = pick.wz + (i === 0 ? 0.5 : (Math.random() - 0.5) * 5.0);
+        const ay = this.findAnimalSpawnSurfaceY(ax, az);
+        if (ay === null) continue;
+        const spawned = this.spawnAnimal(
+          pick.species,
+          new THREE.Vector3(ax, ay, az),
+          i === pick.count - 1 && pick.species !== 'chicken' && Math.random() < 0.35
+        );
+        animalAgents.push(spawned);
+        nearbyAnimals++;
+      }
+    }
+
+    this.spawnCheckTimer -= dt;
+    if (this.spawnCheckTimer <= 0) {
+      this.spawnCheckTimer = isNight ? 3.5 : 5.0;
+
+      // Spawn Zombie in balanced cold sector 20-40 blocks away, out of player FOV
+      if (zCount < nightCap) {
+        // Choose coldest sector not directly in front of player
+        let bestSector = 0;
+        let bestScore = Infinity;
+        for (let s = 0; s < 8; s++) {
+          const ang = (s / 8) * Math.PI * 2;
+          const dirX = Math.cos(ang);
+          const dirZ = Math.sin(ang);
+          const dotFront = dirX * playerLookDir.x + dirZ * playerLookDir.z;
+          const fovPenalty = dotFront > 0.35 ? 10 : 0;
+          const score = this.directorStats.sectorHeat[s] + fovPenalty + Math.random() * 0.6;
+          if (score < bestScore) {
+            bestScore = score;
+            bestSector = s;
+          }
+        }
+        const ang = (bestSector / 8) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+        const dist = AI_CONFIG.zombieSpawnMinDist + Math.random() * (AI_CONFIG.zombieSpawnMaxDist - AI_CONFIG.zombieSpawnMinDist);
+        const sx = playerPos.x + Math.cos(ang) * dist;
+        const sz = playerPos.z + Math.sin(ang) * dist;
+        const sy = this.world.getSurfaceY(sx, sz);
+        // Daytime spawns only in shade
+        if (isNight || !this.world.isSkyExposed(sx, sy, sz)) {
+          this.spawnZombie(new THREE.Vector3(sx, sy, sz));
+          this.directorStats.sectorHeat[bestSector] += 1.0;
+          this.directorStats.totalSpawns++;
+        }
+      }
+
+      // Dynamic local wildlife replenishment around the player's current position
+      if (nearbyAnimals < 14) {
+        // Recycle the farthest off-range animal if global cap is saturated
+        if (animalAgents.length >= AI_CONFIG.maxAnimals) {
+          let farthest: AIAgent | null = null;
+          let maxD = 56;
+          for (const a of animalAgents) {
+            const d = a.pos.distanceTo(playerPos);
+            if (d > maxD) {
+              maxD = d;
+              farthest = a;
+            }
+          }
+          if (farthest) {
+            this.removeAgentScene(farthest);
+            const idx = this.agents.indexOf(farthest);
+            if (idx >= 0) this.agents.splice(idx, 1);
+            animalAgents = animalAgents.filter((a) => a !== farthest);
+          }
+        }
+
+        if (animalAgents.length < AI_CONFIG.maxAnimals) {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const lookAng = Math.atan2(playerLookDir.z, playerLookDir.x);
+            const ang = attempt < 3 ? lookAng + (Math.random() - 0.5) * 2.1 : Math.random() * Math.PI * 2;
+            const dist = 20 + Math.random() * 26;
+            const ax = playerPos.x + Math.cos(ang) * dist;
+            const az = playerPos.z + Math.sin(ang) * dist;
+            if (getBiomeBlend(ax, az, this.world.seed) >= 0.68) continue;
+            const ay = this.findAnimalSpawnSurfaceY(ax, az);
+            if (ay === null) continue;
+
+            const speciesList: AnimalSpecies[] = ['pig', 'cow', 'sheep', 'chicken'];
+            const sp = speciesList[Math.floor(Math.random() * speciesList.length)];
+            const herdSize = sp === 'chicken' ? 3 : 2;
+            for (let k = 0; k < herdSize && animalAgents.length < AI_CONFIG.maxAnimals; k++) {
+              const hx = ax + (k === 0 ? 0 : (Math.random() - 0.5) * 4.5);
+              const hz = az + (k === 0 ? 0 : (Math.random() - 0.5) * 4.5);
+              const hy = this.findAnimalSpawnSurfaceY(hx, hz);
+              if (hy !== null) {
+                const spawned = this.spawnAnimal(sp, new THREE.Vector3(hx, hy, hz), k === herdSize - 1 && sp !== 'chicken' && Math.random() < 0.3);
+                animalAgents.push(spawned);
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  private findAnimalSpawnSurfaceY(wx: number, wz: number): number | null {
+    const sy = this.world.getSurfaceY(wx, wz);
+    if (sy <= WATER_LEVEL) return null;
+    const ground = this.world.getBlock(wx, sy - 1, wz);
+    if (ground !== BLOCK_IDS.GRASS_BLOCK && ground !== BLOCK_IDS.DIRT) return null;
+    if (this.world.isSolid(wx, sy, wz) || this.world.isSolid(wx, sy + 1, wz)) return null;
+    return sy;
+  }
+
+  private assignZombiePackRoles(playerPos: THREE.Vector3): void {
+    const active = this.agents.filter(
+      (a) => a.kind === 'zombie' && !a.dead && (a.detection > 0.35 || a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Attack')
+    );
+    if (active.length < 3) {
+      for (const z of active) z.packRole = 'none';
+      return;
+    }
+    // Auction: closest zombie wins 'binder' (frontal), next 1-2 win 'flanker', rest 'rear' (§9, §10.6)
+    active.sort((a, b) => a.pos.distanceTo(playerPos) - b.pos.distanceTo(playerPos));
+    active[0].packRole = 'binder';
+    active[1].packRole = 'flanker';
+    active[2].packRole = 'flanker';
+    for (let i = 3; i < active.length; i++) {
+      active[i].packRole = 'rear';
+    }
+  }
+
+  private updatePerception(
+    a: AIAgent,
+    playerPos: THREE.Vector3,
+    isNight: boolean,
+    isDawnOrDay: boolean,
+    isCreative: boolean,
+    rayBudget: number
+  ): number {
+    const now = this.simTime;
+    const sightRange = (a.kind === 'zombie' ? AI_CONFIG.zombieSightRange : AI_CONFIG.animalSightRange) * (isNight && a.kind === 'animal' ? 0.55 : 1.0);
+    const fovCos = Math.cos(THREE.MathUtils.degToRad((a.kind === 'zombie' ? AI_CONFIG.zombieFovDeg : AI_CONFIG.animalFovDeg) * 0.5));
+
+    const toPlayer = new THREE.Vector3().subVectors(playerPos, a.pos);
+    const dist = toPlayer.length();
+    const forward = new THREE.Vector3(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+    const dirXZ = toPlayer.clone().setY(0).normalize();
+    const inCone = dist < sightRange && (dist < 3.2 || forward.dot(dirXZ) >= fovCos);
+
+    let hasLos = false;
+    if (inCone && rayBudget > 0 && !isCreative) {
+      rayBudget--;
+      const eyeA = a.pos.clone().add(new THREE.Vector3(0, a.kind === 'zombie' ? 1.5 : 0.7, 0));
+      const eyeP = playerPos.clone().add(new THREE.Vector3(0, 1.3, 0));
+      hasLos = this.world.hasLineOfSight(eyeA, eyeP);
+    }
+
+    // Gradual detection meter for Zombies + Horde Rally on full lock
+    if (hasLos && !isCreative) {
+      const rate = 1.0 / THREE.MathUtils.lerp(AI_CONFIG.zombieDetectionCloseSec, AI_CONFIG.zombieDetectionFarSec, clamp(dist / sightRange, 0, 1));
+      const prevDet = a.detection;
+      a.detection = clamp(a.detection + rate * 0.25, 0, 1);
+      a.lastKnownPlayerPos = playerPos.clone();
+      a.lastKnownPlayerTime = now;
+      a.blackboard.player_sight = { value: playerPos.clone(), confidence: a.detection, timestamp: now, source: 'vision' };
+      a.memoryRing.push({ entityId: 0, pos: playerPos.clone(), vel: this.playerEstVel.clone(), confidence: 1.0, time: now });
+      if (a.memoryRing.length > 10) a.memoryRing.shift();
+
+      if (a.kind === 'zombie' && prevDet < 0.85 && a.detection >= 0.85) {
+        this.rallyNearbyZombies(a, playerPos);
+      }
+
+      if (a.kind === 'animal') {
+        a.playerFamiliarity = clamp(a.playerFamiliarity + AI_CONFIG.habituationRate * 0.2, 0, 0.75);
+      }
+    } else {
+      a.detection = Math.max(0, a.detection - 0.08);
+      if (a.blackboard.player_sight) {
+        a.blackboard.player_sight.confidence = Math.max(0, a.blackboard.player_sight.confidence - 0.1);
+      }
+    }
+
+    // Hearing Sound-Events -> Sound-Node with uncertainty disk (§10.2)
+    let bestSoundConf = 0;
+    let bestSoundNode: THREE.Vector3 | null = null;
+    for (const se of this.soundEvents) {
+      if (now - se.timestamp > 2.5) continue;
+      const d = a.pos.distanceTo(se.pos);
+      const earScale = a.kind === 'zombie' ? 1.15 : 0.75;
+      if (d <= se.radius * earScale) {
+        const conf = (1 - d / (se.radius * earScale)) * se.intensity;
+        if (conf > bestSoundConf) {
+          bestSoundConf = conf;
+          const jitterR = Math.min(4.5, d * 0.22);
+          const ang = Math.random() * Math.PI * 2;
+          bestSoundNode = new THREE.Vector3(se.pos.x + Math.cos(ang) * jitterR, se.pos.y, se.pos.z + Math.sin(ang) * jitterR);
+        }
+      }
+    }
+    if (bestSoundNode) {
+      a.blackboard.sound_node = { value: bestSoundNode, confidence: bestSoundConf, timestamp: now, source: 'hearing' };
+      if (a.kind === 'zombie' && bestSoundConf > 0.45 && (!a.lastKnownPlayerPos || now - a.lastKnownPlayerTime > 4)) {
+        a.lastKnownPlayerPos = bestSoundNode;
+        a.lastKnownPlayerTime = now;
+      }
+    }
+
+    // Scent Trail sampling for Zombies (§9 & §10.2)
+    if (a.kind === 'zombie' && !hasLos && !isCreative) {
+      let freshest: TrailNode | null = null;
+      for (let i = this.playerTrail.length - 1; i >= 0; i--) {
+        const tn = this.playerTrail[i];
+        if (now - tn.timestamp > 20) break;
+        if (a.pos.distanceTo(tn.pos) < 12) {
+          freshest = tn;
+          break;
+        }
+      }
+      if (freshest) {
+        a.blackboard.scent_trail = {
+          value: freshest.pos.clone(),
+          confidence: clamp(1 - (now - freshest.timestamp) / 20, 0.1, 1),
+          timestamp: now,
+          source: 'scent',
+        };
+      }
+    }
+
+    // Sun exposure check for Zombies
+    const sunExposed = isDawnOrDay && this.world.isSkyExposed(a.pos.x, a.pos.y + 1.5, a.pos.z);
+    a.blackboard.sun_exposed = { value: sunExposed, confidence: 1, timestamp: now, source: 'self' };
+    a.blackboard.self_hp = { value: a.hp / a.maxHp, confidence: 1, timestamp: now, source: 'self' };
+    a.blackboard.has_los = { value: hasLos, confidence: 1, timestamp: now, source: 'vision' };
+
+    return rayBudget;
+  }
+
+  private evaluateUtility(
+    a: AIAgent,
+    playerPos: THREE.Vector3,
+    _playerLookDir: THREE.Vector3,
+    isNight: boolean,
+    isDawnOrDay: boolean,
+    isCreative: boolean
+  ): void {
+    const now = this.simTime;
+    const dist = a.pos.distanceTo(playerPos);
+
+    if (a.kind === 'animal') {
+      a.hunger = clamp(a.hunger + a.traits.metabolism * 0.015, 0, 1);
+      const fleeThreat = a.panicUntil > now ? 1.0 : (!isCreative && dist < (8.5 * (1 - a.playerFamiliarity * 0.55) * a.traits.timidity + 3.0) ? 0.65 : 0);
+
+      // Find herd centroid
+      let herdCount = 0;
+      const centroid = new THREE.Vector3();
+      for (const other of this.agents) {
+        if (other.id !== a.id && other.kind === 'animal' && other.species === a.species && !other.dead) {
+          if (other.pos.distanceTo(a.pos) < 28) {
+            centroid.add(other.pos);
+            herdCount++;
+          }
+        }
+      }
+      if (herdCount > 0) centroid.divideScalar(herdCount);
+      const herdDist = herdCount > 0 ? a.pos.distanceTo(centroid) : 0;
+
+      const scores: Record<string, number> = {
+        flee: fleeThreat * a.traits.timidity * 1.45,
+        graze: a.hunger * (isDawnOrDay ? 1.0 : 0.25) * (1 - fleeThreat) * 0.9,
+        sleep: (isNight ? 0.95 : 0.05) * (1 - fleeThreat) * 0.88,
+        regroup: clamp(herdDist / AI_CONFIG.herdCohesionRadius, 0, 1.2) * a.traits.sociability * (1 - fleeThreat * 0.3),
+        wander: 0.28 + a.traits.curiosity * 0.22,
+      };
+
+      let bestAct = 'wander';
+      let bestScore = -1;
+      for (const [act, sc] of Object.entries(scores)) {
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestAct = act;
+        }
+      }
+
+      if (now >= a.actionCommitUntil || bestAct === 'flee') {
+        if (bestAct !== a.candidateGoal) {
+          a.candidateGoal = bestAct;
+          a.candidateGoalTime = now;
+        } else if (now - a.candidateGoalTime >= AI_CONFIG.goalSwitchHysteresisSec || bestAct === 'flee') {
+          if (a.currentAction !== bestAct) {
+            a.currentAction = bestAct;
+            a.currentGoal = bestAct;
+            a.actionCommitUntil = now + AI_CONFIG.actionMinCommitSec;
+            a.htnQueue = [];
+          }
+        }
+      }
+      a.sleepPhase = a.currentAction === 'sleep';
+      return;
+    }
+
+    // ZOMBIE UTILITY (§10.4)
+    const sunExposed = Boolean(a.blackboard.sun_exposed?.value);
+    const hasLos = Boolean(a.blackboard.has_los?.value);
+    const soundConf = a.blackboard.sound_node?.confidence ?? 0;
+    const scentConf = a.blackboard.scent_trail?.confidence ?? 0;
+    const memAge = now - a.lastKnownPlayerTime;
+    const hasRecentMem = a.lastKnownPlayerPos !== null && memAge < AI_CONFIG.zombieSearchDurationSec;
+
+    if (sunExposed) {
+      a.enclosedTimer = 0;
+    }
+    if (this.playerEnclosed && !isCreative && (hasLos || hasRecentMem)) {
+      a.enclosedTimer += 0.35;
+    } else {
+      a.enclosedTimer = Math.max(0, a.enclosedTimer - 0.2);
+    }
+
+    const scores: Record<string, number> = {
+      seek_shade: sunExposed ? 1.85 : 0,
+      siege: !isCreative && a.enclosedTimer >= AI_CONFIG.zombieSiegeDelaySec ? 1.35 : 0,
+      attack: !isCreative && dist <= AI_CONFIG.zombieAttackRange + 0.3 && hasLos ? 1.55 : 0,
+      flank: !isCreative && a.packRole === 'flanker' && dist > 6 && (hasLos || hasRecentMem) ? 1.28 : 0,
+      chase: !isCreative && (a.detection > 0.35 || hasLos || soundConf > 0.6) ? 1.15 * Math.max(a.detection, soundConf) : 0,
+      investigate: !isCreative && (hasRecentMem || soundConf > 0.25 || scentConf > 0.2) ? 0.78 : 0,
+      wander: 0.22,
+    };
+
+    // Anti-repetition penalty (§10.7)
+    for (const k of Object.keys(scores)) {
+      const pen = a.tacticPenalty[k] ?? 0;
+      if (pen > now) scores[k] *= 0.65;
+    }
+
+    let bestAct = 'wander';
+    let bestScore = -1;
+    for (const [act, sc] of Object.entries(scores)) {
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestAct = act;
+      }
+    }
+
+    if (now >= a.actionCommitUntil || bestAct === 'seek_shade' || bestAct === 'attack') {
+      if (bestAct !== a.candidateGoal) {
+        a.candidateGoal = bestAct;
+        a.candidateGoalTime = now;
+      } else if (now - a.candidateGoalTime >= AI_CONFIG.goalSwitchHysteresisSec || bestAct === 'attack' || bestAct === 'seek_shade') {
+        a.currentAction = bestAct;
+        a.currentGoal = bestAct;
+        a.actionCommitUntil = now + AI_CONFIG.actionMinCommitSec;
+        if (bestAct === 'seek_shade') a.zombieState = sunExposed && a.burning ? 'Burn' : 'Retreat';
+        else if (bestAct === 'siege') a.zombieState = 'Siege';
+        else if (bestAct === 'attack') a.zombieState = 'Attack';
+        else if (bestAct === 'chase' || bestAct === 'flank') a.zombieState = 'Hunt';
+        else if (bestAct === 'investigate') a.zombieState = soundConf > 0.45 ? 'Investigate' : 'Suspicious';
+        else a.zombieState = 'Wander';
+        a.htnQueue = [];
+      }
+    }
+  }
+
+  private stepHTN(
+    a: AIAgent,
+    playerPos: THREE.Vector3,
+    playerLookDir: THREE.Vector3,
+    isDawnOrDay: boolean,
+    dt: number,
+    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void
+  ): void {
+    // Build HTN task list if empty or precondition broken (§10.5)
+    if (a.htnQueue.length === 0) {
+      a.htnQueue = this.buildHTNPlan(a, playerPos, playerLookDir, isDawnOrDay);
+    }
+    const task = a.htnQueue[0];
+    if (!task) return;
+    if (!task.precondition()) {
+      a.htnQueue = this.buildHTNPlan(a, playerPos, playerLookDir, isDawnOrDay);
+      return;
+    }
+
+    // Execute current HTN task
+    if (task.name === 'AttackPlayer') {
+      const dist = a.pos.distanceTo(playerPos);
+      if (a.attackWindup > 0) {
+        a.attackWindup -= dt;
+        if (a.attackWindup <= 0) {
+          if (dist <= AI_CONFIG.zombieAttackRange + 0.85) {
+            a.attackCooldown = AI_CONFIG.zombieAttackCooldownSec;
+            a.callAnimTimer = 0.24;
+            onDamagePlayer(3.5, a.pos);
+            a.tacticPenalty.attack = this.simTime + 2.0;
+          } else {
+            a.htnQueue.shift();
+          }
+        }
+        return;
+      }
+      if (dist <= AI_CONFIG.zombieAttackRange + 0.35 && a.attackCooldown <= 0) {
+        // Begin visible 0.28s overhead strike windup telegraph
+        a.attackWindup = 0.28;
+        a.callAnimTimer = 0.32;
+        this.audio.playZombieGrowl(a.pos);
+      } else if (dist > AI_CONFIG.zombieAttackRange + 0.55) {
+        a.htnQueue.shift(); // Repair plan by dropping attack and moving closer
+      }
+      return;
+    }
+
+    if (task.name === 'GrazeGrass') {
+      a.eatAnimTimer = 0.25;
+      if (this.simTime - task.startedAt > 2.4) {
+        this.world.markBlockGrazed(a.pos.x, Math.floor(a.pos.y) - 1, a.pos.z);
+        a.hunger = Math.max(0, a.hunger - 0.55);
+        a.hp = Math.min(a.maxHp, a.hp + 2);
+        a.htnQueue.shift();
+      }
+      return;
+    }
+
+    if (task.name === 'RestSleep') {
+      // Remain resting until night ends or panic wakes animal
+      if (this.simTime - task.startedAt > 6.0) a.htnQueue.shift();
+      return;
+    }
+
+    if (task.targetPos) {
+      const distGoal = Math.hypot(task.targetPos.x - a.pos.x, task.targetPos.z - a.pos.z);
+      const goalMoved = a.lastPathGoal ? a.lastPathGoal.distanceTo(task.targetPos) > AI_CONFIG.replanMoveThreshold : true;
+      const needReplan = a.path.length === 0 || goalMoved || a.lastPathWorldVer !== this.world.worldVersion || a.stuckTimer > AI_CONFIG.replanStuckSec;
+
+      if (needReplan) {
+        a.lastPathGoal = task.targetPos.clone();
+        a.lastPathWorldVer = this.world.worldVersion;
+        a.stuckTimer = 0;
+        this.pathServer.requestPath({
+          agentId: a.id,
+          start: a.pos.clone(),
+          goal: task.targetPos.clone(),
+          allowDig: a.kind === 'zombie',
+          allowTwoBlockDrop: a.kind === 'zombie',
+          dangerMap: a.dangerMap,
+          priority: a.kind === 'zombie' ? (a.zombieState === 'Hunt' || a.zombieState === 'Siege' ? 10 : 5) : (a.currentAction === 'flee' ? 9 : 3),
+          callback: (path) => {
+            if (path && path.length > 0) {
+              a.path = path;
+              a.pathIndex = 0;
+            }
+          },
+        });
+      }
+
+      if (distGoal < 1.35) {
+        a.htnQueue.shift();
+      }
+    }
+    void dt;
+  }
+
+  private buildHTNPlan(a: AIAgent, playerPos: THREE.Vector3, playerLookDir: THREE.Vector3, _isDawnOrDay: boolean): HTNTask[] {
+    const now = this.simTime;
+    if (a.kind === 'animal') {
+      if (a.currentAction === 'flee') {
+        const away = new THREE.Vector3().subVectors(a.pos, playerPos).setY(0);
+        if (away.lengthSq() < 0.01) away.set(1, 0, 0);
+        away.normalize();
+        const fleeTarget = a.pos.clone().addScaledVector(away, 14);
+        fleeTarget.y = this.world.getSurfaceY(fleeTarget.x, fleeTarget.z);
+        return [{ name: 'FleeMove', targetPos: fleeTarget, precondition: () => a.panicUntil > this.simTime || a.pos.distanceTo(playerPos) < 12, startedAt: now }];
+      }
+      if (a.currentAction === 'graze') {
+        const gx = Math.floor(a.pos.x + (Math.random() - 0.5) * 10);
+        const gz = Math.floor(a.pos.z + (Math.random() - 0.5) * 10);
+        const gy = this.world.getSurfaceY(gx, gz);
+        return [
+          { name: 'WalkToGrass', targetPos: new THREE.Vector3(gx + 0.5, gy, gz + 0.5), precondition: () => true, startedAt: now },
+          { name: 'GrazeGrass', precondition: () => this.world.getBlock(a.pos.x, Math.floor(a.pos.y) - 1, a.pos.z) === BLOCK_IDS.GRASS_BLOCK, startedAt: now },
+        ];
+      }
+      if (a.currentAction === 'sleep') {
+        // Chickens roost on elevated ground in evening/night
+        if (a.species === 'chicken') {
+          let bestPos = a.pos.clone();
+          let bestY = a.pos.y;
+          for (let k = 0; k < 6; k++) {
+            const rx = Math.floor(a.pos.x + (Math.random() - 0.5) * 12);
+            const rz = Math.floor(a.pos.z + (Math.random() - 0.5) * 12);
+            const ry = this.world.getSurfaceY(rx, rz);
+            if (ry > bestY) {
+              bestY = ry;
+              bestPos = new THREE.Vector3(rx + 0.5, ry, rz + 0.5);
+            }
+          }
+          return [
+            { name: 'MoveToRoost', targetPos: bestPos, precondition: () => true, startedAt: now },
+            { name: 'RestSleep', precondition: () => a.sleepPhase, startedAt: now },
+          ];
+        }
+        return [{ name: 'RestSleep', precondition: () => a.sleepPhase, startedAt: now }];
+      }
+      if (a.currentAction === 'regroup') {
+        // Baby follows nearest adult; chicken follows oldest surviving chicken
+        let target: AIAgent | null = null;
+        let bestMetric = a.species === 'chicken' ? -1 : Infinity;
+        for (const other of this.agents) {
+          if (other.id !== a.id && other.kind === 'animal' && other.species === a.species && !other.dead && !other.isBaby) {
+            if (a.species === 'chicken' && !a.isBaby) {
+              if (other.age > bestMetric) {
+                bestMetric = other.age;
+                target = other;
+              }
+            } else {
+              const d = other.pos.distanceTo(a.pos);
+              if (d < bestMetric) {
+                bestMetric = d;
+                target = other;
+              }
+            }
+          }
+        }
+        if (target) {
+          return [{ name: 'FollowKin', targetPos: target.pos.clone(), precondition: () => true, startedAt: now }];
+        }
+      }
+      const wx = Math.floor(a.pos.x + (Math.random() - 0.5) * 14);
+      const wz = Math.floor(a.pos.z + (Math.random() - 0.5) * 14);
+      return [{ name: 'WanderMove', targetPos: new THREE.Vector3(wx + 0.5, this.world.getSurfaceY(wx, wz), wz + 0.5), precondition: () => true, startedAt: now }];
+    }
+
+    // ZOMBIE HTN PLANS (§10.5)
+    if (a.currentAction === 'seek_shade') {
+      const shadePos = this.findNearestShade(a.pos);
+      if (shadePos) {
+        return [{ name: 'MoveToShade', targetPos: shadePos, precondition: () => true, startedAt: now }];
+      }
+    }
+    if (a.currentAction === 'attack') {
+      return [{ name: 'AttackPlayer', precondition: () => a.pos.distanceTo(playerPos) <= AI_CONFIG.zombieAttackRange + 0.6, startedAt: now }];
+    }
+    if (a.currentAction === 'siege') {
+      // Find weakest nearby wall block toward player
+      const dir = new THREE.Vector3().subVectors(playerPos, a.pos).setY(0).normalize();
+      const target = playerPos.clone().addScaledVector(dir, -1.5);
+      return [
+        { name: 'SiegeApproach', targetPos: target, precondition: () => true, startedAt: now },
+        { name: 'AttackPlayer', precondition: () => a.pos.distanceTo(playerPos) <= AI_CONFIG.zombieAttackRange + 0.6, startedAt: now },
+      ];
+    }
+    if (a.currentAction === 'flank') {
+      const dist = a.pos.distanceTo(playerPos);
+      const lead = clamp(dist * 0.22, 0, 3.2);
+      const predPlayer = playerPos.clone().addScaledVector(this.playerEstVel, lead);
+      const perp = new THREE.Vector3(-playerLookDir.z, 0, playerLookDir.x).normalize();
+      const sideSign = a.id % 2 === 0 ? 1 : -1;
+      const flankPt = predPlayer.clone().addScaledVector(perp, sideSign * 6.0).addScaledVector(playerLookDir, -3.2);
+      flankPt.y = this.world.getSurfaceY(flankPt.x, flankPt.z);
+      return [
+        { name: 'FlankApproach', targetPos: flankPt, precondition: () => true, startedAt: now },
+        { name: 'CloseToPlayer', targetPos: predPlayer, precondition: () => true, startedAt: now },
+      ];
+    }
+    if (a.currentAction === 'chase') {
+      const dist = a.pos.distanceTo(playerPos);
+      const lead = clamp(dist * 0.24, 0, 3.5);
+      const interceptPos = playerPos.clone().addScaledVector(this.playerEstVel, lead);
+      interceptPos.y = this.world.getSurfaceY(interceptPos.x, interceptPos.z);
+      return [
+        { name: 'CloseToPlayer', targetPos: interceptPos, precondition: () => true, startedAt: now },
+        { name: 'AttackPlayer', precondition: () => a.pos.distanceTo(playerPos) <= AI_CONFIG.zombieAttackRange + 0.6, startedAt: now },
+      ];
+    }
+    if (a.currentAction === 'investigate') {
+      const target = a.lastKnownPlayerPos?.clone() ?? (a.blackboard.scent_trail?.value as THREE.Vector3 | undefined)?.clone() ?? playerPos.clone();
+      // Ambush: if suspicious at >20 blocks without sight, steer behind player's facing direction (§9)
+      if (!a.blackboard.has_los?.value && a.pos.distanceTo(playerPos) > 20) {
+        target.addScaledVector(playerLookDir, -6.0);
+      }
+      return [{ name: 'InvestigateNode', targetPos: target, precondition: () => true, startedAt: now }];
+    }
+
+    const wx = Math.floor(a.pos.x + (Math.random() - 0.5) * 18);
+    const wz = Math.floor(a.pos.z + (Math.random() - 0.5) * 18);
+    return [{ name: 'WanderMove', targetPos: new THREE.Vector3(wx + 0.5, this.world.getSurfaceY(wx, wz), wz + 0.5), precondition: () => true, startedAt: now }];
+  }
+
+  private findNearestShade(origin: THREE.Vector3): THREE.Vector3 | null {
+    const ox = Math.floor(origin.x);
+    const oz = Math.floor(origin.z);
+    for (let r = 2; r <= 18; r += 2) {
+      for (let k = 0; k < 8; k++) {
+        const ang = (k / 8) * Math.PI * 2;
+        const tx = Math.round(ox + Math.cos(ang) * r);
+        const tz = Math.round(oz + Math.sin(ang) * r);
+        const ty = this.world.getSurfaceY(tx, tz);
+        // Check under tree canopy or cave overhang
+        for (let y = ty; y < ty + 6; y++) {
+          if (!this.world.isSkyExposed(tx, y, tz) && !this.world.isSolid(tx, y, tz) && !this.world.isSolid(tx, y + 1, tz) && this.world.isSolid(tx, y - 1, tz)) {
+            return new THREE.Vector3(tx + 0.5, y, tz + 0.5);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  private updateLocomotionAndAnim(
+    a: AIAgent,
+    dt: number,
+    playerPos: THREE.Vector3,
+    isDawnOrDay: boolean,
+    _createItemMeshFn: (itemId: string) => THREE.Group
+  ): void {
+    a.age += dt;
+    a.attackCooldown = Math.max(0, a.attackCooldown - dt);
+    a.lungeCooldown = Math.max(0, a.lungeCooldown - dt);
+    a.hitFlashTimer = Math.max(0, a.hitFlashTimer - dt);
+    a.callAnimTimer = Math.max(0, a.callAnimTimer - dt);
+    a.eatAnimTimer = Math.max(0, a.eatAnimTimer - dt);
+
+    // Periodic ambient animal/zombie vocalization
+    if (this.simTime >= a.nextCallTime && !a.sleepPhase) {
+      a.nextCallTime = this.simTime + (a.kind === 'animal' ? 7 + Math.random() * 14 : 6 + Math.random() * 11);
+      a.callAnimTimer = 0.4;
+      if (a.pos.distanceTo(playerPos) < 30) {
+        if (a.kind === 'animal') this.audio.playAnimalSound(a.species as AnimalSpecies, a.pos, a.panicUntil > this.simTime);
+        else this.audio.playZombieGrowl(a.pos);
+      }
+    }
+
+    // Chicken egg laying in sheltered/dim spots (§8)
+    if (a.species === 'chicken' && !a.isBaby) {
+      a.eggTimer -= dt;
+      if (a.eggTimer <= 0) {
+        a.eggTimer = 85 + Math.random() * 90;
+        if (!this.world.isSkyExposed(a.pos.x, a.pos.y, a.pos.z) || Math.random() < 0.35) {
+          this.spawnDroppedItem('egg', 1, a.pos.clone().add(new THREE.Vector3(0, 0.3, 0)), _createItemMeshFn('egg'), false);
+        }
+      }
+    }
+
+    // Zombie Sunlight Burning (§9)
+    if (a.kind === 'zombie') {
+      const sunExposed = isDawnOrDay && this.world.isSkyExposed(a.pos.x, a.pos.y + 1.5, a.pos.z);
+      a.burning = sunExposed;
+      if (sunExposed) {
+        a.hp -= 2.4 * dt;
+        if (Math.random() < dt * 10) {
+          this.particles.spawn(
+            a.pos.x + (Math.random() - 0.5) * 0.5,
+            a.pos.y + 0.8 + Math.random() * 1.1,
+            a.pos.z + (Math.random() - 0.5) * 0.5,
+            (Math.random() - 0.5) * 0.6,
+            2.2,
+            (Math.random() - 0.5) * 0.6,
+            new THREE.Color(1.0, 0.45, 0.08),
+            0.22,
+            0.45,
+            -0.25
+          );
+          if (Math.random() < 0.3) this.audio.playFireCrackle(a.pos);
+        }
+        if (a.hp <= 0) {
+          a.dead = true;
+          agentDeathCleanupCheck: {
+            a.deathTimer = 0.45;
+            break agentDeathCleanupCheck;
+          }
+          return;
+        }
+      }
+    }
+
+    // Follow path waypoints
+    let desiredVx = 0;
+    let desiredVz = 0;
+    let moveSpeed = 0;
+    const distToPlayer = a.pos.distanceTo(playerPos);
+    const zombieHasLos = Boolean(a.blackboard.has_los?.value);
+    const isLunging =
+      a.kind === 'zombie' &&
+      (a.zombieState === 'Hunt' || a.zombieState === 'Attack') &&
+      zombieHasLos &&
+      distToPlayer > 2.4 &&
+      distToPlayer < 8.8;
+
+    // Agile lunge hop across short gaps toward player
+    if (isLunging && a.onGround && a.lungeCooldown <= 0 && distToPlayer < 6.2) {
+      a.lungeCooldown = 2.6 + Math.random() * 1.4;
+      a.vel.y = 4.6;
+      a.onGround = false;
+      a.callAnimTimer = 0.25;
+      this.audio.playZombieGrowl(a.pos);
+    }
+
+    if (!a.sleepPhase && a.htnQueue[0]?.name !== 'GrazeGrass' && a.path.length > 0 && a.pathIndex < a.path.length) {
+      const wp = a.path[a.pathIndex];
+      const dx = wp.x - a.pos.x;
+      const dz = wp.z - a.pos.z;
+      const distWp = Math.hypot(dx, dz);
+      if (distWp < 0.65 && a.pathIndex < a.path.length - 1) {
+        a.pathIndex++;
+      } else if (distWp > 0.15) {
+        moveSpeed =
+          a.kind === 'zombie'
+            ? isLunging
+              ? 4.35
+              : a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Burn'
+              ? 3.45
+              : 1.75
+            : a.currentAction === 'flee'
+            ? 4.6
+            : 1.65;
+        desiredVx = (dx / distWp) * moveSpeed;
+        desiredVz = (dz / distWp) * moveSpeed;
+      }
+    }
+
+    // Zombie post-hit strafe dodge (§9)
+    if (a.strafeTimer > 0) {
+      a.strafeTimer -= dt;
+      const perpX = -Math.cos(a.yaw) * a.strafeDir * 2.8;
+      const perpZ = Math.sin(a.yaw) * a.strafeDir * 2.8;
+      desiredVx += perpX;
+      desiredVz += perpZ;
+    }
+
+    // Boids Separation & Alignment for Animals (§10.6)
+    if (a.kind === 'animal') {
+      for (const other of this.agents) {
+        if (other.id === a.id || other.dead) continue;
+        const dx = a.pos.x - other.pos.x;
+        const dz = a.pos.z - other.pos.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 0.01 && d < AI_CONFIG.herdSeparationRadius) {
+          const push = (1 - d / AI_CONFIG.herdSeparationRadius) * 2.4;
+          desiredVx += (dx / d) * push;
+          desiredVz += (dz / d) * push;
+        }
+      }
+    }
+
+    // Stuck detection + Zombie Digging / Pillaring (§9)
+    if (moveSpeed > 0.2) {
+      if (a.pos.distanceTo(a.lastProgressPos) > 0.35) {
+        a.lastProgressPos.copy(a.pos);
+        a.stuckTimer = 0;
+      } else {
+        a.stuckTimer += dt;
+      }
+
+      if (a.kind === 'zombie') {
+        const frontX = Math.floor(a.pos.x + Math.sin(a.yaw) * 0.85);
+        const frontZ = Math.floor(a.pos.z + Math.cos(a.yaw) * 0.85);
+        const feetY = Math.floor(a.pos.y);
+        const bFeet = this.world.getBlock(frontX, feetY, frontZ);
+        const bHead = this.world.getBlock(frontX, feetY + 1, frontZ);
+        const bTwoUp = this.world.getBlock(frontX, feetY + 2, frontZ);
+
+        // 2-block wall pillaring if blocked by 2+ solid blocks & has pillar blocks
+        if (bFeet !== BLOCK_IDS.AIR && bHead !== BLOCK_IDS.AIR && bTwoUp === BLOCK_IDS.AIR && a.pillarBlocks > 0 && a.onGround && a.stuckTimer > 0.65) {
+          a.vel.y = 7.2;
+          a.onGround = false;
+          this.world.setBlock(Math.floor(a.pos.x), feetY, Math.floor(a.pos.z), BLOCK_IDS.DIRT, true, false);
+          a.pos.y = feetY + 1.05;
+          a.pillarBlocks--;
+          a.stuckTimer = 0;
+        } else {
+          // Soft-block digging
+          const digY = bHead !== BLOCK_IDS.AIR ? feetY + 1 : bFeet !== BLOCK_IDS.AIR ? feetY : -1;
+          if (digY >= 0) {
+            const bid = this.world.getBlock(frontX, digY, frontZ);
+            if (SOFT_DIGGABLE_BLOCKS.has(bid)) {
+              const prevProg = a.digProgress;
+              a.digProgress += dt / Math.max(0.35, BLOCKS[bid].hardness * 1.15);
+              a.callAnimTimer = 0.2;
+              if (Math.floor(a.digProgress * 3.5) > Math.floor(prevProg * 3.5)) {
+                this.particles.spawnBurst(frontX + 0.5, digY + 0.5, frontZ + 0.5, new THREE.Color(0x9a8268), 4, 1.8, 0.1);
+                this.audio.playBlockHit(BLOCKS[bid].materialClass, a.digProgress * 0.7, new THREE.Vector3(frontX + 0.5, digY + 0.5, frontZ + 0.5));
+              }
+              if (a.digProgress >= 1.0) {
+                a.digProgress = 0;
+                this.world.setBlock(frontX, digY, frontZ, BLOCK_IDS.AIR, true, false);
+                this.particles.spawnBurst(frontX + 0.5, digY + 0.5, frontZ + 0.5, new THREE.Color(0x9a8268), 9, 2.4, 0.12);
+                this.audio.playBlockHit(BLOCKS[bid].materialClass, 1.0, new THREE.Vector3(frontX + 0.5, digY + 0.5, frontZ + 0.5));
+              }
+            }
+          }
+        }
+      }
+    } else {
+      a.stuckTimer = 0;
+    }
+
+    // Apply horizontal velocity & step-up / gravity
+    a.vel.x = THREE.MathUtils.lerp(a.vel.x, desiredVx, Math.min(1, dt * 8));
+    a.vel.z = THREE.MathUtils.lerp(a.vel.z, desiredVz, Math.min(1, dt * 8));
+    a.vel.y -= 24 * dt;
+
+    const nx = a.pos.x + a.vel.x * dt;
+    const nz = a.pos.z + a.vel.z * dt;
+    const footY = Math.floor(a.pos.y);
+
+    // Step up 1-block ledges automatically
+    if (this.world.isSolid(nx, footY, nz)) {
+      if (!this.world.isSolid(nx, footY + 1, nz) && !this.world.isSolid(nx, footY + 2, nz) && a.onGround) {
+        a.vel.y = 7.0;
+        a.onGround = false;
+      }
+    } else {
+      a.pos.x = nx;
+      a.pos.z = nz;
+    }
+
+    const ny = a.pos.y + a.vel.y * dt;
+    if (a.vel.y < 0 && this.world.isSolid(a.pos.x, ny - 0.05, a.pos.z)) {
+      a.pos.y = Math.floor(ny - 0.05) + 1;
+      a.vel.y = 0;
+      a.onGround = true;
+    } else {
+      a.pos.y = Math.max(2, ny);
+      a.onGround = false;
+    }
+
+    // Smooth yaw orientation
+    const horizSpeed = Math.hypot(a.vel.x, a.vel.z);
+    if (horizSpeed > 0.2) {
+      const targetYaw = Math.atan2(a.vel.x, a.vel.z);
+      let diff = targetYaw - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 9);
+    }
+
+    a.rig.root.position.copy(a.pos);
+    a.rig.root.rotation.y = a.yaw;
+
+    // ------------------------------------------------------------------------
+    // FULL PROCEDURAL ANIMATION: WALK, EAT, SLEEP, PANIC, BREATHE, BLINK, HEAD-TRACKING
+    // ------------------------------------------------------------------------
+    const t = this.simTime;
+    const isMoving = horizSpeed > 0.25;
+    const isPanic = a.panicUntil > t || a.burning;
+
+    // Breathing torso subtle scale
+    const breathFreq = a.sleepPhase ? 1.5 : isPanic ? 5.2 : 2.6;
+    const breathAmt = a.sleepPhase ? 0.032 : 0.018;
+    const bScale = 1.0 + Math.sin(t * breathFreq + a.id) * breathAmt;
+    a.rig.torso.scale.set(bScale, 1 + (bScale - 1) * 0.5, 1);
+
+    // Blinking eyelids
+    a.blinkTimer -= dt;
+    if (a.blinkTimer <= 0) {
+      a.blinkTimer = (a.sleepPhase ? 1.2 : 2.4) + Math.random() * 3.8;
+      a.blinking = 0.16;
+    }
+    a.blinking = Math.max(0, a.blinking - dt);
+    const lidScale = a.sleepPhase ? 1.0 : a.blinking > 0 ? 1.0 : 0.05;
+    for (const lid of a.rig.eyelids) {
+      lid.scale.y = lidScale;
+    }
+
+    // Hit / burn emissive tint
+    for (const mat of a.rig.materials) {
+      if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
+      else if (a.burning) mat.emissive.setHex(0x9a3412);
+      else if (mat.color.getHex() === 0xb91c1c) mat.emissive.setHex(0x7f1d1d);
+      else mat.emissive.setHex(0x000000);
+    }
+
+    // Sleeping fold pose
+    if (a.sleepPhase) {
+      a.rig.bodyPivot.position.y = THREE.MathUtils.lerp(a.rig.bodyPivot.position.y, -0.22, Math.min(1, dt * 6));
+      a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, 0.38, Math.min(1, dt * 5));
+      for (const leg of a.rig.legs) {
+        leg.hip.rotation.x = THREE.MathUtils.lerp(leg.hip.rotation.x, 1.1, Math.min(1, dt * 6));
+        if (leg.knee) leg.knee.rotation.x = THREE.MathUtils.lerp(leg.knee.rotation.x, -1.5, Math.min(1, dt * 6));
+      }
+      return;
+    } else {
+      a.rig.bodyPivot.position.y = THREE.MathUtils.lerp(a.rig.bodyPivot.position.y, 0, Math.min(1, dt * 8));
+    }
+
+    // Gait animation (opposite-phase hip + knee articulation)
+    if (isMoving) {
+      a.walkPhase += horizSpeed * dt * (a.species === 'chicken' ? 3.8 : 2.4);
+      const amp = isPanic ? 0.72 : 0.48;
+      a.rig.legs.forEach((leg, idx) => {
+        const phase = idx % 2 === 0 ? a.walkPhase : a.walkPhase + Math.PI;
+        const swing = Math.sin(phase) * amp;
+        leg.hip.rotation.x = swing;
+        if (leg.knee) {
+          leg.knee.rotation.x = Math.max(0, -Math.cos(phase)) * (isPanic ? 0.75 : 0.45);
+        }
+      });
+      a.rig.bodyPivot.position.y = Math.abs(Math.sin(a.walkPhase)) * 0.045;
+    } else {
+      for (const leg of a.rig.legs) {
+        leg.hip.rotation.x = THREE.MathUtils.lerp(leg.hip.rotation.x, 0, Math.min(1, dt * 10));
+        if (leg.knee) leg.knee.rotation.x = THREE.MathUtils.lerp(leg.knee.rotation.x, 0, Math.min(1, dt * 10));
+      }
+    }
+
+    // Animal eating / head-bob / tail / ear / wing animation
+    if (a.kind === 'animal') {
+      if (a.eatAnimTimer > 0) {
+        a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, 0.85, Math.min(1, dt * 8));
+        if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = 0.15 + Math.abs(Math.sin(t * 14)) * 0.25;
+      } else {
+        const idleDip = a.species === 'chicken' && !isMoving && Math.sin(t * 1.4 + a.id) > 0.88 ? 0.65 : 0;
+        a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, idleDip + (a.callAnimTimer > 0 ? -0.25 : 0), Math.min(1, dt * 7));
+        if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = a.callAnimTimer > 0 ? 0.35 : 0;
+      }
+      if (a.rig.tailPivot) {
+        a.rig.tailPivot.rotation.y = Math.sin(t * (isPanic ? 14 : 4) + a.id) * 0.25;
+      }
+      for (const w of a.rig.wingPivots) {
+        w.rotation.z = (isPanic || a.callAnimTimer > 0) ? Math.sin(t * 22) * 0.55 : 0;
+      }
+    } else {
+      // Zombie independent head-tracking toward player (§9) + arm animations
+      if (a.blackboard.has_los?.value || a.detection > 0.3) {
+        const toP = new THREE.Vector3().subVectors(playerPos, a.pos);
+        const relYaw = Math.atan2(toP.x, toP.z) - a.yaw;
+        const clampedYaw = clamp(((relYaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI, -0.95, 0.95);
+        a.rig.headPivot.rotation.y = THREE.MathUtils.lerp(a.rig.headPivot.rotation.y, clampedYaw, Math.min(1, dt * 7));
+      } else {
+        a.rig.headPivot.rotation.y = THREE.MathUtils.lerp(a.rig.headPivot.rotation.y, Math.sin(t * 1.2 + a.id) * 0.2, Math.min(1, dt * 4));
+      }
+      if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = a.callAnimTimer > 0 ? 0.35 : 0.08 + Math.sin(t * 2) * 0.04;
+
+      // Zombie arms: overhead windup telegraph, raised reach when hunting/lunging, flailing when burning
+      const windupRaised = a.attackWindup > 0 ? -0.95 * (1 - a.attackWindup / 0.28) : 0;
+      const attackSwing = a.attackCooldown > 0.65 ? Math.sin((1 - a.attackCooldown) * 18) * 1.15 : 0;
+      if (a.rig.torso instanceof THREE.Group) {
+        a.rig.torso.rotation.x = THREE.MathUtils.lerp(
+          a.rig.torso.rotation.x,
+          isLunging ? 0.26 : a.zombieState === 'Hunt' ? 0.16 : 0.08,
+          Math.min(1, dt * 7)
+        );
+      }
+      a.rig.arms.forEach((arm, idx) => {
+        if (a.burning) {
+          arm.shoulder.rotation.x = -2.2 + Math.sin(t * 16 + idx * 2) * 0.8;
+        } else if (a.attackWindup > 0) {
+          arm.shoulder.rotation.x = -1.55 + windupRaised;
+          if (arm.elbow) arm.elbow.rotation.x = -0.55;
+        } else if (a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Attack') {
+          arm.shoulder.rotation.x = -1.45 + attackSwing + Math.sin(t * 4 + idx) * 0.12;
+          if (arm.elbow) arm.elbow.rotation.x = -0.35;
+        } else {
+          arm.shoulder.rotation.x = Math.sin(a.walkPhase + idx * Math.PI) * 0.35;
+        }
+      });
+    }
+  }
+
+  private rallyNearbyZombies(caller: AIAgent, targetPos: THREE.Vector3): void {
+    if (this.simTime - caller.lastRallyTime < 4.5) return;
+    caller.lastRallyTime = this.simTime;
+    this.audio.playZombieGrowl(caller.pos);
+    this.emitSound(caller.pos, 'zombie_rally', 1.0, caller.id);
+    for (const other of this.agents) {
+      if (other.id !== caller.id && other.kind === 'zombie' && !other.dead && other.pos.distanceTo(caller.pos) < 22) {
+        other.detection = Math.max(other.detection, 0.72);
+        other.lastKnownPlayerPos = targetPos.clone();
+        other.lastKnownPlayerTime = this.simTime;
+      }
+    }
+  }
+
+  private handleAgentDeathCleanup(a: AIAgent, createItemMeshFn: (itemId: string) => THREE.Group): void {
+    // Drops (§8, §9)
+    if (a.kind === 'animal') {
+      const sp = a.species as AnimalSpecies;
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.4, 0));
+      if (sp === 'pig') {
+        this.spawnDroppedItem('raw_pork', 1 + (Math.random() < 0.5 ? 1 : 0), dropPos, createItemMeshFn('raw_pork'));
+      } else if (sp === 'cow') {
+        this.spawnDroppedItem('raw_beef', 1 + (Math.random() < 0.6 ? 1 : 0), dropPos, createItemMeshFn('raw_beef'));
+        this.spawnDroppedItem('leather', 1, dropPos.clone().add(new THREE.Vector3(0.2, 0, 0)), createItemMeshFn('leather'), true);
+      } else if (sp === 'sheep') {
+        this.spawnDroppedItem('raw_mutton', 1, dropPos, createItemMeshFn('raw_mutton'));
+        this.spawnDroppedItem('wool', 1, dropPos.clone().add(new THREE.Vector3(-0.2, 0, 0)), createItemMeshFn('wool'));
+      } else if (sp === 'chicken') {
+        this.spawnDroppedItem('raw_chicken', 1, dropPos, createItemMeshFn('raw_chicken'));
+        this.spawnDroppedItem('feather', 1 + (Math.random() < 0.5 ? 1 : 0), dropPos.clone().add(new THREE.Vector3(0.2, 0, 0)), createItemMeshFn('feather'));
+      }
+    }
+    this.particles.spawnBurst(a.pos.x, a.pos.y + 0.6, a.pos.z, new THREE.Color(0.85, 0.85, 0.85), 10, 2.2, 0.16);
+    this.removeAgentScene(a);
+  }
+
+  private removeAgentScene(a: AIAgent): void {
+    this.scene.remove(a.rig.root);
+    a.rig.root.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        (obj as THREE.Mesh).geometry.dispose();
+      }
+    });
+  }
+
+  public getDebugSnapshot(playerPos: THREE.Vector3): AIDebugSnapshot {
+    let animals = 0;
+    let zombies = 0;
+    let hunting = 0;
+    let sieging = 0;
+    const animalActs: Record<string, number> = {};
+    const zombieActs: Record<string, number> = {};
+    let closest: AIAgent | null = null;
+    let closestDist = Infinity;
+
+    for (const a of this.agents) {
+      if (a.dead) continue;
+      if (a.kind === 'animal') {
+        animals++;
+        animalActs[a.currentAction] = (animalActs[a.currentAction] || 0) + 1;
+      } else {
+        zombies++;
+        zombieActs[a.currentAction] = (zombieActs[a.currentAction] || 0) + 1;
+        if (a.zombieState === 'Hunt' || a.zombieState === 'Attack') hunting++;
+        if (a.zombieState === 'Siege') sieging++;
+      }
+      const d = a.pos.distanceTo(playerPos);
+      if (d < closestDist) {
+        closestDist = d;
+        closest = a;
+      }
+    }
+
+    const topKey = (m: Record<string, number>) =>
+      Object.entries(m).sort((x, y) => y[1] - x[1])[0]?.[0] ?? 'idle';
+
+    return {
+      totalAgents: animals + zombies,
+      animalCount: animals,
+      zombieCount: zombies,
+      huntingCount: hunting,
+      siegingCount: sieging,
+      topAnimalAction: topKey(animalActs),
+      topZombieAction: topKey(zombieActs),
+      perceptionMs: this.lastPerceptionMs,
+      utilityMs: this.lastUtilityMs,
+      htnMs: this.lastHTNMs,
+      pathMs: this.lastPathMs,
+      pathRequestsPerSec: this.pathServer.requestsLastSec,
+      closestAgentDump: closest
+        ? {
+            id: closest.id,
+            label: `${closest.species}${closest.isBaby ? ' (Jungtier)' : ''}`,
+            goal: closest.currentGoal,
+            action: closest.currentAction,
+            role: closest.kind === 'zombie' ? `${closest.zombieState} / ${closest.packRole}` : `Fam:${closest.playerFamiliarity.toFixed(2)}`,
+            detection: closest.detection,
+            hp: closest.hp,
+            htnTasks: closest.htnQueue.map((t) => t.name),
+            blackboardKeys: Object.entries(closest.blackboard).map(([k, v]) => [k, `c=${v.confidence.toFixed(2)} (${v.source})`]),
+            pathPoints: closest.path.slice(closest.pathIndex).map((p) => [p.x, p.y, p.z]),
+          }
+        : null,
+      recentSoundNodes: this.soundEvents.slice(-6).map((s) => ({
+        x: s.pos.x,
+        y: s.pos.y,
+        z: s.pos.z,
+        radius: s.radius,
+        tag: s.tag,
+      })),
+      directorSectorHeat: [...this.directorStats.sectorHeat],
+      directorAggression: this.directorStats.aggressionLevel,
+    };
+  }
+
+  public dispose(): void {
+    for (const a of this.agents) this.removeAgentScene(a);
+    this.agents = [];
+    for (const d of this.droppedItems) {
+      this.scene.remove(d.mesh);
+    }
+    this.droppedItems = [];
+  }
+}

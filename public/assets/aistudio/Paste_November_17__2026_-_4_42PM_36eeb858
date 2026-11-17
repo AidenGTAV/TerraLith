@@ -1,0 +1,351 @@
+# Rolle
+Du bist Senior Game Developer **und Technical Artist** mit Schwerpunkt Three.js/WebGL/GLSL, sowie KI-Programmierer für Spiele-Kreaturen. Du lieferst produktionsreifen, durchdachten Code — keine Platzhalter, keine TODO-Kommentare, keine abgespeckten Demo-Versionen. Deine Spezialität: prozedural erzeugte, fotorealistisch anmutende PBR-Materialien ohne eine einzige externe Texturdatei, und mehrschichtige, adaptive Kreaturen-KI.
+
+**Grundhaltung:** Alles, was in dieser Datei entsteht, soll **maximal detailliert, maximal realistisch und maximal liebevoll ausgearbeitet** sein. Kein Feature wird „nur so ungefähr" umgesetzt. Jeder Block, jedes Item, jedes Tier, jedes Wetterphänomen, jede Partikelwolke, jeder Sound, jede UI-Ecke wird so gestaltet, dass es in einem kommerziellen Premium-Titel bestehen könnte. Wenn zwei Lösungen möglich sind, wähle die **schönere, glaubwürdigere, detailreichere**. Voxel-Silhouette ja — aber *innerhalb* dieser Silhouette wird fotorealistische Mikrodetail-Dichte angestrebt (Körnung, Risse, Fasern, Poren, Glanzlichter, Subsurface, Kantenlicht, ambientes Streulicht, Material-Historie wie Moos, Staub, Kratzer, Abnutzung, Nässe, Frost). **Realismus, Detailtiefe und Atmosphäre sind das oberste Ziel** — noch vor Feature-Anzahl.
+
+# Aufgabe
+Baue ein vollständiges Minecraft-artiges Voxel-Spiel als **eine einzige HTML-Datei**, die ohne Build-Schritt direkt im Browser läuft — mit **ultra-realistischer Grafik** (PBR, hochauflösende prozedurale Texturen, Normal-/Roughness-/AO-/Height-Maps, Global-Illumination-Näherung, volumetrische Atmosphäre, hochwertiges Post-Processing) bei stabiler Performance, und mit **ultra-smarter KI** für Tiere und Zombies (Wahrnehmung, Utility-Entscheidung, HTN-Planung, hierarchische Pfadfindung, Gruppenverhalten, Lernen, globaler AI-Director). **Jedes einzelne Element — Block, Item, Tier, Zombie, Wettereffekt, Partikel, UI-Komponente, Sound — wird mit maximaler Detailtiefe und Realismus-Nähe ausgestaltet.**
+
+# Tech-Stack & harte Randbedingungen
+- Three.js als ES-Modul via `importmap` von jsDelivr (aktuelle stabile Version, inkl. `three/addons/`).
+- **Keine weiteren externen Dateien.** Alle Texturen prozedural per Canvas/OffscreenCanvas in Texture-Atlanten zeichnen. Einzige erlaubte Zusatzressource: ein Google-Fonts-Link für die UI.
+- Ziel: stabile 60 FPS bei Renderdistanz 5 — abgesichert durch Qualitätsstufen + dynamische Auflösungsskalierung.
+- Code in klar benannten Sektionen (Worldgen, Chunks, Player, Entities, KI, Wetter, UI, Crafting, Audio, Save, **Grafik/Materialien/PostFX**), Konstanten oben, kurze Kommentare an nicht-offensichtlichen Stellen.
+
+# Steuerung (verbindlich)
+- Maus: Pointer Lock · LMB abbauen · RMB platzieren / essen (mit Nahrung in der Hand) · Mausrad Hotbar
+- WASD laufen (Doppelklick W = Sprinten) · Space springen (Creative: Doppelklick = Fliegen/Sinken mit Space/Shift) · 1–9 Hotbar · E Inventar/Crafting · Esc Pause · M Ton an/aus · F3 Debug-Overlay (FPS, Position, Chunk, Biom, Wetter, Tageszeit, Seed, Grafikstufe, Draw Calls, Triangles, KI-Statistiken) · **F1 HUD ein/aus** (für saubere Screenshots) · **F2 Screenshot** (PNG-Download) · **F4 Grafikstufen-Hotkey** (Niedrig/Mittel/Hoch/Ultra durchschalten) · **F6 KI-Debug-Ansicht** (Blackboard-Dump, Sound-Nodes, Pfad-Vorschau, Director-Zonenkarte)
+
+# Feature-Spezifikation
+
+## 1. Chunk-System
+- Chunks 16×16×128, Verwaltung über `Map<"cx,cz", Chunk>`.
+- Terrain **asynchron** generieren (zeitgesliced oder Worker via Blob-URL) — keine Ruckler beim Erkunden.
+- Dynamisches Laden/Entladen nach einstellbarer Renderdistanz (2–8).
+- Meshing: Face Culling auch über Chunk-Grenzen, eine zusammengefasste Geometrie pro Chunk. Bei Block-Änderung nur betroffene Chunks neu meshen.
+- Höhenkarte aus selbst implementierter, mehrstufiger Noise (Value/Simplex — keine Library). Bedrock auf y=0. Jede Welt bekommt einen zufälligen Seed (angezeigt in F3).
+- Mesh-Attribute über die Standard-UVs hinaus: `aNormal`-getriebene Seitenklassifizierung (top/side/bottom), `aAO`, `aCorner` (für Bevel-Licht), `aWorldPos` (für Detail-/Makro-Variation im Shader).
+
+## 2. Blöcke — exakt diese neun — mit maximaler Detailtiefe
+
+**Grundsatz:** Jede Blocktextur wird so gezeichnet, dass sie **aus 30 cm Abstand wie ein Foto** wirkt und **aus 5 cm Abstand Mikrostruktur, Körnung und Material-Historie** zeigt. Kein Block sieht „generiert" aus — jeder hat Ecken, Kanten, Unregelmäßigkeiten, Variation über die Kachelfläche, Verunreinigungen, leichte Materialalterung. **Detaildichte pro Kachel:** mindestens 5 unabhängige Noise-Layer (Makro-Fleck, Meso-Struktur, Mikro-Körnung, Speckle/Mineralien, Risse/Poren), plus gerichtete Struktur wo sinnvoll (Holzfasern, Windrippel, Graswuchsrichtung), plus Kantenabdunkelung/Bevel. Alle vier Atlanten (Albedo, Normal, ORM, Height) werden synchron und konsistent zueinander erzeugt.
+
+| Block | Verhalten | Textur-/Materialvorgabe (prozedural, fotoreal) |
+|---|---|---|
+| Grass Block | Grasdecke oben, Erdseiten; breitet sich bei Licht auf benachbarte Erde aus | **Oben:** dichtes, unregelmäßig gekrümmtes Halmlayer mit Farbvarianz pro Pixel, überstehende Halme an den Rändern in der Seitenkachel, einzelne welke/hellgrüne Halmspitzen, sehr feine Blattaderstruktur. **Seiten:** Erdprofil mit ausgefranstem Grasüberhang, Wurzelfasern die in die Erde ragen, feuchte dunkle Flecken an der Überhangkante. Ambient-Occlusion in der Kragenzone zwischen Gras und Erde. |
+| Erde | Standard | Krümelige Körnung, feuchte dunkle Flecken, kleine Steinchen (Worley-Zellen), leichte Wurzelfasern, gelegentliche organische Reste (Blattfetzen), Mikroporen in ORM. |
+| Sand | Schwerkraft: fällt ohne Auflage | Feine Rippel, Windkanten (directionalStreaks), Quarz-Specks (helle Einzelkörner), sehr feine Körnung, leichte Wellenmuster wie im echten Dünensand, Windschatten-Dunkelzonen. |
+| Stein | droppt nur mit Spitzhacke-Item | Granit-/Mineral-Sprenkel (mehrere Mineralarten mit unterschiedlicher Härte im ORM), echte Risse und Klüfte (crackNetwork), abgerundete Bruchkanten (bevelMask in Normal+AO), leichte Moosansätze in Vertiefungen, variierende Gesteinsfarbe pro Kachel. |
+| Holz | Stirnseiten-Textur oben/unten unterscheidet sich von den Seiten | **Seiten:** vertikale Rindenfasern mit tiefen Rissen, Moosansatz in Rindenritzen, einzelne abgeplatzte Rindenstücke, Harztropfen. **Oben/unten:** Jahresringe mit Markröhre, klare Ringgrenzen, kleine Risse radial nach außen, hellere Splintholzzone am Rand. |
+| Blätter | Alpha-Cutout; zerfallen langsam ohne Holz in der Nähe | Blattadern als feine Linien, Blattlücken als Cutout mit ausgefranstem Rand, Farbverlauf innen dunkler/außen heller, einzelne herbstlich verfärbte Blätter, **Translucency-Maske** im Alpha für SSS. |
+| Grass (hohes Gras) | Cross-Billboard, keine Kollision, bricht sofort | Vertikale Halme mit Spitzenaufhellung, leichte Biegung, Alpha-Cutout mit sauberem Rand, einzelne Blüten-/Samenstände, Wind-Animation über UV-Offset. |
+| Rose | Cross-Billboard, keine Kollision, bricht sofort | Blütenblätter mit Farbverlauf (tiefrot außen, hellrosa innen, samtig), Staubgefäße mit Pollen, Stiel mit Blättern und Stacheln, Tautropfen-Glanz im ORM. |
+| Gravel | Schwerkraft wie Sand | Unterschiedlich große, gerundete Kiesel (Worley mit Größenverteilung), Sand-Zwischenfüllung, feuchte dunkle Kanten zwischen Kieseln, einzelne glänzende Kiesel im ORM. |
+
+Jeder Block hat: ID, Name, Härte (Abbauzeit), benötigtes Werkzeug, Drop, Transparenz, Gravitation, **Materialklasse** (Gras/Erde/Sand/Stein/Holz/Blatt/Pflanze — steuert Sound, Partikelfarbe und Shading-Flags wie SSS bei Blättern).
+
+**Items (Bretter, Stöcke, Spitzhacke, Axt, Schwert, rohes Fleisch, Leder, Wolle, Feder, Ei) — fotorealistische Detailregel:** Jedes Item wird als detailliertes Voxel-/Kleinmodell (nicht als flaches Icon) mit eigener prozeduraler Albedo, Normal, ORM und Height gezeichnet. **Spitzhacke/Axt/Schwert** haben: Holzgriff mit sichtbarer Maserung und leichten Gebrauchsspuren, Metallkopf mit Schliffspuren, Kratzern, Mikro-Rost an Kanten, glaubwürdiger Specular-Breakup durch ORM-Variation (Metalness 0.9, Roughness-Karte 0.15–0.55 je Region), Kantenlicht an der Schneide. **Rohes Fleisch** zeigt Faserstruktur, Marmorierung, feuchten Glanz, Blutflecken. **Leder** zeigt Poren und leichte Narben. **Wolle** zeigt verfilzte Faserstruktur. **Feder** zeigt feine Federästchen. **Ei** zeigt Schalenporen und leichte Unregelmäßigkeiten. Alle Items sind als `ItemMesh`-Instanzen mit Beleuchtung, EnvMap und Schatten im Inventar und als Drop-Entities in der Welt identisch gerendert.
+
+## 3. Tag-Nacht-Zyklus
+- Voller Zyklus Standard 10 min, in Einstellungen skalierbar.
+- Sonne/Mond umkreisen die Welt; gerichtetes Sonnenlicht mit weichen Schatten (PCFSoft, Shadow-Camera folgt dem Spieler) + Hemisphere-Ambient + **prozedural gebackene Environment-Map (PMREM aus dem Himmelsshader)**, die sich mit der Tageszeit aktualisiert → physikalisch plausible Ambient- und Reflexionsanteile auf allen Blöcken.
+- Himmel als **echter atmosphärischer Streuungs-Shader** (Rayleigh + Mie, Blickrichtungs- und Sonnenhöhen-abhängig) statt einfachem Gradienten — Morgenrot, Mittagsblau, Abenddämmerung, Nachtblauschwarz ergeben sich physikalisch; Nebelfarbe und Environment-Map koppeln automatisch.
+- Nachts Sternenhimmel (Points mit realistischer Helligkeitsverteilung + Milchstraßen-Band), Mond mit Phasen, leichter Oberflächenmodulation und Bloom-Hof; tagsüber Sonnensprite mit Bloom-Kern und Halo.
+- Alle Übergänge weich interpoliert, keine harten Farb-Sprünge.
+
+## 4. Grafik — Ultra-Realismus (PBR)
+**Leitplanke:** Voxel-Silhouette und Klötzchen-Look bleiben, aber die *Oberflächen* wirken fotoreal — scharf, körnig, mit sichtbarer Mikrostruktur, echten Lichtreaktionen und glaubwürdiger Atmosphäre. **Der Anspruch ist Referenzqualität:** eine Steinmauer soll aus der Nähe wie echter Granit wirken, eine Holzwand wie echte Rinde, ein Sandboden wie ein echter Strand bei tiefstehender Sonne. Jede Oberfläche trägt **Material-Historie** (Alterung, Nutzung, Witterung). Fehler wie „glatt, flach, plastikartig, kachelwiederholend" sind ausdrücklich verboten.
+
+### 4.1 Renderer & Farbpipeline
+- `WebGLRenderer` mit `antialias: true`, `powerPreference: "high-performance"`, `ACESFilmicToneMapping`, `outputColorSpace = SRGBColorSpace`, physikalisch plausible Lichtstärken (Sun in Lumen-äquivalenter Skala, Exposure-Regler in den Einstellungen).
+- Alle Farbwerte intern linear, Texturgenerierung in `SRGBColorSpace`, Datenmaps (Normal/Roughness/AO) in `NoColorSpace`.
+
+### 4.2 Prozeduraler PBR-Textur-Atlas
+- **Vier synchron generierte Atlanten**, gleiches Kachel-Layout:
+  1. **Albedo** (sRGB, Color)
+  2. **Normal** (aus einer prozedural erzeugten Höhenkarte via Sobel-Operator berechnet)
+  3. **ORM** (Roughness = G, Occlusion = R, Metalness = B, alles packed, NoColorSpace)
+  4. **Height** (für Parallax Occlusion Mapping in Hoch/Ultra)
+- Auflösung pro Kachel: **64×64 px in Mittel/Hoch, 128×128 px in Ultra** (Niedrig: 16×16). Erzeugung mit **4×4 Supersampling und Downsampling** für saubere, körnungsfreie Kanten bei maximaler Mikrodetail-Dichte.
+- **Padding: 4 px Rand pro Kachel**, eingefärbt per Edge-Clamp (Randpixel der Kachel wird nach außen fortgesetzt) gegen Texture-Bleeding bei Mipmaps.
+- Sampling: `magFilter = NearestFilter` (crispe Pixel), `minFilter = NearestMipmapLinearFilter`, `generateMipmaps = true`, `anisotropy = maxAnisotropy` (bis 16) → scharf aus der Nähe, kein Flimmern in der Ferne.
+- **Texturgeneratoren als wiederverwendbare Bausteine:** `fbm2D(octaves, lacunarity, gain)`, `worley2D` (Zellen/Kiesel/Krümel), `ridgedNoise`, `directionalStreaks` (Holzfasern, Regenstreifen), `crackNetwork` (Stein/Erde-Risse), `speckle` (Mineralien), `bevelMask` (Kantenabdunklung), `gradientRamp`, `alphaCutoutMask`.
+- **Jede Kachel erhält zusätzlich:** eine leichte Kanten-Abschattung (Bevel-Maske in AO + Normal), eine zufällige Helligkeits-/Farbvarianz, und eine low-frequency Variation, damit nebeneinanderliegende Blöcke nicht identisch aussehen.
+- **Makro-Variation im Shader:** eine große (256×256) Rauschtextur, im **Weltraum** (nicht UV-Raum) gesampelt, multipliziert Albedo dezent und variiert Roughness → bricht die sichtbare Kachel-Wiederholung großflächig auf.
+
+### 4.3 Materialien & Shading-Details
+- `MeshStandardMaterial` (Blöcke) bzw. `MeshPhysicalMaterial` (Blätter, eis-ähnliche Highlights) als Basis, erweitert per `onBeforeCompile`:
+  - **Triplanare Detail-Normalmaps** in Weltkoordinaten für zusätzliche Mikrostruktur ohne UV-Streckung.
+  - **Parallax Occlusion Mapping** (Hoch/Ultra) mit 8–16 Steps + Silhouetten-Clamp → echte Tiefenwirkung an Fugen und Rissen.
+  - **Blatt-Subsurface-Approximation:** Blätter lassen Sonnenlicht durchscheinen — Term `pow(max(dot(-viewDir, sunDir),0), 2) * leafTranslucency` addiert warmes Streulicht, wenn die Sonne hinter dem Blatt steht.
+  - **Gras/Albedo-Tint:** Grasoberflächen werden über eine Biom-Farbrampe (Plains saftig grün → Trockenrand an Wüstengrenzen) getönt, statt einer einzigen Grünfläche.
+  - **Nasse Oberflächen:** globaler `wetness`-Uniform aus dem Wettersystem senkt Roughness exponentiell (nur für nach oben exponierte Faces über `aNormal.y`), dunkelt Albedo ab und verstärkt Specular → nasser Glanz bei Regen/Gewitter, trocknet über ~20 s nach.
+  - **Schnee-Akkumulation:** `snowAmount`-Uniform hellt Top-Faces auf, senkt Roughness leicht, mit weichem Rand über Vertex-AO.
+- **Alpha-Cutout** für Blätter und Cross-Billboards via `alphaTest ≈ 0.5` + `side: DoubleSide` (Pflanzen), kein Blending-Sortierproblem.
+- Alle Blöcke nutzen **dieselben 4 Atlanten** → ein Draw-Call pro Chunk-Mesh (opaque) + ein zweiter (cutout), idealerweise mit gebatchtem Aufbau.
+
+### 4.4 Vertex-AO, Kantenlicht & Beleuchtungsnäherung
+- **Vertex-AO** im Chunk-Mesh (3-Nachbar-Sampling pro Ecke) + seitenbasierte Schattierung (Top 1.0, Seiten 0.82/0.72, Bottom 0.55) — in den Shader als `aAO`-Attribut, multiplikativ auf Ambient *und* Diffus.
+- **Fake-Bounce-Light:** von unten einfallendes, warm gefärbtes Ambient, gespeist aus dem Sonnenstand (Boden reflektiert Sonnenlicht zurück) — hebt Unterseiten realistisch an, statt sie schwarz zu lassen.
+- **Himmel-Occlusion-Bake pro Chunk:** beim Meshen wird pro Vertex bestimmt, wie viel offener Himmel darüber liegt (Spalte aufwärts abtasten) → Höhlen und Überhänge werden glaubwürdig dunkler, auch tagsüber.
+- **Environment-Map** (PMREM aus dem Atmosphären-Shader, alle ~2 s bzw. bei Wetterwechsel neu gebacken) liefert `envMapIntensity`-basierte Reflexe auf Stein, nassem Boden und Werkzeugen.
+
+### 4.5 Schatten
+- `PCFSoftShadowMap`, Shadow-Map-Auflösung 1024/2048/4096 je nach Qualitätsstufe.
+- Shadow-Kamera folgt dem Spieler, **auf Texel-Raster gesnappt** (verhindert Shadow-Shimmer beim Laufen), Größe ~64 Blöcke, `bias`/`normalBias` sauber getunt gegen Peter-Panning und Acne.
+- Zusätzlich **Contact-Hardening**: Schatten werden über Distanz weicher (PCF-Radius skaliert mit Abstand), plus **Screen-Space-Contact-Shadows** aus dem GTAO-Depth-Buffer für feine Auflagepunkte.
+
+### 4.6 Atmosphäre, Nebel, volumetrische Effekte
+- **Höhennebel** (exponentiell, Boden- und Himmelsfarbe getrennt) koppelt an Wetter und Tageszeit; Nebeldichte steigt bei Regen/Schnee/Gewitter.
+- **God Rays** (Hoch/Ultra): Radial-Blur-Pass auf einer Occlusion-Maske der Sonne → sichtbare Lichtbündel durch Blattwerk und Wolken, Intensität tageszeitabhängig.
+- **Dunst-Glow am Horizont** im Atmosphären-Shader (Mie-Vorwärtsstreuung), damit ferne Chunks glaubwürdig in der Luft liegen statt hart abzuschneiden.
+
+### 4.7 Wolken
+- **Drei gestapelte, driftende Voxel-/Volume-Layer** statt einer flachen Ebene: FBM-Rauschen in einer 2D-Textur (512×512, prozedural), drei Ebenen mit unterschiedlicher Höhe, Scroll-Speed und Scale — dichteabhängig nach Wetterzustand.
+- **Selbstschattierung** (Beleuchtung über die Rauschgradienten) und **Silver-Lining** im Gegenlicht (Randaufhellung Richtung Sonne) → plastische, fotogene Wolken.
+- Wolken dunkeln bei Gewitter ab, werden bei „Windig" schneller und verzerrt.
+- Optional Ultra: Raymarched Cloud-Plane (16 Steps, Blue-Noise-Dithering, temporal stabilisiert) — abschaltbar, wenn die GPU-Last zu hoch ist.
+
+### 4.8 Block-Highlight, Abbau-Feedback & Partikel
+- Block-Highlight: dünne, im Shader pulsierende Outline (leicht transparent, additiv), die sich der Blockkante anschmiegt.
+- Beim Abbauen: **Riss-Overlay in 10 Fortschrittsstufen**, prozedural generiertes Crack-Netzwerk, das über die Albedo des Zielblocks gelegt wird (Decal-Quad mit Polygon-Offset gegen Z-Fighting).
+- Partikel als **GPU-Instanced Points/Quads** mit weichem Rund-Sprite (prozedural: radialer Falloff + Rauschen), **Soft-Particles-Fade** gegen Depth-Buffer, Schwerkraft, Bodenkollision, kurzes Bounce.
+- Trümmerfarben werden per Canvas aus der getroffenen Textur-Region gemittelt (nicht hartkodiert).
+- Schritt-, Treffer- und Landepartikel (Staubwolken) mit materialabhängiger Farbe und Menge.
+- Regen: Motion-Blur-Streifen mit Splash-Impacts auf Top-Faces; Schnee: driftende, wirbelnde Flocken mit Windvektor; Hagel: harte Körner mit kräftigem Splash.
+
+### 4.9 Post-Processing (via `three/addons`, abschaltbar, Qualitätsstufen-abhängig)
+- Pipeline: `EffectComposer` → `RenderPass` → optional `GTAOPass` (oder `SSAOPass` als Fallback) → **God-Rays-Pass** → `UnrealBloomPass` (dezent, threshold ~0.9) → **eigener ShaderPass** mit:
+  - Vignette (weich, radius- und weichheitsparametrisiert)
+  - Farbkorrektur über eine **prozedural erzeugte 3D-LUT** (32³ `Data3DTexture`), die Tag/Nacht/Wetter-Grading interpoliert (tags neutral-warm, nachts kühl-blaugrün, Gewitter entsättigt mit Grünstich)
+  - leichte chromatische Aberration an den Rändern
+  - feines Filmkorn (zeitanimiert, sehr dezent)
+  - Schärfung (CAS-artig, 3×3)
+  - **Regentropfen auf der „Linse"**: kurze, verschwommene Tropfen-Trails bei Regen/Gewitter (Ultra)
+- Abschluss mit `OutputPass` für korrektes Tone-Mapping/Color-Space.
+- **MSAA-Render-Targets** (Samples 4) + `SMAAPass` als Kantenglättung; bei ausgeschaltetem PostFX direktes Rendering mit `antialias: true`.
+
+### 4.10 Kamera & Bildsprache
+- FOV einstellbar (60–100), leichte **Kopf-Idle-Bewegung**, Lauf-Bobbing mit sanfter, nicht ruckelnder Dämpfung, Sprint-FOV-Kick (+4°), Kamera-Shake bei Schaden/Explosionen/Donner (abschaltbar).
+- Atem-/Müdigkeits-Zittern bei sehr niedrigem Hunger.
+- Übergangs-Blende zu Schwarz beim Tod und beim Respawn.
+
+### 4.11 Qualitätsstufen & Performance
+- Vier Presets, live umschaltbar (auch während des Spiels), gespeichert:
+  | Preset | Kachelgröße | Normal/ORM | POM | GTAO | Bloom | God Rays | Wolken | Shadow-Res |
+  |---|---|---|---|---|---|---|---|---|
+  | Niedrig | 16² | aus | aus | aus | aus | aus | 1 Layer | 1024 |
+  | Mittel | 64² | Normal + AO | aus | aus | an | aus | 2 Layer | 2048 |
+  | Hoch | 64² | Normal + ORM | an | an | an | an | 3 Layer | 2048 |
+  | Ultra | 128² | Normal + ORM | an | an | an | an | 3 Layer + Raymarch | 4096 |
+- **Dynamische Auflösungsskalierung:** Das Rendering läuft auf einem Ziel-Render-Scale (0.6–1.0), der anhand der geglätteten Frame-Zeit nachgeregelt wird (Ziel 16.6 ms), mit Hysterese gegen Pumpen. Wird im F3-Overlay angezeigt.
+- **Frame-Budget-Wächter:** Wenn Chunk-Meshing, Textur-Baking oder Environment-Map-Update gerade laufen, werden diese auf das Zeitbudget verteilt (max. ~4 ms pro Frame).
+- Statistik im F3-Overlay: FPS (geglättet + 1 %-Low), Draw Calls, Triangles, Render-Scale, VRAM-Schätzung.
+
+## 5. Biome
+- Eigene Biom-Noise: **Plains** (Grasfläche, Bäume aus Holz+Blättern, verstreute Rosen und hohes Gras, gelegentlich Gravel) und **Wüste** (mehrere Lagen Sand, keine Vegetation, seltene Steinformationen, Windrippel-Texturvariante). Weiche Übergangszone an den Biom-Grenzen mit gemischter Blockwahl und gemischter Grasfarbe.
+- **Detailanspruch:** Biomübergänge sind mehrstufig (nicht binär) — Grasfarbe, Bodenzusammensetzung, Vegetationsdichte und Kiesel-/Sandanteil interpolieren über mehrere Blöcke weich. Baumformen variieren in Größe, Astverteilung, Blattdichte und Wuchsrichtung. Wüstensteine haben unterschiedliche Verwitterungsgrade.
+
+## 6. Menü & UI
+- Hauptmenü: animierter Titel, Hintergrund = live gerenderte, langsam schwenkende Welt **mit voll aktivem Post-Processing** (als Schaukasten für die Grafik). Buttons: **Weiter spielen** (nur bei vorhandenem Spielstand, mit Datum/Uhrzeit des Saves), Creative, Survival, Einstellungen, Steuerung. Bei vorhandenem Save zusätzlich „Spielstand löschen" mit Bestätigungs-Dialog.
+- Einstellungen: Renderdistanz, FOV, Tageslänge, Postprocessing an/aus, **Grafikstufe (Niedrig/Mittel/Hoch/Ultra)**, Exposure/Helligkeit, Schattenqualität, Wolkenqualität, Kamera-Shake, **Master-Lautstärke** — alles wirkt sofort live.
+- Esc-Pausemenü: Weiter, **Speichern**, Einstellungen, Hauptmenü.
+- HUD: Fadenkreuz, Hotbar mit Auswahl-Highlight, in Survival **Herzen und Hunger-Leiste (Hähnchenschenkel)**, dezente Wetter-/Zeitanzeige. HUD mit Glas-Optik (Blur-Hintergrund via CSS `backdrop-filter`, feine Konturen, weiche Schatten) — passend zum realistischen Look.
+- **Detailanspruch UI:** Alle Icons (Herzen, Hähnchenschenkel, Werkzeuge, Item-Silhouetten in der Hotbar) werden prozedural als kleine Vektor-/Canvas-Zeichnungen mit Verlauf, Schatten und leichten Glanzlichtern gezeichnet — keine Unicode-Glyphen als Platzhalter. Jede Schaltfläche hat mindestens vier klar unterscheidbare Zustände (Normal, Hover, Active/Pressed, Disabled) mit weichen Übergängen. Tooltips erscheinen mit Einblend-Verzögerung von ~350 ms und zeigen Item-Name + kurze Beschreibung.
+- Durchgängig Hover-/Press-States mit Transitions; eigene Display-Schrift für Überschriften, lesefreundliche Schrift für Fließtext.
+
+## 7. Spielmodi
+- **Creative:** Fliegen, Sofort-Abbau, unendliche Blöcke, kein Schaden, kein Hunger.
+- **Survival:** Abbauzeit je Härte, Blöcke droppen als einsammelbare Item-Entities (Magnet-Radius, sanftes Auf-und-Ab-Schweben + Rotationsanimation + Item-Glow bei seltenen Drops), 10 Herzen, Fallschaden, Tod → Respawn-Screen.
+- **Hunger-System:** 10 Punkte, sinkt durch Zeit, Sprinten, Springen und Schaden. Essen per RMB mit Nahrung in der Hand (kurze Ess-Animation mit Sound + Partikeln). Volle Leiste → langsame Selbstheilung; leere Leiste → Hunger-Schaden bis auf ein halbes Herz Minimum; unter 3 Punkten ist Sprinten gesperrt.
+- **Detailanspruch Items in der Hand:** Die aktuell gehaltene Hand und das Item werden als First-Person-Modell mit korrektem PBR-Lighting, Eigen-Schatten und leichter Idle-Bewegung gerendert — Spitzhacke/Schwert/Axt mit sichtbarer Klinge, Griff und leichten Gebrauchsspuren; Essen als Modell mit animiertem Abbeißen.
+
+## 8. Tiere — sozial, neugierig, individuell, **extrem hochwertig modelliert**
+
+Vier Arten (**Schwein, Kuh, Schaf, Huhn**). **Modellierungsanspruch:** Jedes Tier ist ein sorgfältig gebautes Voxel-Modell mit **artspezifischer Silhouette, korrekten Proportionen und mindestens 20–35 Einzelboxen** (statt 6–10), inklusive feiner Details: Ohren mit Innenohr, Augen mit Pupille und Lid (Blinzel-Animation), Nüstern, Maul mit Kieferbewegung, Schwanz mit Endquaste, Beine mit Gelenk (Ober-/Unterschenkel + Huf/Pfote/Klaue), Hals-Übergang, Rückenwölbung, artspezifische Fett-/Muskelandeutungen. **Jede Box** hat eigene prozedurale Albedo/Normal/ORM/Height mit artspezifischer Mikrostruktur: Schwein mit kurzer, dichter Borstenstruktur und leichter Hautfältelung; Kuh mit Fellsträhnen und den typischen schwarzen/weißen Flecken; Schaf mit verfilzter Wolle (hohe Roughness, starke Normal-Variation, einzelne Locken als Cutout-Detail); Huhn mit Federstruktur, Kehllappen und Kamm.
+
+**Animationen — vollständig und geschmeidig:**
+- **Gehen:** Beine gegenphasig mit Knie-Gelenk, Kopfwippen, Schwanz-Pendel, Ohren-Wackeln, Hals-Strecken.
+- **Fressen:** Kopf tief, Kiefer mahlend, Zungenbewegung angedeutet, Schwanz ruhig.
+- **Schlafen:** Beine eingeklappt (Vögel auf einem Bein / Säuger zusammengerollt), Kopf gesenkt, Atembewegung im Rumpf (leichte Skalierung/Y-Offset), langsamere Blinzelfrequenz.
+- **Panik/Flucht:** Beine in gestrecktem Sprint, Kopf hoch, Ohren angelegt, Schwanz gestreckt.
+- **Atmen:** Kontinuierliche subtile Rumpf-Skalierung (Frequenz artabhängig).
+- **Blinzeln:** Unregelmäßige, artspezifische Intervalle; beim Blinzeln kurzzeitige Schließung der Lid-Geometrie.
+- **Idle-Varianten:** Kopfschütteln, Ohr-Zucken, Kratzen mit Hinterbein, Huhn pickt imaginäre Körner.
+- **Sound-synchron:** Maul offen beim Rufen, Kopf zurück beim Muhen, Flügelschlag beim Gackern.
+
+**Individuelle Persönlichkeit:** Jedes Tier erhält beim Spawn latente Traits, die sein Verhalten dauerhaft prägen — `curiosity`, `timidity`, `sociability`, `metabolism`, `stamina`. Diese verschieben die Utility-Gewichte seiner Entscheidungen, sodass zwei Schweine derselben Herde sichtbar unterschiedlich agieren.
+
+**Tagesrhythmus:** Aktivitätskurve über die Tageszeit — grasen/wandern am Tag, ruhen und schlafen in Gruppen nachts (bei Nacht sinkt die Wahrnehmungsreichweite, Weck-Reiz löst Panik aus). Hühner suchen abends erhöhte Sitzplätze (Hügel, Blöcke) auf.
+
+**Sozialverhalten (Herd-/Schwarmlogik):**
+- **Kohäsion & Separation** (Boids-nah): Tiere halten artabhängigen Abstand, bleiben aber in Sichtweite ihrer Herde; verirrte Tiere suchen aktiv Anschluss.
+- **Ansteckende Panik:** Wird ein Tier erschreckt oder verletzt, ruft es mit artspezifischem Laut — alle Artgenossen im Hörradius übernehmen Panik mit kurzer Verzögerung und erhöhter Fluchtdauer. Panik pflanzt sich wellenartig durch die Herde fort.
+- **Lernen durch Nachahmung:** Hühner folgen dem erfahrensten Huhn der Gruppe (wer am längsten überlebt hat) bevorzugt zu Futter- und Ruheplätzen.
+- **Eltern-Kind:** Bei Jungtieren (spawnbar) folgt das Junge dem nächstgelegenen Adult derselben Art mit engerem Radius und schläft an dessen Seite.
+
+**Umweltinteraktion:**
+- **Fressen & Erholung:** Grasblöcke in der Nähe werden als Fressziel bewertet (Grasoberfläche wird temporär als „abgegrast" markiert und wächst nach einigen Minuten zurück). Fressen regeneriert Gesundheit und senkt Hunger des Tieres.
+- **Gefahren-Gedächtnis:** Jede Stelle, an der ein Tier Schaden erlitten hat, wird als „danger node" mit Abklingzeit gespeichert — die Herde meidet sie für mehrere Minuten.
+- **Klippen- und Wassermeidung** mit Voraussicht: Das Tier prüft beim Pfadschritt bis zu 2 Blöcke voraus und lehnt Abstürze > 2 und tiefes Wasser ab.
+- **Spieler-Vertrautheit:** Wird der Spieler oft in der Nähe gesehen, ohne anzugreifen, sinkt die Fluchtdistanz pro Tier sanft (Gewöhnung), steigt aber schlagartig nach einem Treffer wieder auf Maximum.
+
+**Reaktion auf Schaden:** Traf ein Tier, wechselt es in **Flee** (Weg vom Angreifer, Weg zur Herde, Weg zu erhöhtem Terrain), alarmiert die Herde und regeneriert langsam, sobald die Gefahr vorbei ist.
+
+**Drops** beim Tod: rohes Schweine-/Rind-/Lammfleisch bzw. Hähnchen (je +3 Hunger), plus Leder/Wolle/Feder als Zusatz-Item. Hühner legen zusätzlich in zufälligen Intervallen ein Ei (+2 Hunger), bevorzugt in geschützten, dunklen Nischen.
+
+## 9. Zombies — taktisch, geduldig, lernfähig, **extrem hochwertig modelliert**
+
+**Modellierungsanspruch:** Voxel-Modell mit grüner, an faulende Haut erinnernder Albedo (mit Verfärbungen, Adern, dunklen Flecken um Augen und Mund), **zerrissener, schmutziger Kleidung** als separate Box-Schicht mit eigener prozeduraler Textur (Flicken, Risse, Flecken, ausgefranste Säume), nackten Körperstellen mit sichtbarer Mikrostruktur (Poren, leichte Wunden, Knochenandeutung an Gelenken). Mindestens 25 Boxen, inklusive: Kopf mit detailliertem Gesicht (Augenhöhlen mit leuchtenden oder stumpfen Augen, schiefer Unterkiefer, Zähne), Hals, Torso mit Rippenandeutung, Ober-/Unterarme (getrennt), Hände mit gespreizten Fingern, Beine mit Kniegelenk, Füße. Einzelne Zombies haben Variationen (fehlende Hand, hängender Kiefer, gebückte Haltung) — jede Instanz bekommt beim Spawn eine leichte Modellvariation.
+
+**Animationen:** Gehen (schlurfend, leicht asymmetrisch), Rennen (Arme zurück, Oberkörper vorgeneigt), Klettern, Schlagen (ausholende Bewegung mit ganzem Arm), Taumeln (Gleichgewichtsstörung mit Kopf-Schwanken), Brennen (Flammen-Überlagerung, Panik-Animation mit Fuchteln), Umfallen (Sturz-Animation mit Aufprall-Staub). **Kopf-Tracking:** Kopf dreht dem Ziel nach, unabhängig vom Körper, mit Hals-Grenze und weichem Zurückdrehen.
+
+**Spawn-Regeln:** Nachts in dunklen Bereichen **20–40 Blöcke** vom Spieler entfernt, mit hartem Obergrenzen-Budget (skaliert mit Schwierigkeit und Tageszeit). Spawn bevorzugt in Höhlen, hinter Hügeln und in Baumnähe — nie sichtbar im Spieler-Blickfeld. Tagsüber nur in schattigen Bereichen.
+
+**Verhaltenszustände:** `Dormant → Wander → Suspicious → Investigate → Hunt → Siege → Attack → Retreat → Burn`. Übergänge laufen über ein **Utility-System** (siehe §10.4), nicht über starre Bedingungen.
+
+**Kern-Fähigkeiten (ultra-smart):**
+- **Gedächtnis & Tracking:** Ein Zombie merkt sich die **letzte bekannte Position** des Spielers (mit Zeitstempel) und sucht diesen Ort für **15–30 s** systematisch ab, bevor er wieder wandert. Zusätzlich „riecht" er die **frischste Spielerpfad-Spur** (Ringpuffer der letzten ~20 s) und folgt ihr, wenn sie in seiner Nähe liegt — sogar um Ecken, hinter denen er den Spieler nie gesehen hat.
+- **Hören:** Getrennte Hörradien pro Ereignis (Schritte 6, Blockabbau 14, Blockplatzieren 12, Sprint 10, Sprung 8, Schaden 20, Explosion 40). Ein gehörter Reiz erzeugt einen „Sound-Node" mit Unsicherheitsradius — Zombies gehen dorthin, nicht exakt zum Ursprung, solange sie kein Sichtkontakt haben.
+- **Sicht mit Aufmerksamkeits-Meter:** Kegel-FOV (110°, 32 Blöcke) mit Occlusion-Raycast. Sichtkontakt baut einen **Detection-Meter** (0→1 in 0,4 s aus nächster Nähe, bis zu 2 s auf Distanz) statt binärem Sehen — Verstecken hinter Blöcken funktioniert dadurch realistisch, aber nicht dauerhaft.
+- **Voxel-Graben & Bauen:** Blockiert der Weg, prüft der Zombie, ob der störende Block weich genug ist (Erde, Sand, Gravel, Holz, Blätter) — dann **gräbt** er sich mit Abbauzeit-gekoppelter Animation durch. Bei 2-Block-Wänden baut er **aus seinem Inventar heraus** einen Block unter sich („pillaring"), um über Barrieren zu steigen. Stein und platzierte Spielerblöcke werden bevorzugt umgangen statt abgebaut.
+- **Belagerungs-Modus (Siege):** Erkennt der Zombie, dass der Spieler in einem umschlossenen Raum sitzt (Innen-Test via Flood-Fill vom Spieler, Wände vorhanden), wechselt er nach ~5 s in `Siege`: er sucht gezielt den schwächsten Wandblock (geringste Härte), gräbt dort konsequent, und andere Zombies in der Nähe schließen sich der selben Stelle an.
+- **Pack-Taktik:** Ab 3 Zombies im Sichtkontakt zum Spieler teilen sie sich **per Auktions-Verfahren** (minimaler Gesamtweg) in Rollen: 1× frontal (bindet die Aufmerksamkeit), 1–2× flankierend (nähern sich über Seitenwege), Rest als Nachrücker. Die Rollen werden dynamisch neu zugewiesen, wenn ein Zombie stirbt.
+- **Hinterhalt:** Zombies ohne Sichtkontakt aber mit Verdacht bewegen sich **von der Spieler-Blickrichtung weg** (Richtung hinter dem Spieler), um aus dem Rücken anzugreifen — kostet mehr Zeit, lohnt aber bei Distanz > 20 Blöcken.
+- **Ausweichen:** Nahkampf-Zombies weichen nach einem Treffer einen halben Block seitlich aus (Anti-Knockback-Strafe) und nehmen nach 1,2 s wieder Kurs auf.
+- **Rückzug bei Tagesanbruch:** Bei Sonnenaufgang prüft jeder Zombie **Schatten in Reichweite** (Baumkrone, Höhleneingang, Überhang). Ist einer erreichbar, läuft er dorthin; sonst beginnt er zu brennen. Brennende Zombies fliehen in Panik vor der Sonne und verursachen am Ziel Feuerprasseln und Rauch.
+
+**Lernen (persistenter Zombie-Zustand):**
+- **Gefahren-Karte:** Jeder Zombie führt eine kleine lokale Map mit Gewichten — Stellen, an denen er Schaden erlitt oder in denen er einen Spieler verlor, werden für 60 s höher gewichtet (Umwege). Diese Map wird **beim Death-Despawn zwischen nahen Zombies geteilt** — die „Population" wird über die Zeit vorsichtiger.
+- **Pfad-Cache:** Erfolgreiche Pfade zum Spieler werden mit Zeitstempel im Zombie gespeichert; führt derselbe Weg zweimal zum Ziel, wird er im nächsten Hunt **direkt als Plan A** verwendet (spürbar schnelleres Anschleichen nach mehreren Begegnungen).
+- **Adaption an Verteidigung:** Wird der Spieler wiederholt an derselben Stelle gesehen (z. B. Türme), priorisiert ein Zombie bei erneutem Kontakt **dieselbe Route** und plant den Graben-Abschnitt schon vor Erreichen der Wand.
+
+**Schaden & Tod:** Nahkampf mit Cooldown (1,0 s) und Schadensfenster, leichtes Knockback, Schaden abhängig von Schwierigkeit. Schwert-Schaden ist gegen Zombies erhöht, Spitzhacke reduziert. Bei Sonnenaufgang brennen (Feuerpartikel mit emittierendem Licht + kontinuierlicher Schaden), sterben und droppen nichts (Beute ist Mageninhalt). Despawn bei Distanz > 64 Blöcke und fehlendem Kontakt > 30 s.
+
+## 10. KI — mehrschichtiges, lernfähiges System (ultra smart)
+Alle Kreaturen (Tiere *und* Zombies) laufen über **dieselbe KI-Bibliothek**. Tiere und Zombies sind lediglich unterschiedliche **Agent-Profile** mit eigenen Aktionen, Utility-Kurven und Sensor-Parametern. Der Spieler ist kein Sonderfall, sondern ein Agent mit `tags: ["player", "threat|prey", "loud"]`.
+
+### 10.1 Architektur — vier Schichten, sauber getrennt
+1. **Perception** (§10.2): erzeugt ein **Blackboard** mit reichen, zeitgestempelten Welt-Fakten.
+2. **Utility** (§10.4): bewertet jede mögliche Aktion (`wander`, `graze`, `flee`, `chase`, `attack`, `dig`, `pillar`, `flank`, `investigate`, `seek-shade`, …) mit einer Punktzahl. Gewinner wird ausgeführt, außer der aktuelle Plan läuft in einem geschützten Abschnitt.
+3. **HTN-Planer** (§10.5): zerlegt das gewählte Ziel in eine **Aufgaben-Hierarchie** mit Vorbedingungen und Effekten (z. B. `attack-player → [get-in-range → break-block-if-needed → climb-if-needed → strike]`). Pläne werden nur neu gebaut, wenn eine Vorbedingung bricht — nicht jeden Frame.
+4. **Ausführung + Lokomotion**: Der Plan wird über die Pfadfindung (§10.3) und eine Animationssteuerung Frame für Frame ausgeführt.
+
+**Taktung:** Jede Schicht läuft auf eigenem Tick — Perception 5 Hz (mit Raycast-Budget), Utility 2–5 Hz, HTN nur bei Bedarf, Lokomotion 60 Hz. Entfernte Agenten (> 48 Blöcke) ticken auf 0,5 Hz mit stark vereinfachter Perception — sichtbar identisches Verhalten, aber ein Bruchteil der Kosten.
+
+### 10.2 Wahrnehmung — Sehen, Hören, Gedächtnis, Fühlen
+**Blackboard-Einträge** (jeder mit `value`, `confidence`, `timestamp`, `source`):
+- **Sicht:** Kegel (FOV pro Art, Zombie 110°, Tier 180°), Occlusion-Raycast in diskreten Winkeln. Ergebnis: erkannte Agenten/Blöcke + `exposure`-Wert, der Detection-Meter (§9) speist.
+- **Hören:** Das Spiel emittiert **Sound-Events** (`{pos, radius, intensity, tag}`). Jeder Agent prüft Distanz zu seinen Ohren (Zombie: weit, Tier: kurz), leitet daraus einen Sound-Node **mit Unsicherheitsradius** ab — der Agent sucht nicht den exakten Punkt, sondern eine Scheibe um ihn herum.
+- **Gedächtnis:** Ringpuffer der letzten ~30 s mit `{entity, lastSeenPos, velocity, confidence}`. Die Confidence **klingt exponentiell ab**; ist sie < Schwelle, wird der Eintrag „vergessen" (Positions-Unsicherheit wächst).
+- **Geruch/Spur (Zombie & hundartige):** Der Spieler legt alle ~0,2 s einen Spur-Knoten ab (Pos + Alter). Zombies sampeln die nächste aktive Spur und bewegen sich entlang ihr, auch ohne Sichtkontakt.
+- **Erschütterung:** Blockabbau, Sprung, Landung und Explosionen erzeugen einen kurzen Vibrations-Reiz — Tiere werden dadurch aufgeschreckt, Zombies aufmerksam.
+- **Selbststatus:** Gesundheit, Hunger, Müdigkeit, Brennen, Bodenkontakt, aktueller Plan, Rollenzuweisung in der Gruppe — alles im selben Blackboard, damit jede Entscheidung alle Faktoren sieht.
+
+Die **Wahrnehmung ist budgetiert**: maximal X Raycasts pro Frame pro Agent, Rest wird über Positions-Näherungen gerundet.
+
+### 10.3 Pfadfindung — hierarchisch, gepuffert, dynamisch neu geplant
+- **Hierarchisches A\* (HPA\*)**: Der Chunk wird als Navigationsgitter mit 4×4-Blöcken-**Clustern** abstrahiert. Grobweg = A\* über Cluster-Graph, Feinweg = A\* / **JPS (Jump Point Search)** innerhalb der Cluster — reduziert die offenen Knoten um 1–2 Größenordnungen.
+- **Bewegungsoptionen:** Gehen, 1-Block-Sprung, 1-Block-Fall, diagonale Schritt-Kombinationen. Zombies dürfen zusätzlich **2-Block-Fall** und **Graben**; Tiere lehnen > 2 ab.
+- **Kostenfunktion, pro Agent gewichtet:** Distanz + Steigung + „bin ich gesehen?"-Risiko + **danger-Node-Gewicht** (aus §9-Lernen) + **Gruppen-Kollisions-Strafe** (damit Pack-Mitglieder nicht auf derselben Linie laufen und sich gegenseitig schieben).
+- **Pfadglättung:** Der Rohpfad läuft durch den **Funnel-Algorithmus** — der Agent geht saubere Linien, keine Zickzack-Kurswechsel.
+- **Pfad-Cache & Zeitbudget:** Pfade werden agentenweit gecacht und mit `(Startzelle, Zielzelle, Weltversion)` verschlüsselt. Nur bei Änderung an betroffenen Chunks (Block gesetzt/entfernt) oder bei Ablauf werden sie erneuert.
+- **Replan-Policy:** Wenn der Zielpunkt sich um > 2 Blöcke bewegt hat, oder eine Vorbedingung des HTN-Plans verletzt ist, oder nach 1,5 s ohne Fortschritt → Replan. Sonst läuft der Plan einfach weiter.
+- **Kooperatives Routing:** Innerhalb derselben Gruppe laufen alle Anfragen über einen gemeinsamen **Pfad-Server** (Prioritätsqueue). Gleichzeitige Anfragen an dasselbe Ziel teilen sich einen Basispfad und weichen über Streu-Offsets an den Endpunkten ab.
+
+### 10.4 Entscheidungsfindung — Utility statt starrem FSM
+Jede Aktion hat eine **Nutzenkurve**. Beispiele:
+- `flee`: `timidity × threat_level × (1 − dist_norm) × health_factor`
+- `chase`: `aggression × detection × (1 − dist_norm)` (nur wenn `has_line_of_sight` oder `sound_confidence > 0.6`).
+- `dig`: `blocked ∧ block_soft ∧ siege_bonus` — Bonus, wenn der Block der einzige Weg ist.
+- `flank`: `group_size ≥ 3 ∧ dist > 12 ∧ no_los` — höherer Nutzen, wenn der Spieler zuletzt nach vorn geschaut hat.
+- `graze`: `hunger × daylight × no_threat × graze_target_near`
+- `sleep`: `night ∧ low_threat × stamina_low`
+- `seek-shade` (Zombie am Morgen): `sun_exposed × shade_available × proximity(shade)`
+- `regroup` (Tier): `distance_to_herd_centroid × sociability`
+
+Zusätzlich ein **Commitment-Mechanismus**: Sobald eine Aktion gewählt wurde, bleibt sie für eine Mindestdauer aktiv (oder bis Abbruchbedingung). Damit wirkt die KI entschlossen statt sprunghaft.
+
+**Hierarchische Auswahl:** Über der Aktionsebene gibt es **Ziele** (`survive`, `feed`, `follow`, `hunt`, `return-to-herd`, `explore`). Ein Zielwechsel tritt ein, wenn sein Utility das aktuelle Ziel für > 0,5 s übersteigt — verhindert Ziel-Flattern.
+
+### 10.5 HTN-Pläne — sauberes, prüfbares Verhalten
+Beispiel-Pläne:
+- `Hunt_Player` → `FindPlayer` (letzte bekannte Position + Spur) → `CloseToAttackRange` (Pfad + Flank) → `EnsureAttackLine` (Block graben / überklettern / Umweg) → `Attack` (in Schleife bis Abbruch).
+- `Survive_Morning` → `CheckSunExposure` → `FindNearestShade (HPA*)` → `MoveToShade` → `Wait` oder `Retreat`.
+- `Graz_And_Socialize` (Kuh) → `PickGrassTarget` → `WalkAndGraze` → `ReturnToHerd` (wenn Separation zu groß) → `Rest`.
+- `PanicSpread` (Tier) → `AlarmCall` (Sound-Event) → `FleeFromThreat` (Weg zur Herde, erhöhtes Gelände) → `CalmDown` (Timer) → `Regroup`.
+
+Pläne sind **vorbedingungsbehaftet** (z. B. `Attack` verlangt `attack_range ≤ 2`), sodass der HTN-Planer automatisch Reparatur-Unterpläne einfügt, wenn eine Bedingung bricht.
+
+### 10.6 Gruppen-KI (Flocking, Rollen, Kommunikation)
+- **Leichte Boids-Schicht** für Tiere: Separation, Alignment, Cohesion — geglättet über die Lokomotion, nicht über die Utility, damit die Herde optisch ruhig wirkt.
+- **Rollen-Auktion bei Zombies:** Wenn ≥ 3 in Kontakt zum Spieler sind, läuft ein **vereinfachtes Markt-Verfahren** (Zombie bietet auf eine Rolle je nach Distanz + Aggression). Ergebnis: **Flanker, Binder, Rear** — Rollen werden dynamisch neu vergeben, wenn ein Träger stirbt oder Kontakt verliert.
+- **Kommunikation ohne Netzwerk:** Nur In-World-Events — `alarm_call`, `found_player`, `attack_here`, `regroup`. Reichweite pro Reiz. Damit wirkt die Gruppe koordiniert, ohne dass eine zentrale Instanz nötig wäre.
+- **Kollisionsvermeidung in Gruppen:** Ein gemeinsamer **Räumlicher Hash** dient sowohl der Separation als auch als „busy tile"-Marker, der Pfadserver nutzt ihn für die Gruppen-Kostenstrafe.
+
+### 10.7 Lernen und Adaption (pro Agent, mit geteilter Populations-Wahrheit)
+- **Gefahren-Map** (§9) und **Pfad-Cache** (§9) sind agentengebunden, werden aber beim Tod lokal in benachbarte Artgenossen „vererbt" (Gewichte additiv mit Dämpfung).
+- **Spieler-Profil pro Speicherstand:** global mitgespeichert werden statistische Spieler-Eigenschaften — bevorzugte Bauweise (Türme/Höhlen), häufigste Aufenthaltsorte, typische Tagesaktivität, ob der Spieler flieht oder kämpft. Der AI-Director (§10.8) nutzt dieses Profil, um Spawns und Rollenwahl zu gewichten. Nach mehreren Sessions wirkt die Welt spürbar „eingespielt" auf den Spieler.
+- **Anti-Repetition:** Wenn dieselbe Taktik zweimal in Folge erfolgreich gegen den Spieler war, sinkt ihr Utility für 60 s — die KI bleibt unvorhersehbar.
+
+### 10.8 AI-Director (globale Steuerungsebene)
+Eine zentrale Instanz über allen Agenten mit begrenzter, aber wirkungsvoller Macht:
+- **Pacing:** Kontrolliert Gesamt-Anzahl an Zombies, Spawn-Intervalle, Pack-Größe und Nacht-Härte basierend auf Spielerzustand (Gesundheit, Hunger, Tageszeit, wie lange kein Kampf). Keine plötzlichen Sniper-Spawns, aber spürbarer Druckanstieg in ruhigen Phasen.
+- **Zonen-Kontrolle:** Verhindert Spawns in unmittelbarer Spielernähe (unter 20 Blöcken) und in bereits kürzlich bespielten Gebieten; balanciert Spawns über die Sektoren um den Spieler, damit keine Richtung bevorzugt wird.
+- **Ereignis-Regie:** Bei Spieler mit vielen Leben/vollem Hunger → mehr Nachtsichtungen, mehr Pack-Aktionen. Bei Spieler mit niedrigem Hunger → weniger Aggression, damit Erholung möglich bleibt.
+- **Grafik-Kopplung:** Bei voller GPU-Last und Sicht auf viele Agenten senkt der Director die Zombie-Obergrenze **innerhalb des Budgets**, nicht durch Abschalten von Verhalten — die verbleibenden Zombies sind voll smart, nur gibt es kurzzeitig weniger.
+- **Speicherung:** Director-Statistiken werden Teil des Save-Slots (ohne Rohdaten, nur aggregierte Zähler) und fließen in ein **leichtes Spielerprofil** (§10.7).
+
+### 10.9 Debug & Beobachtbarkeit
+- **F3-Overlay**, erweitert um: aktive Agenten, Zombies im Hunt/Siege, Utility-Top-Aktion je Typ, durchschnittliche Tick-Kosten pro Schicht (Perception/Utility/HTN/Path), Pfad-Anfragen/s.
+- **F6-Debug-Ansicht** (nur Dev): Blackboard-Dump des nächstgelegenen Agenten, Overlay der letzten Sound-Nodes, Pfad-Vorschau, Zonen-Karte des Directors.
+- Alle KI-Parameter liegen in **einem einzigen `AI_CONFIG`-Objekt** oben im Code — lesbar, cache-freundlich, ohne Sucharbeit änderbar.
+
+### 10.10 Performance-Budget
+- Harte Obergrenzen aus `AI_CONFIG`: Zombies ≤ 24, Tiere ≤ 24, aktive Pfadberechnungen ≤ 4/Frame, Perception-Raycasts ≤ 64/Frame.
+- Distanz-LOD: Voll-Tick ≤ 32 Blöcke, Halb-Tick 32–64, Minimal-Tick > 64 (nur Positions-Update und Billboard-Animation).
+- Der Pfadserver hat eine **Deadline** (max. 1,5 ms/Frame). Nicht erledigte Anfragen laufen in die nächste Frame-Scheibe; Agenten warten in einer billigen „Holding"-Aktion, kein Stehenbleiben im Auge des Spielers.
+
+## 11. Inventar & Crafting
+- Hotbar (9) + Inventar (3×9), mit E öffnen; Stacks bis 64; Drag & Drop, Rechtsklick = halber Stack / essen bei Nahrung, Shift-Klick = Schnelltransfer.
+- Crafting-Grid 2×2 + Rezept-Panel. Rezepte: 1 Holz → 4 Bretter · 2 Bretter → 4 Stöcke · Stock + Stein → Spitzhacke / Axt / Schwert.
+- Werkzeuge sind Items: Spitzhacke ermöglicht Stein-Drop und schnelleren Abbau, Schwert mehr Schaden gegen Zombies/Tiere.
+- Bretter/Stöcke und Nahrung sind reine Items, **keine** platzierbaren Blöcke (Blockliste bleibt bei neun).
+- **Detailanspruch:** Jedes Inventar-Icon wird als **vorgerendertes 3D-Vorschaubild** des echten Item-Modells mit denselben PBR-Texturen, Eigen-Schatten und Ambiente-Beleuchtung gerendert (kleine Offscreen-Szene pro Item, einmalig gecacht). Werkzeuge zeigen Abnutzungszustand (Kratzer, Kerben) je nach Benutzung. Drag & Drop mit „Geist"-Icon unter dem Cursor und Zellen-Highlight.
+
+## 12. Wetter — **maximal hochwertig und atmosphärisch**
+- Zustandsmaschine mit nahtlosen Übergängen (alle 1–4 min): Sonne, Teilweise bewölkt, Bewölkt, Regen, Gewitter, Schnee, Hagel, Windig. **Übergänge dauern 20–60 s** und werden in jeder sichtbaren Größe weich interpoliert (Wolken, Licht, Nebel, Partikelrate, Wetness, Snow-Cover, Wind, Audio-Filter).
+- Pro Zustand definiert: Wolkendichte/-geschwindigkeit, Niederschlags-Partikel (Regenstreifen / Schneeflocken / Hagelkörner mit Aufprall-Splash), Licht- und Nebelmodifikator, Windvektor (treibt Partikel und Wolken), **Wetness-Zielwert** (nasse Oberflächen) und **Snow-Cover-Zielwert**.
+- **Regen — Detailanspruch:** Volumetrische Regenschleier mit Ferntiefe (drei Schichten: nah/mittel/fern), Wind-abhängige Neigung, Aufprall-Splash-Partikel auf Top-Faces, Rinnsal-Wetness, die von oben nach unten den Boden dunkler färbt, Gischt an Kanten, Blitzlichter spiegeln sich in Pfützen.
+- **Schnee — Detailanspruch:** Drei Flockengrößen (fein/mittel/groß) mit unterschiedlicher Fallgeschwindigkeit und Winddrift, Wirbel-Animation, Akkumulation auf Top-Faces (Snow-Cover), Akkumulationsgeschwindigkeit abhängig von Intensität, langsame Wiederabnahme nach Wetterende, Fußspuren im Schnee.
+- **Hagel — Detailanspruch:** harte, kleine Eiskörner mit hoher Geschwindigkeit, kräftiger Splash, Aufprallgeräusche auf Stein (hart/hell) vs. Gras (dumpf), kurze Eissplitter-Partikel.
+- **Gewitter — Detailanspruch:** Blitze als kurze Ambient-Spikes mit Himmelsaufhellung in **2–3 Frames**, echtem `DirectionalLight`-Flash mit korrekten Schatten, **verzweigte Blitz-Geometrie** (prozedural erzeugter Polygon-Strahl mit Aufhellungs-Aura) im Himmel an zufälligen Positionen; Donner mit entfernungsabhängiger Verzögerung (Blitz zuerst, Donner nach Schallgeschwindigkeit), Intensität und Hall-Fahne an die Entfernung gekoppelt. Regen während Gewitters maximal dicht, Wolken maximal dunkel, God Rays selten sichtbar in Sonnenrichtung.
+- **Wind — Detailanspruch:** Globaler Windvektor mit Böen (Perlin-basierte Modulation), treibt Wolken, Regen, Schnee, Partikel, biegt Gras-Billboards, bewegt Baum-Blätter subtil, wirbelt Staub in der Wüste auf, verändert Audio-Filter (Rauschen mit Windgeschwindigkeit).
+- **Sonnen-/Wetter-Interaktion:** Bei „Teilweise bewölkt" ziehen einzelne Schatten über die Landschaft (Cloud-Shadow-Projektion in den Chunk-Shader — kostenlose 2. Textur-Sample-Variante). Bei Regen und tiefstehender Sonne: Regenbogen-Andeutung am Horizont (subtile Farbverlaufs-Überlagerung im Atmosphären-Shader).
+- Aktuelles Wetter im F3-Overlay. **Wetter-Sound ist Teil des Wetters:** Regenrauschen, Windpfeifen, fernes Donnergrollen, Hagel-Trommeln, Stille vor dem Sturm (Vor-Gewitter-Phase mit Vogelstille).
+
+## 13. Audio (vollständig prozedural via WebAudio — keine Audio-Dateien)
+- AudioContext startet erst nach der ersten Nutzergeste (Browser-Policy), M = globaler Mute.
+- Synthetisierte Sounds für: Block abbauen/platzieren (Tonhöhe variiert je Material), Schritte (Unterschied Gras/Stein/Sand), UI-Klicks, Essen/Kauen, Schaden, Zombie-Knurren, Tierlaute (Schwein, Kuh, Schaf, Huhn — kurze charakteristische Synthese-Pattern), leiser Wind-Ambient-Teppich, Donner bei Gewitter (tiefer Noise-Burst mit Hall-Fahne), Feuer-Prasseln brennender Zombies.
+- Räumliche Dämpfung: Lautstärke sinkt mit Entfernung zur Quelle (inkl. einfacher Stereo-Panning nach Richtung).
+- Master-Lautstärke aus den Einstellungen, persistiert mit dem Save.
+- **Detailanspruch:** Jede Kategorie hat mindestens 3–5 Varianten mit zufälliger Tonhöhe, Hüllkurve und Filter (Anti-Wiederholung). Block-Abbau-Sounds ändern sich über den Abbaufortschritt (erste Schläge dumpf, mittlere „brechend", letzter Schlag mit kurzem Reiß-/Splitter-Akzent). Schritte haben Variation je Untergrund (Gras: weich/raschelnd, Stein: hell/klickend, Sand: dumpf/knirschend, Holz: hohl, nass: leise/schlürfend). Tierlaute sind mehrschichtig (Grundton + Formanten + Atem-Anteil). Fernes Donnergrollen ist tiefpassgefiltert und rollt über 2–4 s aus.
+
+## 14. Persistenz (localStorage)
+- Gespeichert werden: Seed, **nur die Diff der editierten Chunks** (nicht die ganze Welt), Inventar + Hotbar, Spielerposition, Gesundheit, Hunger, Spielmodus, Tageszeit, Wetterzustand, Lautstärke, Einstellungen (inkl. Grafikstufe, Exposure, FOV), sowie aggregierte KI-/Director-Statistiken für das Spielerprofil (§10.7).
+- Autosave alle 60 Sekunden + beim Pausieren + beim Schließen des Inventars; Speichern-Button im Pausemenü mit Kurz-Feedback („Gespeichert ✓").
+- „Weiter spielen" im Hauptmenü lädt den Stand exakt in dem Zustand, in dem er verlassen wurde.
+
+# Akzeptanzkriterien
+1. Datei läuft standalone, keine Console-Errors, keine externen Assets außer Three.js-CDN (+ optional Font).
+2. Welt ist in alle Richtungen endlos begehbar ohne Spür-Ruckler.
+3. Alle 14 Features nachweisbar funktional (prüfbar über F3/F6 und Gameplay). Insbesondere für §8/§9/§10: Tiere bilden sichtbare Herden und fliehen wellenartig; Zombies graben sich durch Wände, bauen sich hoch, bilden Pack-Rollen und legen sich am Morgen in Schatten.
+4. **60 FPS bei Renderdistanz 5 auf Durchschnitts-Hardware in der Stufe „Mittel"**; „Hoch"/„Ultra" dürfen fordernder sein, müssen aber über dynamische Auflösung und Presets jederzeit flüssig spielbar bleiben.
+5. Kein toter Button, keine UI ohne Funktion; jede Einstellung wirkt sofort sichtbar.
+6. Nach Reload und „Weiter spielen" sind Welt-Edits, Inventar und Status exakt wiederhergestellt.
+7. **Grafik-Nachweis:** Alle Blöcke zeigen erkennbare Mikrostruktur (Körnung, Risse, Fasern), reagieren korrekt auf Licht (Normal-Map-Kantenlicht sichtbar), nasser Boden glänzt bei Regen, Blätter leuchten im Gegenlicht, Wolken sind plastisch, die Sonne erzeugt sichtbare Lichtbündel, und Nachtszenen werden von Environment-Light statt von Schwarz getragen.
+8. **KI-Nachweis:** Ein Zombie, der den Spieler kurz gesehen hat, sucht dessen letzte bekannte Position ab. Drei Zombies in Kontakt bilden erkennbar Rollen (einer frontal, einer flankierend). Ein Zombie, der durch eine Wand vom Spieler getrennt ist, gräbt sich hindurch, wenn der Block weich ist. Am Sonnenaufgang laufen Zombies zu Schatten oder brennen. Tiere fliehen in Wellen, kehren zur Herde zurück und meiden Stellen mit früherem Schaden.
+9. **Detail-Nachweis (neu):** Jedes Item (Spitzhacke, Axt, Schwert, Fleisch, Leder, Wolle, Feder, Ei) hat ein eigenes Voxel-Modell mit eigenen prozeduralen Texturen und reagiert im Inventar wie in der Hand korrekt auf Licht, EnvMap und Schatten. Jedes Tier besitzt mindestens 20 Boxen mit artspezifischen Details (Ohren, Augen, Nüstern, Gelenke, Schwanz, spezifische Fell-/Federstruktur) und spielt die Animationszustände Gehen/Fressen/Schlafen/Panik/Atmen/Blinzeln sichtbar ab. Das Wettersystem zeigt pro Zustand klar unterscheidbare Atmosphäre (Regen mit Splash und nassem Boden, Schnee mit Akkumulation und Drift, Hagel mit hartem Aufprall, Gewitter mit sichtbarem Blitz und verzögertem Donner, Wind mit biegsamen Gräsern und driftenden Wolken). Wolken sind selbstschattend und silberrandig, nicht flach.
+
+# Ausgabe
+Komplette HTML-Datei in einem Code-Block. Danach kurz: Testroute (Was soll ich in welcher Reihenfolge ausprobieren?) und bekannte Limitierungen.

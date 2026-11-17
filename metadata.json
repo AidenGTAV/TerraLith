@@ -1,0 +1,6 @@
+{
+  "name": "TerraLith — Voxel PBR & Adaptive AI Sandbox",
+  "description": "Photorealistic procedural PBR voxel sandbox with atmospheric scattering, volumetric clouds, dynamic weather, and multi-layered adaptive creature AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
