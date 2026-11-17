@@ -43,6 +43,7 @@ import {
   SNOW_MAX_LAYERS,
   addItemToInventory,
   applyArmorDamageReduction,
+  canPlaceBlockAt,
   canSprintWithHunger,
   clampWeatherIntensity,
   cloneArmorSlots,
@@ -67,9 +68,7 @@ import {
   getMeleeDamage,
   getMiningDuration,
   getSnowLayerHeight,
-  isCactusSupportedOn,
   isEdibleNow,
-  isSnowLayerSupportedOn,
   pickWeatherIntensity,
   stepBoatPhysics,
   stepDrowningVitals,
@@ -3188,10 +3187,10 @@ export class TerraLithEngine {
       const py = replaceThinSnow ? h.wy : h.wy + h.ny;
       const pz = replaceThinSnow ? h.wz : h.wz + h.nz;
       if (py < 1 || py >= CHUNK_HEIGHT - 1) return;
-      if (def.blockId === BLOCK_IDS.CACTUS && !isCactusSupportedOn(this.world.getBlock(px, py - 1, pz))) {
-        return;
-      }
-      if (def.blockId === BLOCK_IDS.SNOW_LAYER && !isSnowLayerSupportedOn(this.world.getBlock(px, py - 1, pz))) {
+
+      const prevBlock = this.world.getBlock(px, py, pz);
+      const belowBlock = this.world.getBlock(px, py - 1, pz);
+      if (!canPlaceBlockAt(def.blockId, prevBlock, belowBlock, replaceThinSnow)) {
         return;
       }
 
@@ -3217,43 +3216,36 @@ export class TerraLithEngine {
         }
       }
 
-      const prevBlock = this.world.getBlock(px, py, pz);
-      if (
-        prevBlock === BLOCK_IDS.AIR ||
-        !BLOCKS[prevBlock]?.solid ||
-        (replaceThinSnow && prevBlock === BLOCK_IDS.SNOW_LAYER)
-      ) {
-        if (def.blockId === BLOCK_IDS.SNOW_LAYER) {
-          this.world.setSnowLayer(px, py, pz, 1, true, true);
+      if (def.blockId === BLOCK_IDS.SNOW_LAYER) {
+        this.world.setSnowLayer(px, py, pz, 1, true, true);
+      } else {
+        this.world.setBlock(px, py, pz, def.blockId, true, true);
+      }
+      if (def.blockId === BLOCK_IDS.FURNACE) {
+        const dx = this.playerPos.x - (px + 0.5);
+        const dz = this.playerPos.z - (pz + 0.5);
+        let facing: FurnaceFacing = 'S';
+        if (Math.abs(dx) > Math.abs(dz)) {
+          facing = dx >= 0 ? 'E' : 'W';
         } else {
-          this.world.setBlock(px, py, pz, def.blockId, true, true);
+          facing = dz >= 0 ? 'S' : 'N';
         }
-        if (def.blockId === BLOCK_IDS.FURNACE) {
-          const dx = this.playerPos.x - (px + 0.5);
-          const dz = this.playerPos.z - (pz + 0.5);
-          let facing: FurnaceFacing = 'S';
-          if (Math.abs(dx) > Math.abs(dz)) {
-            facing = dx >= 0 ? 'E' : 'W';
-          } else {
-            facing = dz >= 0 ? 'S' : 'N';
-          }
-          const fState = createFurnaceState(facing);
-          this.furnaces.set(`${px},${py},${pz}`, fState);
-          this.world.setBlockMeta(px, py, pz, { facing, lit: false });
-        }
-        this.swingTimer = 0.18;
-        _tmpVecA.set(px + 0.5, py + 0.5, pz + 0.5);
-        this.audio.playBlockHit(bDef.materialClass, 0.5, _tmpVecA);
-        this.aiManager.emitSound(_tmpVecA, 'block_place', 1.0);
-        this.playerProfile.blocksBuilt++;
-        if (py > this.world.getSurfaceY(px, pz) + 3) {
-          this.playerProfile.highBuildingEvents++;
-        }
-        if (this.gameMode === 'survival') {
-          this.slots = consumeItemFromSlot(this.slots, this.hotbarIndex, 1);
-          this.syncHeldItemModel();
-          this.emitInventorySignal();
-        }
+        const fState = createFurnaceState(facing);
+        this.furnaces.set(`${px},${py},${pz}`, fState);
+        this.world.setBlockMeta(px, py, pz, { facing, lit: false });
+      }
+      this.swingTimer = 0.18;
+      _tmpVecA.set(px + 0.5, py + 0.5, pz + 0.5);
+      this.audio.playBlockHit(bDef.materialClass, 0.5, _tmpVecA);
+      this.aiManager.emitSound(_tmpVecA, 'block_place', 1.0);
+      this.playerProfile.blocksBuilt++;
+      if (py > this.world.getSurfaceY(px, pz) + 3) {
+        this.playerProfile.highBuildingEvents++;
+      }
+      if (this.gameMode === 'survival') {
+        this.slots = consumeItemFromSlot(this.slots, this.hotbarIndex, 1);
+        this.syncHeldItemModel();
+        this.emitInventorySignal();
       }
     }
   }

@@ -11,6 +11,8 @@ import {
   RECIPES,
   SMELTING_RECIPES,
   WATER_LEVEL,
+  isLandPlant,
+  isWaterLoggedPlant,
   type ArmorSlot,
   type BlockId,
   type RecipeDef,
@@ -1192,6 +1194,58 @@ export const CACTUS_DAMAGE_COOLDOWN_SEC = 0.55;
 
 export function isCactusSupportedOn(belowBlockId: number): boolean {
   return belowBlockId === BLOCK_IDS.SAND || belowBlockId === BLOCK_IDS.CACTUS;
+}
+
+/** Land plants (flowers and tall grass) only grow/stand on grass blocks or dirt. */
+export function isLandPlantSupportedOn(belowBlockId: number): boolean {
+  return belowBlockId === BLOCK_IDS.GRASS_BLOCK || belowBlockId === BLOCK_IDS.DIRT;
+}
+
+/** Submerged aquatic plants require a solid seabed block (excluding snow layers and cacti). */
+export function isWaterLoggedPlantSupportedOn(belowBlockId: number): boolean {
+  const def = BLOCKS[belowBlockId];
+  return Boolean(
+    def?.solid &&
+      belowBlockId !== BLOCK_IDS.CACTUS &&
+      belowBlockId !== BLOCK_IDS.SNOW_LAYER
+  );
+}
+
+/** Validates block placement rules against the target voxel and supporting block below it. */
+export function canPlaceBlockAt(
+  placeBlockId: BlockId,
+  targetCurrentBlockId: number,
+  belowBlockId: number,
+  replaceThinSnow = false
+): boolean {
+  const blockDef = BLOCKS[placeBlockId];
+  if (!blockDef || !blockDef.placeable) return false;
+
+  const isAirOrThinSnow =
+    targetCurrentBlockId === BLOCK_IDS.AIR ||
+    (replaceThinSnow && targetCurrentBlockId === BLOCK_IDS.SNOW_LAYER);
+
+  if (isLandPlant(placeBlockId)) {
+    return isLandPlantSupportedOn(belowBlockId) && isAirOrThinSnow;
+  }
+
+  if (isWaterLoggedPlant(placeBlockId)) {
+    return isWaterLoggedPlantSupportedOn(belowBlockId) && targetCurrentBlockId === BLOCK_IDS.WATER;
+  }
+
+  if (placeBlockId === BLOCK_IDS.CACTUS) {
+    return isCactusSupportedOn(belowBlockId) && isAirOrThinSnow;
+  }
+
+  if (placeBlockId === BLOCK_IDS.SNOW_LAYER) {
+    return isSnowLayerSupportedOn(belowBlockId) && targetCurrentBlockId === BLOCK_IDS.AIR;
+  }
+
+  return (
+    targetCurrentBlockId === BLOCK_IDS.AIR ||
+    !BLOCKS[targetCurrentBlockId]?.solid ||
+    (replaceThinSnow && targetCurrentBlockId === BLOCK_IDS.SNOW_LAYER)
+  );
 }
 
 export const SNOW_MAX_LAYERS = 8;

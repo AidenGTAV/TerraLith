@@ -13,6 +13,7 @@ import {
   WEATHER_DEFS,
   isFlowerBlock,
   isLandPlant,
+  isWaterLoggedPlant,
 } from './constants';
 import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, fbm2D, worley2D } from './noise';
 import { injectSaveIntoStandaloneHtml } from './exportHtml';
@@ -21,6 +22,7 @@ import {
   applyArmorDamageReduction,
   CACTUS_CONTACT_DAMAGE,
   CACTUS_INSET,
+  canPlaceBlockAt,
   canSprintWithHunger,
   clampWeatherIntensity,
   computeArmorDamageReductionPercent,
@@ -57,8 +59,10 @@ import {
   handleSlotInteraction,
   isCactusSupportedOn,
   isEdibleNow,
+  isLandPlantSupportedOn,
   isSnowLayerSupportedOn,
   isValidFuel,
+  isWaterLoggedPlantSupportedOn,
   MAX_AIR,
   matchCraftingRecipe,
   pickWeatherIntensity,
@@ -1361,6 +1365,84 @@ test('inventory aggregation, craft-grid return, and armor damage reduction perce
   assert.equal(computeArmorDamageReductionPercent(10), 40);
   assert.equal(computeArmorDamageReductionPercent(14), 56);
   assert.equal(computeArmorDamageReductionPercent(20), 68);
+});
+
+test('flowers and land plants cannot be built on flowers, tall grass, air, or invalid surfaces', async () => {
+  const { VoxelWorld } = await import('./world');
+
+  assert.equal(isLandPlantSupportedOn(BLOCK_IDS.GRASS_BLOCK), true);
+  assert.equal(isLandPlantSupportedOn(BLOCK_IDS.DIRT), true);
+  for (const invalidBelow of [
+    BLOCK_IDS.AIR,
+    BLOCK_IDS.WATER,
+    BLOCK_IDS.STONE,
+    BLOCK_IDS.SAND,
+    BLOCK_IDS.GRAVEL,
+    BLOCK_IDS.WOOD,
+    BLOCK_IDS.LEAVES,
+    BLOCK_IDS.TALL_GRASS,
+    BLOCK_IDS.CACTUS,
+    BLOCK_IDS.SNOW_LAYER,
+    BLOCK_IDS.SEAGRASS,
+    BLOCK_IDS.CORAL_RED,
+    ...FLOWER_BLOCK_IDS,
+  ]) {
+    assert.equal(
+      isLandPlantSupportedOn(invalidBelow),
+      false,
+      `Expected block ${invalidBelow} not to support land plants`
+    );
+  }
+
+  // Every flower variety and tall grass can be placed into AIR on grass/dirt, or replacing a single thin snow layer on grass/dirt
+  for (const plantId of [...FLOWER_BLOCK_IDS, BLOCK_IDS.TALL_GRASS]) {
+    assert.equal(canPlaceBlockAt(plantId, BLOCK_IDS.AIR, BLOCK_IDS.GRASS_BLOCK, false), true);
+    assert.equal(canPlaceBlockAt(plantId, BLOCK_IDS.AIR, BLOCK_IDS.DIRT, false), true);
+    assert.equal(canPlaceBlockAt(plantId, BLOCK_IDS.SNOW_LAYER, BLOCK_IDS.GRASS_BLOCK, true), true);
+    assert.equal(canPlaceBlockAt(plantId, BLOCK_IDS.SNOW_LAYER, BLOCK_IDS.STONE, true), false);
+
+    // Never place a flower/plant on top of any flower or tall grass or invalid block
+    for (const targetBelow of [...FLOWER_BLOCK_IDS, BLOCK_IDS.TALL_GRASS, BLOCK_IDS.AIR, BLOCK_IDS.WATER, BLOCK_IDS.STONE, BLOCK_IDS.SNOW_LAYER]) {
+      assert.equal(
+        canPlaceBlockAt(plantId, BLOCK_IDS.AIR, targetBelow, false),
+        false,
+        `Expected plant ${plantId} not to be placeable above ${targetBelow}`
+      );
+    }
+
+    // Never overwrite an existing flower, tall grass, or water block when placing a flower/plant
+    for (const existingTarget of [...FLOWER_BLOCK_IDS, BLOCK_IDS.TALL_GRASS, BLOCK_IDS.WATER, BLOCK_IDS.STONE]) {
+      assert.equal(
+        canPlaceBlockAt(plantId, existingTarget, BLOCK_IDS.GRASS_BLOCK, false),
+        false,
+        `Expected plant ${plantId} not to overwrite ${existingTarget}`
+      );
+    }
+  }
+
+  // Waterlogged plants require water in target cell and solid seabed below
+  assert.equal(isWaterLoggedPlantSupportedOn(BLOCK_IDS.SAND), true);
+  assert.equal(isWaterLoggedPlantSupportedOn(BLOCK_IDS.GRAVEL), true);
+  assert.equal(isWaterLoggedPlantSupportedOn(BLOCK_IDS.ROSE), false);
+  for (const aquaticId of [BLOCK_IDS.SEAGRASS, BLOCK_IDS.CORAL_RED, BLOCK_IDS.CORAL_BLUE, BLOCK_IDS.CORAL_GOLD]) {
+    assert.equal(isWaterLoggedPlant(aquaticId), true);
+    assert.equal(canPlaceBlockAt(aquaticId, BLOCK_IDS.WATER, BLOCK_IDS.SAND, false), true);
+    assert.equal(canPlaceBlockAt(aquaticId, BLOCK_IDS.AIR, BLOCK_IDS.SAND, false), false);
+    assert.equal(canPlaceBlockAt(aquaticId, BLOCK_IDS.WATER, BLOCK_IDS.ROSE, false), false);
+    assert.equal(canPlaceBlockAt(aquaticId, BLOCK_IDS.WATER, BLOCK_IDS.SEAGRASS, false), false);
+  }
+
+  // Replacing supporting block beneath a flower with a non-supporting block clears the flower cleanly
+  const world = new VoxelWorld(424242, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+  const bx = 4;
+  const bz = 4;
+  const groundY = 30;
+  world.setBlock(bx, groundY, bz, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(bx, groundY + 1, bz, BLOCK_IDS.ROSE, true, true);
+  assert.equal(world.getBlock(bx, groundY + 1, bz), BLOCK_IDS.ROSE);
+  world.setBlock(bx, groundY, bz, BLOCK_IDS.STONE, true, false);
+  assert.equal(world.getBlock(bx, groundY + 1, bz), BLOCK_IDS.AIR);
 });
 
 

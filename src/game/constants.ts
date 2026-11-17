@@ -658,6 +658,15 @@ export function isLandPlant(id: number): boolean {
   return id === BLOCK_IDS.TALL_GRASS || FLOWER_BLOCK_SET.has(id);
 }
 
+export function isWaterLoggedPlant(id: number): boolean {
+  return (
+    id === BLOCK_IDS.SEAGRASS ||
+    id === BLOCK_IDS.CORAL_RED ||
+    id === BLOCK_IDS.CORAL_BLUE ||
+    id === BLOCK_IDS.CORAL_GOLD
+  );
+}
+
 // Exact 9 user-facing blocks
 export const PLACEABLE_BLOCK_IDS: BlockId[] = [
   BLOCK_IDS.GRASS_BLOCK,

@@ -12,6 +12,7 @@ import {
   TILE_INDEX,
   WATER_LEVEL,
   isLandPlant,
+  isWaterLoggedPlant,
   type BlockId,
 } from './constants';
 import { clamp, getBiomeBlend, getOceanBlend, getTerrainHeight, hash2D, hash3D, smoothstep } from './noise';
@@ -25,24 +26,19 @@ import {
   getRuinSiteForRegion,
   getSnowLayerHeight,
   isCactusSupportedOn,
+  isLandPlantSupportedOn,
   isSnowLayerSupportedOn,
+  isWaterLoggedPlantSupportedOn,
   stepSnowLayerGrowth,
   stepSnowLayerMelt,
 } from './rules';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
 
+export { isWaterLoggedPlant } from './constants';
+
 const _losDir = new THREE.Vector3();
 const _cornerAOs = [1, 1, 1, 1];
 const WATER_SURFACE_Y = 0.88;
-
-export function isWaterLoggedPlant(id: number): boolean {
-  return (
-    id === BLOCK_IDS.SEAGRASS ||
-    id === BLOCK_IDS.CORAL_RED ||
-    id === BLOCK_IDS.CORAL_BLUE ||
-    id === BLOCK_IDS.CORAL_GOLD
-  );
-}
 
 const PLAINS_FLOWERS: BlockId[] = [
   BLOCK_IDS.DANDELION,
@@ -493,6 +489,11 @@ export class VoxelWorld {
         this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
       } else if (aboveImmediate === BLOCK_IDS.SNOW_LAYER && !isSnowLayerSupportedOn(blockId, 0)) {
         this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+      } else if (isLandPlant(aboveImmediate) && !isLandPlantSupportedOn(blockId)) {
+        this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+      } else if (isWaterLoggedPlant(aboveImmediate) && !isWaterLoggedPlantSupportedOn(blockId)) {
+        const replacement = by + 1 <= WATER_LEVEL ? BLOCK_IDS.WATER : BLOCK_IDS.AIR;
+        this.setBlock(bx, by + 1, bz, replacement, recordDiff, false);
       }
     }
     if (blockId === BLOCK_IDS.AIR) {
