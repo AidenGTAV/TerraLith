@@ -29,7 +29,6 @@ import {
   SPRINT_SPEED,
   WALK_SPEED,
   WATER_LEVEL,
-  WEATHER_DEFS,
   type BlockId,
   type GameMode,
   type GameSettings,
@@ -40,7 +39,6 @@ import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, clamp } f
 import {
   CACTUS_CONTACT_DAMAGE,
   CACTUS_DAMAGE_COOLDOWN_SEC,
-  DEFAULT_WEATHER_INTENSITY,
   MAX_AIR,
   SNOW_MAX_LAYERS,
   addItemToInventory,
@@ -72,7 +70,7 @@ import {
   isCactusSupportedOn,
   isEdibleNow,
   isSnowLayerSupportedOn,
-  scaleWeatherParamsByIntensity,
+  pickWeatherIntensity,
   stepBoatPhysics,
   stepDrowningVitals,
   stepEatingProgress,
@@ -124,10 +122,12 @@ import {
   createFirstPersonArmRig,
   createItemModel,
   createPlayerCharacterRig,
+  PlayerPreviewRenderer,
   renderAllItemIcons,
   updatePlayerArmorVisuals,
   type BoatRig,
   type PlayerCharacterRig,
+  type PlayerPreviewRenderOpts,
 } from './models';
 import { ProceduralAudioEngine } from './audio';
 import {
@@ -344,6 +344,7 @@ export class TerraLithEngine {
   private handArmGroup: THREE.Group;
   private heldItemHolder: THREE.Group;
   private playerRig: PlayerCharacterRig;
+  private playerPreviewRenderer: PlayerPreviewRenderer | null = null;
   private rigHeldItemKey = '';
   private cameraMode: 0 | 1 | 2 = 0; // 0 = 1st person, 1 = 3rd person back, 2 = 3rd person front
   private heldItemKey = '';
@@ -1060,7 +1061,7 @@ export class TerraLithEngine {
     this.resetEatingState();
     this.eatAnimTimer = 0;
     this.eatPostDelay = 0;
-    this.weather.setState('sunny', 0, 0, DEFAULT_WEATHER_INTENSITY);
+    this.weather.setState('sunny', 0, 0, pickWeatherIntensity('sunny'));
     this.playState = 'playing';
     this.heldItemKey = '';
     this.rigHeldItemKey = '';
@@ -1129,9 +1130,13 @@ export class TerraLithEngine {
     this.resetEatingState();
     this.eatAnimTimer = 0;
     this.eatPostDelay = 0;
-    const savedIntensity = clampWeatherIntensity(save.weather?.intensity ?? DEFAULT_WEATHER_INTENSITY);
+    const loadedWeather = save.weather?.current ?? 'sunny';
+    const savedIntensity =
+      save.weather?.intensity !== undefined
+        ? clampWeatherIntensity(save.weather.intensity)
+        : pickWeatherIntensity(loadedWeather);
     this.weather.setState(
-      save.weather?.current ?? 'sunny',
+      loadedWeather,
       save.weather?.wetness ?? 0,
       save.weather?.snowAmount ?? 0,
       savedIntensity
@@ -1277,22 +1282,6 @@ export class TerraLithEngine {
     this.pushTelemetryNow();
   }
 
-  public setWeatherImmediate(weatherId: WeatherId, intensity?: number): void {
-    const targetIntensity = intensity !== undefined ? clampWeatherIntensity(intensity) : this.weather.currentIntensity;
-    const scaled = scaleWeatherParamsByIntensity(WEATHER_DEFS[weatherId], targetIntensity);
-    this.weather.setState(weatherId, scaled.wetnessTarget, scaled.snowTarget, targetIntensity);
-    this.updateSkyAndLights(0);
-    this.pushTelemetryNow();
-  }
-
-  public setWeatherIntensity(intensity: number): void {
-    this.weather.setIntensity(intensity);
-    this.weather.wetness = this.weather.blended.wetnessTarget;
-    this.weather.snowAmount = this.weather.blended.snowTarget;
-    this.updateSkyAndLights(0);
-    this.pushTelemetryNow();
-  }
-
   public setHungerForTest(hunger: number): void {
     this.hunger = clamp(hunger, 0, 20);
     this.pushTelemetryNow();
@@ -1314,6 +1303,20 @@ export class TerraLithEngine {
     updatePlayerArmorVisuals(this.playerRig, this.armor);
     this.emitArmorSignal();
     this.pushTelemetryNow();
+  }
+
+  public renderPlayerPreview(canvas: HTMLCanvasElement, opts: PlayerPreviewRenderOpts): void {
+    if (this.disposed) return;
+    if (!this.playerPreviewRenderer) {
+      this.playerPreviewRenderer = new PlayerPreviewRenderer();
+    }
+    this.playerPreviewRenderer.renderToCanvas(
+      this.renderer,
+      this.atlas,
+      this.scene.environment,
+      canvas,
+      opts
+    );
   }
 
   public getChestSlots(posKey: string): SlotArray | null {
@@ -3915,6 +3918,8 @@ export class TerraLithEngine {
     this.exitPointerLock();
 
     this.clearBoats();
+    this.playerPreviewRenderer?.dispose();
+    this.playerPreviewRenderer = null;
     this.playerRig.root.traverse((o) => {
       if ((o as THREE.Mesh).isMesh) {
         (o as THREE.Mesh).geometry.dispose();

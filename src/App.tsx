@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_SETTINGS,
-  WEATHER_DEFS,
   type GameMode,
   type GameSettings,
   type Language,
-  type WeatherId,
 } from './game/constants';
 import {
   TerraLithEngine,
@@ -15,7 +13,6 @@ import {
 } from './game/engine';
 import { getQualityLabel, getUI } from './game/i18n';
 import {
-  clampWeatherIntensity,
   createInitialArmorSlots,
   createInitialInventory,
   createSlotItem,
@@ -321,15 +318,6 @@ function TerraLithShell() {
       if (Number.isFinite(timeParam)) {
         engine.setTimeOfDay(timeParam);
       }
-      const intensityRaw = params.get('intensity') ?? params.get('weatherIntensity') ?? '';
-      const intensityParam = Number.parseInt(intensityRaw, 10);
-      const validIntensity = Number.isFinite(intensityParam) ? clampWeatherIntensity(intensityParam) : undefined;
-      const weatherParam = params.get('weather');
-      if (weatherParam && weatherParam in WEATHER_DEFS) {
-        engine.setWeatherImmediate(weatherParam as WeatherId, validIntensity);
-      } else if (validIntensity !== undefined) {
-        engine.setWeatherIntensity(validIntensity);
-      }
       const snowParam = Number.parseInt(params.get('snowLayers') ?? '', 10);
       if (Number.isFinite(snowParam) && snowParam >= 1) {
         engine.seedSnowLayers(snowParam);
@@ -569,6 +557,8 @@ function TerraLithShell() {
           mode={telemetry.mode}
           language={lang}
           gridSize={subModal === 'crafting_table' ? 3 : 2}
+          activeHotbarIndex={telemetry.hotbarIndex}
+          onRenderCharacterPreview={(canvas, opts) => engineRef.current?.renderPlayerPreview(canvas, opts)}
           onUpdateSlots={handleUpdateSlots}
           onUpdateArmor={handleUpdateArmor}
           onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
@@ -591,6 +581,7 @@ function TerraLithShell() {
             icons={icons}
             mode={telemetry.mode}
             language={lang}
+            activeHotbarIndex={telemetry.hotbarIndex}
             onUpdateSlots={handleUpdateSlots}
             onUpdateFurnace={(next) => {
               setActiveFurnaceState(next);
@@ -620,6 +611,7 @@ function TerraLithShell() {
             icons={icons}
             mode={telemetry.mode}
             language={lang}
+            activeHotbarIndex={telemetry.hotbarIndex}
             onUpdateChest={(next) => {
               setActiveChestSlots(next);
               engineRef.current?.setChestSlots(activeChestKey, next);
@@ -656,24 +648,6 @@ function TerraLithShell() {
           settings={settings}
           onChange={handleSettingsChange}
           onClose={() => setSubModal('none')}
-          weatherId={playState !== 'title' ? telemetry?.weatherId : undefined}
-          weatherIntensity={playState !== 'title' ? telemetry?.weatherIntensity : undefined}
-          onChangeWeather={
-            playState !== 'title'
-              ? (id, intensity) => {
-                  engineRef.current?.setWeatherImmediate(id, intensity);
-                  persistCurrentGame();
-                }
-              : undefined
-          }
-          onChangeWeatherIntensity={
-            playState !== 'title'
-              ? (intensity) => {
-                  engineRef.current?.setWeatherIntensity(intensity);
-                  persistCurrentGame();
-                }
-              : undefined
-          }
         />
       )}
 

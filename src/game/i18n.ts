@@ -103,8 +103,6 @@ export interface UIStrings {
   dayLengthLabel: string;
   exposureLabel: string;
   volumeLabel: string;
-  weatherSetting: string;
-  weatherIntensityLabel: string;
   weatherStagePrefix: string;
   eatingLabel: string;
   postProcessing: string;
@@ -135,17 +133,33 @@ export interface UIStrings {
   crafting3x3: string;
   armorEquipTitle: string;
   defensePoints: string;
+  damageReductionShort: string;
   slotHelmet: string;
   slotChest: string;
   slotLegs: string;
   slotBoots: string;
   recipesTitle: string;
+  recipesShortTitle: string;
   allFilter: string;
+  recipeSearchPlaceholder: string;
+  catalogSearchPlaceholder: string;
+  craftableOnly: string;
+  noRecipesFound: string;
+  noCatalogItemsFound: string;
+  patternPreviewTitle: string;
+  shapelessRecipeLabel: string;
+  quickCraftHint: string;
+  clearCraftGrid: string;
+  dragToRotate: string;
+  backpackTitle: string;
   creativeCatalog: string;
   clickToTake: string;
   shiftClickArmor: string;
   outputLabel: string;
   recipeReqTable: string;
+  hintTake: string;
+  hintSplit: string;
+  hintQuick: string;
 
   // Furnace Modal
   furnaceTitle: string;
@@ -249,8 +263,6 @@ const DE_STRINGS: UIStrings = {
   dayLengthLabel: 'Tageslänge (Sekunden)',
   exposureLabel: 'Belichtung (Exposure)',
   volumeLabel: 'Gesamtlautstärke',
-  weatherSetting: 'Wetter',
-  weatherIntensityLabel: 'Wetter-Intensität (1–10)',
   weatherStagePrefix: 'Stufe',
   eatingLabel: 'Essen…',
   postProcessing: 'Post-Processing (Bloom, LUT, Strahlen)',
@@ -277,19 +289,35 @@ const DE_STRINGS: UIStrings = {
   inventoryTitle: 'Inventar & Herstellung',
   crafting2x2: 'Crafting (2×2)',
   crafting3x3: 'Werkbank (3×3)',
-  armorEquipTitle: 'Ausrüstung & Charakter',
+  armorEquipTitle: 'Charakter & Rüstung',
   defensePoints: 'Schutz',
+  damageReductionShort: 'Dämpfung',
   slotHelmet: 'Helm',
   slotChest: 'Brust',
   slotLegs: 'Beine',
   slotBoots: 'Stiefel',
   recipesTitle: 'Rezepte (Klick = Sofort herstellen)',
+  recipesShortTitle: 'Rezeptbuch',
   allFilter: 'Alle',
+  recipeSearchPlaceholder: 'Rezept suchen…',
+  catalogSearchPlaceholder: 'Item oder Block suchen…',
+  craftableOnly: 'Herstellbar',
+  noRecipesFound: 'Keine passenden Rezepte gefunden.',
+  noCatalogItemsFound: 'Keine passenden Items gefunden.',
+  patternPreviewTitle: 'Muster im Feld',
+  shapelessRecipeLabel: 'Beliebige Anordnung',
+  quickCraftHint: 'Klick = Sofort herstellen',
+  clearCraftGrid: 'Leeren',
+  dragToRotate: 'Ziehen zum Drehen',
+  backpackTitle: 'Rucksack',
   creativeCatalog: 'Kreativ-Katalog (Klick zum Aufnehmen)',
   clickToTake: 'Klicken zum Aufnehmen · Rechtsklick für Einzelstück',
   shiftClickArmor: 'Shift-Klick legt Rüstung an/ab',
   outputLabel: 'Ergebnis',
   recipeReqTable: 'Werkbank nötig',
+  hintTake: 'Nehmen / Legen',
+  hintSplit: 'Halbieren / 1×',
+  hintQuick: 'Schnell-Transfer',
 
   furnaceTitle: 'Schmelz- & Bratofen',
   furnaceLit: 'Feuer brennt aktiv',
@@ -391,8 +419,6 @@ const EN_STRINGS: UIStrings = {
   dayLengthLabel: 'Day Length (Seconds)',
   exposureLabel: 'Exposure',
   volumeLabel: 'Master Volume',
-  weatherSetting: 'Weather',
-  weatherIntensityLabel: 'Weather Intensity (1–10)',
   weatherStagePrefix: 'Lv.',
   eatingLabel: 'Eating…',
   postProcessing: 'Post-Processing (Bloom, LUT, Rays)',
@@ -419,19 +445,35 @@ const EN_STRINGS: UIStrings = {
   inventoryTitle: 'Inventory & Crafting',
   crafting2x2: 'Crafting (2×2)',
   crafting3x3: 'Crafting Table (3×3)',
-  armorEquipTitle: 'Equipment & Character',
+  armorEquipTitle: 'Character & Equipment',
   defensePoints: 'Armor',
+  damageReductionShort: 'Mitigation',
   slotHelmet: 'Helmet',
   slotChest: 'Chest',
   slotLegs: 'Legs',
   slotBoots: 'Boots',
   recipesTitle: 'Recipes (Click = Quick Craft)',
+  recipesShortTitle: 'Recipe Book',
   allFilter: 'All',
+  recipeSearchPlaceholder: 'Search recipes…',
+  catalogSearchPlaceholder: 'Search items or blocks…',
+  craftableOnly: 'Craftable',
+  noRecipesFound: 'No matching recipes found.',
+  noCatalogItemsFound: 'No matching items found.',
+  patternPreviewTitle: 'Grid Pattern',
+  shapelessRecipeLabel: 'Shapeless recipe',
+  quickCraftHint: 'Click = Quick Craft',
+  clearCraftGrid: 'Clear',
+  dragToRotate: 'Drag to rotate',
+  backpackTitle: 'Backpack',
   creativeCatalog: 'Creative Catalog (Click to Grab)',
   clickToTake: 'Click to take · Right-click for one',
   shiftClickArmor: 'Shift-click equips/unequips armor',
   outputLabel: 'Output',
   recipeReqTable: 'Needs Table',
+  hintTake: 'Take / Place',
+  hintSplit: 'Split / Place 1',
+  hintQuick: 'Quick Move',
 
   furnaceTitle: 'Smelting Furnace',
   furnaceLit: 'Fire burning actively',

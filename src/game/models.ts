@@ -2375,6 +2375,184 @@ export function updatePlayerArmorVisuals(
   }
 }
 
+export interface PlayerPreviewRenderOpts {
+  armor: {
+    helmet: { itemId: string } | null;
+    chestplate: { itemId: string } | null;
+    leggings: { itemId: string } | null;
+    boots: { itemId: string } | null;
+  };
+  heldItemId: string | null;
+  yawRad: number;
+  pitchRad: number;
+  animTimeSec: number;
+}
+
+/**
+ * Offscreen 3D preview renderer reusing the main WebGLRenderer and shared PBR materials
+ * so the inventory character card matches in-game armor and held items with zero second WebGL context.
+ */
+export class PlayerPreviewRenderer {
+  private readonly width = 192;
+  private readonly height = 264;
+  private readonly rt: THREE.WebGLRenderTarget;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly rig: PlayerCharacterRig;
+  private readonly pixelBuf: Uint8Array;
+  private readonly scratchCanvas: HTMLCanvasElement;
+  private readonly scratchCtx: CanvasRenderingContext2D;
+  private readonly imgData: ImageData;
+  private currentHeldItemKey = '__uninit__';
+
+  constructor() {
+    this.rt = new THREE.WebGLRenderTarget(this.width, this.height, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+    });
+    this.rt.texture.colorSpace = THREE.SRGBColorSpace;
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(28, this.width / this.height, 0.1, 20);
+    this.camera.position.set(0, 1.0, 5.05);
+    this.camera.lookAt(0, 0.78, 0);
+
+    // 3-point studio lighting: warm key, sky/ground fill, cool cyan rim
+    const keyLight = new THREE.DirectionalLight(0xfff4e2, 2.3);
+    keyLight.position.set(2.2, 3.6, 3.2);
+    const rimLight = new THREE.DirectionalLight(0x7dd3fc, 1.15);
+    rimLight.position.set(-2.6, 2.4, -2.5);
+    const fillLight = new THREE.HemisphereLight(0xbbe0ff, 0x5c4b37, 1.15);
+    this.scene.add(keyLight, rimLight, fillLight);
+
+    this.rig = createPlayerCharacterRig();
+    this.scene.add(this.rig.root);
+
+    this.pixelBuf = new Uint8Array(this.width * this.height * 4);
+    this.scratchCanvas = document.createElement('canvas');
+    this.scratchCanvas.width = this.width;
+    this.scratchCanvas.height = this.height;
+    this.scratchCtx = this.scratchCanvas.getContext('2d')!;
+    this.imgData = this.scratchCtx.createImageData(this.width, this.height);
+  }
+
+  private syncHeldItem(heldItemId: string | null, atlas: PBRAtlasSet): void {
+    const key = heldItemId ?? '__empty__';
+    if (key === this.currentHeldItemKey) return;
+    this.currentHeldItemKey = key;
+
+    const anchor = this.rig.heldItemAnchor;
+    while (anchor.children.length > 0) {
+      const child = anchor.children[0];
+      anchor.remove(child);
+      child.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          (obj as THREE.Mesh).geometry.dispose();
+        }
+      });
+    }
+
+    if (heldItemId && ITEMS[heldItemId]) {
+      const model = createItemModel(heldItemId, atlas);
+      const def = ITEMS[heldItemId];
+      if (def.category === 'tool') {
+        model.scale.setScalar(0.92);
+        model.rotation.set(-Math.PI * 0.44, 0, 0);
+        model.position.set(0, -0.04, -0.14);
+      } else {
+        model.scale.setScalar(0.68);
+        model.rotation.set(-0.4, 0.35, 0);
+        model.position.set(0, -0.02, -0.09);
+      }
+      anchor.add(model);
+    }
+  }
+
+  public renderToCanvas(
+    renderer: THREE.WebGLRenderer,
+    atlas: PBRAtlasSet,
+    envMap: THREE.Texture | null,
+    targetCanvas: HTMLCanvasElement,
+    opts: PlayerPreviewRenderOpts
+  ): void {
+    if (this.scene.environment !== envMap) {
+      this.scene.environment = envMap;
+    }
+
+    updatePlayerArmorVisuals(this.rig, opts.armor);
+    this.syncHeldItem(opts.heldItemId, atlas);
+
+    // Character faces local -Z; rotate PI so it faces +Z toward preview camera
+    const t = opts.animTimeSec;
+    this.rig.root.rotation.set(0, Math.PI + opts.yawRad, 0);
+    this.rig.bodyPivot.position.y = Math.sin(t * 2.1) * 0.012;
+    this.rig.headPivot.rotation.set(
+      clamp(opts.pitchRad, -0.35, 0.35) + Math.sin(t * 1.4) * 0.02,
+      Math.sin(t * 0.9) * 0.06,
+      0
+    );
+    this.rig.leftArm.rotation.set(Math.sin(t * 1.8) * 0.05, 0, 0.06);
+    this.rig.rightArm.rotation.set(
+      (opts.heldItemId ? -0.22 : 0) - Math.sin(t * 1.8) * 0.05,
+      0,
+      -0.06
+    );
+    this.rig.leftLeg.rotation.set(0, 0, 0);
+    this.rig.rightLeg.rotation.set(0, 0, 0);
+
+    const prevTarget = renderer.getRenderTarget();
+    const prevClearAlpha = renderer.getClearAlpha();
+    const prevClearColor = new THREE.Color();
+    renderer.getClearColor(prevClearColor);
+
+    renderer.setClearColor(0x000000, 0);
+    renderer.setRenderTarget(this.rt);
+    renderer.clear(true, true, true);
+    renderer.render(this.scene, this.camera);
+    renderer.readRenderTargetPixels(this.rt, 0, 0, this.width, this.height, this.pixelBuf);
+
+    renderer.setRenderTarget(prevTarget);
+    renderer.setClearColor(prevClearColor, prevClearAlpha);
+
+    // Flip Y from WebGL bottom-up readPixels
+    const w = this.width;
+    const h = this.height;
+    const src = this.pixelBuf;
+    const dst = this.imgData.data;
+    for (let y = 0; y < h; y++) {
+      const rowSrc = (h - 1 - y) * w * 4;
+      const rowDst = y * w * 4;
+      for (let x = 0; x < w * 4; x += 4) {
+        dst[rowDst + x] = src[rowSrc + x];
+        dst[rowDst + x + 1] = src[rowSrc + x + 1];
+        dst[rowDst + x + 2] = src[rowSrc + x + 2];
+        dst[rowDst + x + 3] = src[rowSrc + x + 3];
+      }
+    }
+    this.scratchCtx.putImageData(this.imgData, 0, 0);
+
+    if (targetCanvas.width !== w || targetCanvas.height !== h) {
+      targetCanvas.width = w;
+      targetCanvas.height = h;
+    }
+    const targetCtx = targetCanvas.getContext('2d');
+    if (targetCtx) {
+      targetCtx.clearRect(0, 0, w, h);
+      targetCtx.drawImage(this.scratchCanvas, 0, 0);
+    }
+  }
+
+  public dispose(): void {
+    this.rig.root.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        (obj as THREE.Mesh).geometry.dispose();
+      }
+    });
+    this.rt.dispose();
+  }
+}
+
 // ============================================================================
 // SEA TURTLE & EGG CLUTCH VOXEL PBR MODELS
 // ============================================================================

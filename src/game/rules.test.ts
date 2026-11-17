@@ -23,9 +23,11 @@ import {
   CACTUS_INSET,
   canSprintWithHunger,
   clampWeatherIntensity,
+  computeArmorDamageReductionPercent,
   computeArmorDefense,
   computeDayNightAtmosphere,
   computeSunDirection,
+  countInventoryItems,
   craftFromGrid,
   createBoatPhysicsState,
   createFurnaceState,
@@ -60,6 +62,7 @@ import {
   MAX_AIR,
   matchCraftingRecipe,
   pickWeatherIntensity,
+  returnGridItemsToInventory,
   scaleWeatherParamsByIntensity,
   SNOW_MAX_LAYERS,
   SNOW_NATURAL_MAX_LAYERS,
@@ -820,6 +823,12 @@ test('i18n provides complete German and English translations for UI, items, bloc
   assert.equal(getRecipeName('craft_leaf_helmet', 'en'), 'Leaf Helmet');
   assert.equal(getWeatherLabel('thunderstorm', 'en'), 'Thunderstorm');
   assert.equal(getBiomeLabel('Ozean', 'en'), 'Ocean');
+  assert.equal(de.weatherStagePrefix, 'Stufe');
+  assert.equal(en.weatherStagePrefix, 'Lv.');
+  assert.equal('weatherSetting' in de, false);
+  assert.equal('weatherSetting' in en, false);
+  assert.equal('weatherIntensityLabel' in de, false);
+  assert.equal('weatherIntensityLabel' in en, false);
 });
 
 test('day-night atmosphere transitions smoothly across golden hour, twilight, and night with zero abrupt steps', () => {
@@ -1252,11 +1261,17 @@ test('weather intensity levels 1..10 scale monotonically from weakest (1) to str
     }
   }
 
-  for (const wId of ['sunny', 'thunderstorm', 'snow'] as const) {
-    for (let i = 0; i < 10; i++) {
-      const p = pickWeatherIntensity(wId, () => i / 10);
-      assert.ok(p >= 1 && p <= 10);
+  for (const wId of Object.keys(WEATHER_DEFS) as Array<keyof typeof WEATHER_DEFS>) {
+    const picked = new Set<number>();
+    for (let i = 0; i < 20; i++) {
+      const p = pickWeatherIntensity(wId, () => i / 20);
+      assert.ok(Number.isInteger(p) && p >= 1 && p <= 10, `Invalid intensity ${p} for ${wId}`);
+      if (wId === 'thunderstorm') assert.ok(p >= 6 && p <= 10);
+      else if (wId === 'sunny' || wId === 'partly_cloudy') assert.ok(p >= 1 && p <= 8);
+      else assert.ok(p >= 2 && p <= 10);
+      picked.add(p);
     }
+    assert.ok(picked.size > 1, `pickWeatherIntensity must vary randomly for ${wId}`);
   }
 });
 
@@ -1310,6 +1325,42 @@ test('snow accumulates and melts both on tree canopies and on terrain beneath tr
   assert.equal(world.getBlock(cx, groundY + 1, bz), BLOCK_IDS.SNOW_LAYER);
   assert.equal(world.getSnowLayers(cx, groundY + 1, bz), 3);
   assert.equal(world.getSnowLayers(cx, groundY + 5, bz), 2);
+});
+
+test('inventory aggregation, craft-grid return, and armor damage reduction percent helpers work reliably', () => {
+  let inv = createInitialInventory();
+  inv[0] = { itemId: 'planks', count: 5 };
+  inv[12] = { itemId: 'planks', count: 3 };
+  inv[13] = { itemId: 'sticks', count: 2 };
+  const counts = countInventoryItems(inv);
+  assert.equal(counts.planks, 8);
+  assert.equal(counts.sticks, 2);
+
+  // Returning craft grid items restores stackable counts and leaves grid empty when space exists
+  const grid = [
+    { itemId: 'planks', count: 2 },
+    null,
+    { itemId: 'sticks', count: 4 },
+    null,
+  ];
+  const returned = returnGridItemsToInventory(inv, grid);
+  assert.equal(returned.returnedAny, true);
+  assert.deepEqual(returned.grid, [null, null, null, null]);
+  assert.equal(countInventoryItems(returned.slots).planks, 10);
+  assert.equal(countInventoryItems(returned.slots).sticks, 6);
+
+  // When inventory is full of non-stackables, unreturnable grid items remain safely in grid
+  const fullInv = createInitialInventory().map(() => ({ itemId: 'wooden_pickaxe', count: 1, durability: 60 }));
+  const blocked = returnGridItemsToInventory(fullInv, [{ itemId: 'stone', count: 3 }, null]);
+  assert.equal(blocked.returnedAny, false);
+  assert.equal(blocked.grid[0]?.count, 3);
+
+  // Damage reduction percentage matches applyArmorDamageReduction formula (4% per point, capped at 68%)
+  assert.equal(computeArmorDamageReductionPercent(0), 0);
+  assert.equal(computeArmorDamageReductionPercent(5), 20);
+  assert.equal(computeArmorDamageReductionPercent(10), 40);
+  assert.equal(computeArmorDamageReductionPercent(14), 56);
+  assert.equal(computeArmorDamageReductionPercent(20), 68);
 });
 
 

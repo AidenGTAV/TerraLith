@@ -9,7 +9,6 @@ import { fbm2D } from './noise';
 import { type ParticleSystem } from './particles';
 import {
   clampWeatherIntensity,
-  DEFAULT_WEATHER_INTENSITY,
   getWeatherIntensityFactor,
   pickWeatherIntensity,
   scaleWeatherParamsByIntensity,
@@ -93,9 +92,9 @@ interface ImpactRipple {
 export class WeatherSystem {
   public currentId: WeatherId = 'sunny';
   public nextId: WeatherId = 'partly_cloudy';
-  public currentIntensity = DEFAULT_WEATHER_INTENSITY;
-  public nextIntensity = DEFAULT_WEATHER_INTENSITY;
-  public intensityLevel = DEFAULT_WEATHER_INTENSITY;
+  public currentIntensity: number;
+  public nextIntensity: number;
+  public intensityLevel: number;
   public transitionProgress = 0;
   public transitionDuration = 30;
   public stateHoldTimer = 85;
@@ -104,7 +103,7 @@ export class WeatherSystem {
   public windVec = new THREE.Vector2(0.8, 0.25);
   public lightningFlash = 0;
 
-  public blended: WeatherParams = scaleWeatherParamsByIntensity(WEATHER_DEFS.sunny, DEFAULT_WEATHER_INTENSITY);
+  public blended: WeatherParams;
 
   private rainStreakTex: THREE.CanvasTexture;
   private snowflakeTex: THREE.CanvasTexture;
@@ -138,6 +137,12 @@ export class WeatherSystem {
   private snowMeltTimer = 0;
 
   constructor(scene: THREE.Scene) {
+    const initialIntensity = pickWeatherIntensity(this.currentId);
+    this.currentIntensity = initialIntensity;
+    this.nextIntensity = initialIntensity;
+    this.intensityLevel = initialIntensity;
+    this.blended = scaleWeatherParamsByIntensity(WEATHER_DEFS[this.currentId], initialIntensity);
+
     this.rainStreakTex = generateRainStreakTexture();
     this.snowflakeTex = generateSnowflakeTexture();
 
@@ -414,35 +419,21 @@ export class WeatherSystem {
   public setState(id: WeatherId, wetness?: number, snowAmount?: number, intensity?: number): void {
     this.currentId = id;
     this.nextId = id;
-    if (intensity !== undefined) {
-      const clamped = clampWeatherIntensity(intensity);
-      this.currentIntensity = clamped;
-      this.nextIntensity = clamped;
-      this.intensityLevel = clamped;
-    } else {
-      this.nextIntensity = this.currentIntensity;
-      this.intensityLevel = this.currentIntensity;
-    }
+    const resolvedIntensity = intensity !== undefined ? clampWeatherIntensity(intensity) : pickWeatherIntensity(id);
+    this.currentIntensity = resolvedIntensity;
+    this.nextIntensity = resolvedIntensity;
+    this.intensityLevel = resolvedIntensity;
     this.transitionProgress = 0;
-    this.blended = scaleWeatherParamsByIntensity(WEATHER_DEFS[id], this.currentIntensity);
+    this.blended = scaleWeatherParamsByIntensity(WEATHER_DEFS[id], resolvedIntensity);
     if (wetness !== undefined) this.wetness = wetness;
     if (snowAmount !== undefined) this.snowAmount = snowAmount;
   }
 
-  public setIntensity(intensity: number): void {
-    const clamped = clampWeatherIntensity(intensity);
-    this.currentIntensity = clamped;
-    this.nextIntensity = clamped;
-    this.intensityLevel = clamped;
-    this.blended = scaleWeatherParamsByIntensity(WEATHER_DEFS[this.currentId], clamped);
-  }
-
-  public triggerNextWeather(forcedId?: WeatherId, forcedIntensity?: number): void {
+  public triggerNextWeather(): void {
     const ids: WeatherId[] = ['sunny', 'partly_cloudy', 'cloudy', 'rain', 'thunderstorm', 'snow', 'hail', 'windy'];
-    const pick = forcedId ?? ids[Math.floor(Math.random() * ids.length)];
-    const pickInt =
-      forcedIntensity !== undefined ? clampWeatherIntensity(forcedIntensity) : pickWeatherIntensity(pick);
-    if (pick === this.currentId && pickInt === this.currentIntensity && !forcedId && forcedIntensity === undefined) {
+    const pick = ids[Math.floor(Math.random() * ids.length)];
+    const pickInt = pickWeatherIntensity(pick);
+    if (pick === this.currentId && pickInt === this.currentIntensity) {
       return;
     }
     this.nextId = pick;

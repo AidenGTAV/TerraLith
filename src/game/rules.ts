@@ -359,6 +359,42 @@ export function craftFromGrid(
   };
 }
 
+/** Aggregates total item counts per itemId across all inventory slots. */
+export function countInventoryItems(slots: SlotArray): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const s of slots) {
+    if (s && s.count > 0) {
+      counts[s.itemId] = (counts[s.itemId] ?? 0) + s.count;
+    }
+  }
+  return counts;
+}
+
+/** Returns all items from a crafting grid back into inventory, keeping unreturned remainders in-grid. */
+export function returnGridItemsToInventory(
+  slots: SlotArray,
+  grid: (InventorySlot | null)[]
+): { slots: SlotArray; grid: (InventorySlot | null)[]; returnedAny: boolean } {
+  let nextSlots = cloneSlots(slots);
+  let returnedAny = false;
+  const nextGrid = grid.map((cell) => {
+    if (!cell || cell.count <= 0) return null;
+    const added = addItemToInventory(
+      nextSlots,
+      cell.itemId,
+      cell.count,
+      cell.durability,
+      cell.treasureTarget
+    );
+    if (added.remaining < cell.count) {
+      returnedAny = true;
+      nextSlots = added.slots;
+    }
+    return added.remaining > 0 ? { ...cell, count: added.remaining } : null;
+  });
+  return { slots: nextSlots, grid: nextGrid, returnedAny };
+}
+
 export function canCraftQuickRecipe(slots: SlotArray, recipe: RecipeDef): boolean {
   if (!recipe.ingredients) return false;
   for (const [itemId, req] of Object.entries(recipe.ingredients)) {
@@ -836,6 +872,11 @@ export function computeArmorDefense(armor: ArmorSlots): number {
     }
   }
   return Math.max(0, Math.min(20, total));
+}
+
+export function computeArmorDamageReductionPercent(defensePoints: number): number {
+  const clampedDef = Math.max(0, Math.min(20, defensePoints));
+  return Math.round(Math.min(0.68, clampedDef * 0.04) * 100);
 }
 
 export function applyArmorDamageReduction(rawDamage: number, defensePoints: number): number {
