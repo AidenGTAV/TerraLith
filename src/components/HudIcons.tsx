@@ -59,6 +59,66 @@ export const HungerIcon: React.FC<{ state: 'full' | 'half' | 'empty' }> = ({ sta
   </svg>
 );
 
+export const AirBubbleIcon: React.FC<{ state: 'full' | 'popping' | 'empty' }> = ({ state }) => (
+  <svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true" className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
+    {state === 'empty' && (
+      <circle
+        cx="9"
+        cy="9"
+        r="6.2"
+        fill="rgba(12, 74, 110, 0.25)"
+        stroke="rgba(125, 211, 252, 0.28)"
+        strokeWidth="1.1"
+        strokeDasharray="2.2 2"
+      />
+    )}
+    {state === 'popping' && (
+      <>
+        <circle cx="9" cy="9" r="6.4" fill="rgba(56, 189, 248, 0.28)" stroke="#7dd3fc" strokeWidth="1.2" strokeDasharray="3.2 2.2" />
+        <path d="M5.5 6.2C6.4 5.2 7.6 4.7 9 4.7" stroke="#e0f2fe" strokeWidth="1.2" strokeLinecap="round" fill="none" />
+      </>
+    )}
+    {state === 'full' && (
+      <>
+        <circle cx="9" cy="9" r="6.6" fill="rgba(14, 165, 233, 0.42)" stroke="#38bdf8" strokeWidth="1.25" />
+        <circle cx="9" cy="9" r="5.3" fill="rgba(125, 211, 252, 0.28)" />
+        <path d="M5.4 6.6C6.1 5.2 7.4 4.5 9 4.5" stroke="#f0f9ff" strokeWidth="1.4" strokeLinecap="round" fill="none" />
+        <circle cx="11.8" cy="11.6" r="1.1" fill="#bae6fd" opacity="0.7" />
+      </>
+    )}
+  </svg>
+);
+
+export const ArmorIcon: React.FC<{ state: 'full' | 'half' | 'empty' }> = ({ state }) => (
+  <svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true" className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
+    <path
+      d="M9 1.6L15.4 4V8.8C15.4 12.6 12.6 15.6 9 16.6C5.4 15.6 2.6 12.6 2.6 8.8V4L9 1.6Z"
+      fill="#1e242e"
+      stroke="#0b0e14"
+      strokeWidth="1.2"
+    />
+    {state === 'full' && (
+      <>
+        <path
+          d="M9 2.6L14.2 4.6V8.8C14.2 11.9 11.9 14.4 9 15.3C6.1 14.4 3.8 11.9 3.8 8.8V4.6L9 2.6Z"
+          fill="#94a3b8"
+        />
+        <path d="M9 2.6L14.2 4.6V8.8C14.2 11.9 11.9 14.4 9 15.3V2.6Z" fill="#64748b" />
+        <path d="M5.2 5.4L8.3 4.2" stroke="#e2e8f0" strokeWidth="1.2" strokeLinecap="round" />
+      </>
+    )}
+    {state === 'half' && (
+      <>
+        <path
+          d="M9 2.6V15.3C6.1 14.4 3.8 11.9 3.8 8.8V4.6L9 2.6Z"
+          fill="#94a3b8"
+        />
+        <path d="M5.2 5.4L8.3 4.2" stroke="#e2e8f0" strokeWidth="1.2" strokeLinecap="round" />
+      </>
+    )}
+  </svg>
+);
+
 export const TerraLithEmblem: React.FC = () => (
   <svg width="68" height="68" viewBox="0 0 68 68" aria-hidden="true" className="drop-shadow-[0_10px_24px_rgba(0,0,0,0.65)]">
     <defs>

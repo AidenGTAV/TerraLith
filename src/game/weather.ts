@@ -3,7 +3,7 @@
 // ============================================================================
 
 import * as THREE from 'three';
-import { WEATHER_DEFS, type WeatherId, type WeatherParams } from './constants';
+import { WATER_LEVEL, WEATHER_DEFS, type WeatherId, type WeatherParams } from './constants';
 import { fbm2D } from './noise';
 import { type ParticleSystem } from './particles';
 import { type VoxelWorld } from './world';
@@ -145,9 +145,11 @@ export class WeatherSystem {
     const pInt = this.blended.precipIntensity;
     if (pType === 'none' || pInt < 0.02) {
       this.precipMesh.visible = false;
+      this.precipMesh.count = 0;
     } else {
       this.precipMesh.visible = true;
       const activeCount = Math.floor(PRECIP_COUNT * Math.min(1, pInt));
+      this.precipMesh.count = activeCount;
       const pMat = this.precipMesh.material as THREE.MeshBasicMaterial;
       if (pType === 'snow') {
         pMat.color.setHex(0xf8fafc);
@@ -164,14 +166,7 @@ export class WeatherSystem {
       const windTiltZ = this.windVec.y * (pType === 'snow' ? 0.22 : 0.085);
       const fallSpeedBase = pType === 'snow' ? 2.6 : pType === 'hail' ? 25.0 : 20.5;
 
-      for (let i = 0; i < PRECIP_COUNT; i++) {
-        if (i >= activeCount) {
-          _dummy.position.set(0, -999, 0);
-          _dummy.scale.set(0, 0, 0);
-          _dummy.updateMatrix();
-          this.precipMesh.setMatrixAt(i, _dummy.matrix);
-          continue;
-        }
+      for (let i = 0; i < activeCount; i++) {
         const p = this.precipData[i];
         const radius = p.depthLayer === 0 ? 11 : p.depthLayer === 1 ? 23 : 39;
         const speedMul = p.depthLayer === 0 ? 1.05 : p.depthLayer === 1 ? 0.9 : 0.78;
@@ -194,12 +189,13 @@ export class WeatherSystem {
         if (p.z - playerPos.z < -radius) p.z += radius * 2;
 
         const groundY = world.getSurfaceY(p.x, p.z);
-        if (p.y < groundY || p.y < playerPos.y - 12 || p.y > playerPos.y + 25) {
-          if (p.y < groundY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 18) {
-            if (pType === 'rain' && Math.random() < 0.34) {
+        const splashSurfaceY = groundY <= WATER_LEVEL ? WATER_LEVEL + 0.88 : groundY;
+        if (p.y < splashSurfaceY || p.y < playerPos.y - 12 || p.y > playerPos.y + 25) {
+          if (p.y < splashSurfaceY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 18) {
+            if (pType === 'rain' && Math.random() < (groundY <= WATER_LEVEL ? 0.55 : 0.34)) {
               particles.spawn(
                 p.x,
-                groundY + 0.06,
+                splashSurfaceY + 0.06,
                 p.z,
                 (Math.random() - 0.5) * 1.5,
                 1.6 + Math.random() * 0.8,
@@ -212,7 +208,7 @@ export class WeatherSystem {
             } else if (pType === 'hail' && Math.random() < 0.5) {
               particles.spawn(
                 p.x,
-                groundY + 0.06,
+                splashSurfaceY + 0.06,
                 p.z,
                 (Math.random() - 0.5) * 2.8,
                 2.8 + Math.random() * 1.0,
@@ -248,7 +244,9 @@ export class WeatherSystem {
         _dummy.updateMatrix();
         this.precipMesh.setMatrixAt(i, _dummy.matrix);
       }
-      this.precipMesh.instanceMatrix.needsUpdate = true;
+      if (activeCount > 0) {
+        this.precipMesh.instanceMatrix.needsUpdate = true;
+      }
     }
 
     // 4b. Atmospheric Wind Motes / Leaves & Low Valley Mist Puffs
@@ -260,7 +258,7 @@ export class WeatherSystem {
       if ((this.blended.id === 'windy' || windMag > 1.8) && Math.random() < 0.75) {
         const ax = playerPos.x + (Math.random() - 0.5) * 24 - this.windVec.x * 2.0;
         const az = playerPos.z + (Math.random() - 0.5) * 24 - this.windVec.y * 2.0;
-        const ay = world.getSurfaceY(ax, az) + 0.5 + Math.random() * 5.0;
+        const ay = Math.max(world.getSurfaceY(ax, az), WATER_LEVEL + 0.88) + 0.5 + Math.random() * 5.0;
         const col = Math.random() < 0.65 ? _leafColorA : _leafColorB;
         particles.spawn(
           ax,
@@ -279,7 +277,7 @@ export class WeatherSystem {
       if ((pType === 'rain' || pType === 'snow') && pInt > 0.35 && Math.random() < 0.45) {
         const mx = playerPos.x + (Math.random() - 0.5) * 26;
         const mz = playerPos.z + (Math.random() - 0.5) * 26;
-        const my = world.getSurfaceY(mx, mz) + 0.25;
+        const my = Math.max(world.getSurfaceY(mx, mz), WATER_LEVEL + 0.88) + 0.25;
         particles.spawn(
           mx,
           my,

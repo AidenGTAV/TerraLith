@@ -9,11 +9,29 @@ import {
   BLOCKS,
   CHUNK_HEIGHT,
   CHUNK_SIZE,
-  TILE_INDEX,
+  WATER_LEVEL,
   type BlockId,
 } from './constants';
-import { clamp, getBiomeBlend, getTerrainHeight, hash2D, hash3D, smoothstep } from './noise';
+import { clamp, getBiomeBlend, getOceanBlend, getTerrainHeight, hash2D, hash3D, smoothstep } from './noise';
+import {
+  SUNKEN_RUIN_REGION_SIZE,
+  getBuriedTreasureSiteForRuin,
+  getRuinSiteForRegion,
+} from './rules';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
+
+const _losDir = new THREE.Vector3();
+const _cornerAOs = [1, 1, 1, 1];
+const WATER_SURFACE_Y = 0.88;
+
+export function isWaterLoggedPlant(id: number): boolean {
+  return (
+    id === BLOCK_IDS.SEAGRASS ||
+    id === BLOCK_IDS.CORAL_RED ||
+    id === BLOCK_IDS.CORAL_BLUE ||
+    id === BLOCK_IDS.CORAL_GOLD
+  );
+}
 
 export interface Chunk {
   cx: number;
@@ -23,6 +41,7 @@ export interface Chunk {
   skyTop: Uint8Array; // Highest opaque block Y per (x,z) column
   opaqueMesh: THREE.Mesh | null;
   cutoutMesh: THREE.Mesh | null;
+  waterMesh: THREE.Mesh | null;
   dirty: boolean;
   generated: boolean;
   version: number;
@@ -194,12 +213,20 @@ export class VoxelWorld {
   public grazedAt = new Map<string, number>(); // "wx,wy,wz" -> simTime when grazed
   public playerPlacedBlocks = new Set<string>(); // tracks player-built blocks for Zombie siege/path logic
   public blockMeta = new Map<string, { facing?: 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
+  public generatedChests = new Map<string, { kind: 'ruin' | 'buried'; ruinX?: number; ruinZ?: number }>();
+  public newlyGeneratedChests: Array<{
+    key: string;
+    kind: 'ruin' | 'buried';
+    ruinX?: number;
+    ruinZ?: number;
+  }> = [];
   public worldVersion = 1;
 
   public sceneGroup = new THREE.Group();
   private atlas: PBRAtlasSet;
   private opaqueMat: THREE.Material;
   private cutoutMat: THREE.Material;
+  private waterMat: THREE.Material;
   private genQueue: Array<{ cx: number; cz: number }> = [];
   private queuedSet = new Set<string>();
   private fallingQueue: Array<[number, number, number]> = [];
@@ -214,18 +241,26 @@ export class VoxelWorld {
     seed: number,
     atlas: PBRAtlasSet,
     opaqueMat: THREE.Material,
-    cutoutMat: THREE.Material
+    cutoutMat: THREE.Material,
+    waterMat: THREE.Material
   ) {
     this.seed = seed;
     this.atlas = atlas;
     this.opaqueMat = opaqueMat;
     this.cutoutMat = cutoutMat;
+    this.waterMat = waterMat;
   }
 
-  public setMaterials(atlas: PBRAtlasSet, opaqueMat: THREE.Material, cutoutMat: THREE.Material): void {
+  public setMaterials(
+    atlas: PBRAtlasSet,
+    opaqueMat: THREE.Material,
+    cutoutMat: THREE.Material,
+    waterMat?: THREE.Material
+  ): void {
     this.atlas = atlas;
     this.opaqueMat = opaqueMat;
     this.cutoutMat = cutoutMat;
+    if (waterMat) this.waterMat = waterMat;
     for (const geo of this.fallingGeos.values()) geo.dispose();
     this.fallingGeos.clear();
     for (const fb of this.fallingBlocks) {
@@ -235,6 +270,7 @@ export class VoxelWorld {
     for (const chunk of this.chunks.values()) {
       if (chunk.opaqueMesh) chunk.opaqueMesh.material = opaqueMat;
       if (chunk.cutoutMesh) chunk.cutoutMesh.material = cutoutMat;
+      if (chunk.waterMesh && waterMat) chunk.waterMesh.material = waterMat;
       chunk.dirty = true;
     }
   }
@@ -281,13 +317,18 @@ export class VoxelWorld {
 
   public isSolid(wx: number, wy: number, wz: number): boolean {
     const id = this.getBlock(wx, wy, wz);
-    if (id === BLOCK_IDS.AIR) return false;
+    if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
     return BLOCKS[id]?.solid ?? false;
+  }
+
+  public isWater(wx: number, wy: number, wz: number): boolean {
+    const id = this.getBlock(wx, wy, wz);
+    return id === BLOCK_IDS.WATER || isWaterLoggedPlant(id);
   }
 
   public isOpaque(wx: number, wy: number, wz: number): boolean {
     const id = this.getBlock(wx, wy, wz);
-    if (id === BLOCK_IDS.AIR) return false;
+    if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
     return !(BLOCKS[id]?.transparent ?? true);
   }
 
@@ -347,9 +388,10 @@ export class VoxelWorld {
         const above = this.getBlock(bx, yy, bz);
         if (BLOCKS[above]?.gravity) {
           this.enqueueFalling(bx, yy, bz);
-        } else if (above === BLOCK_IDS.TALL_GRASS || above === BLOCK_IDS.ROSE) {
-          // Break unsupported plants
-          this.setBlock(bx, yy, bz, BLOCK_IDS.AIR, recordDiff, false);
+        } else if (above === BLOCK_IDS.TALL_GRASS || above === BLOCK_IDS.ROSE || isWaterLoggedPlant(above)) {
+          // Break unsupported plants (restoring water if submerged)
+          const replacement = yy <= WATER_LEVEL && isWaterLoggedPlant(above) ? BLOCK_IDS.WATER : BLOCK_IDS.AIR;
+          this.setBlock(bx, yy, bz, replacement, recordDiff, false);
         } else if (above !== BLOCK_IDS.AIR) {
           break;
         }
@@ -447,6 +489,7 @@ export class VoxelWorld {
         const wx = baseWx + lx;
         const h = getTerrainHeight(wx, wz, this.seed);
         const biome = getBiomeBlend(wx, wz, this.seed);
+        const oceanBlend = getOceanBlend(wx, wz, this.seed);
         const surfaceNoise = hash2D(wx, wz, this.seed + 911);
 
         blocks[localIndex(lx, 0, lz)] = BLOCK_IDS.BEDROCK;
@@ -458,11 +501,46 @@ export class VoxelWorld {
 
         const isDesertSurface = biome > 0.62 || (biome > 0.35 && surfaceNoise < (biome - 0.35) * 3.5);
         for (let y = Math.max(1, h - 3); y < h; y++) {
-          blocks[localIndex(lx, y, lz)] = isDesertSurface ? BLOCK_IDS.SAND : BLOCK_IDS.DIRT;
+          blocks[localIndex(lx, y, lz)] = isDesertSurface || oceanBlend > 0.32 ? BLOCK_IDS.SAND : BLOCK_IDS.DIRT;
         }
 
-        // Top layer
-        if (isDesertSurface) {
+        // Top layer & underwater riverbed / ocean seafloor
+        if (h < WATER_LEVEL) {
+          // Lakebed/Seafloor: sand in shallows, rounded gravel pockets in deeper beds
+          const deepBed = h <= WATER_LEVEL - 3 && hash2D(wx >> 1, wz >> 1, this.seed + 1597) > 0.45;
+          blocks[localIndex(lx, h, lz)] = deepBed ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
+          if (h >= 2) {
+            blocks[localIndex(lx, h - 1, lz)] = BLOCK_IDS.SAND;
+          }
+          for (let wy = h + 1; wy <= WATER_LEVEL; wy++) {
+            blocks[localIndex(lx, wy, lz)] = BLOCK_IDS.WATER;
+          }
+          // Underwater Seagrass & Coral Reefs (at least 1 full water block above so top surface stays seamless)
+          if (h <= WATER_LEVEL - 2) {
+            const distSpawnLake = Math.hypot(wx - 21, wz - 15);
+            const reefCluster = hash2D(wx >> 2, wz >> 2, this.seed + 2411);
+            const floraRoll = hash2D(wx, wz, this.seed + 2473);
+            const coralRoll = hash2D(wx, wz, this.seed + 2503);
+            const inCoralZone =
+              distSpawnLake < 11.5 ||
+              reefCluster > 0.64 ||
+              (oceanBlend > 0.45 && reefCluster > 0.40);
+
+            const coralChance = oceanBlend > 0.45 ? 0.24 : 0.19;
+            const grassChance = distSpawnLake < 12 ? 0.52 : oceanBlend > 0.45 ? 0.48 : 0.34;
+            if (inCoralZone && floraRoll < coralChance) {
+              const coralId =
+                coralRoll < 0.36
+                  ? BLOCK_IDS.CORAL_RED
+                  : coralRoll < 0.70
+                  ? BLOCK_IDS.CORAL_BLUE
+                  : BLOCK_IDS.CORAL_GOLD;
+              blocks[localIndex(lx, h + 1, lz)] = coralId;
+            } else if (floraRoll < grassChance) {
+              blocks[localIndex(lx, h + 1, lz)] = BLOCK_IDS.SEAGRASS;
+            }
+          }
+        } else if (isDesertSurface) {
           blocks[localIndex(lx, h, lz)] = BLOCK_IDS.SAND;
           // Smooth weathered stone outcrops in desert (clustered, never 1x1 needles)
           if (biome > 0.75 && Math.hypot(wx, wz) > 36) {
@@ -471,12 +549,20 @@ export class VoxelWorld {
               blocks[localIndex(lx, h + 1, lz)] = surfaceNoise > 0.7 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
             }
           }
+        } else if (h === WATER_LEVEL || (oceanBlend > 0.18 && h <= WATER_LEVEL + 3)) {
+          // Sandy/pebbly shoreline & coastal beach
+          blocks[localIndex(lx, h, lz)] = surfaceNoise > 0.80 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
         } else {
-          const gravelPatch = hash2D(wx >> 2, wz >> 2, this.seed + 1777) > 0.91 && surfaceNoise > 0.35;
-          blocks[localIndex(lx, h, lz)] = gravelPatch ? BLOCK_IDS.GRAVEL : BLOCK_IDS.GRASS_BLOCK;
+          const shoreSand = h === WATER_LEVEL + 1 && surfaceNoise > 0.56;
+          const gravelPatch = !shoreSand && hash2D(wx >> 2, wz >> 2, this.seed + 1777) > 0.91 && surfaceNoise > 0.35;
+          blocks[localIndex(lx, h, lz)] = shoreSand
+            ? BLOCK_IDS.SAND
+            : gravelPatch
+            ? BLOCK_IDS.GRAVEL
+            : BLOCK_IDS.GRASS_BLOCK;
 
-          // Tall grass & wild roses in Plains & transition zone
-          if (!gravelPatch && Math.hypot(wx, wz) > 3.5) {
+          // Tall grass & wild roses in Plains & transition zone (above shoreline)
+          if (!shoreSand && !gravelPatch && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
             const vegRoll = hash2D(wx, wz, this.seed + 1889);
             const density = 1.0 - smoothstep(0.35, 0.7, biome);
             if (vegRoll < 0.015 * density) {
@@ -503,10 +589,11 @@ export class VoxelWorld {
         if (wx !== targetX || wz !== targetZ) continue;
 
         const biome = getBiomeBlend(wx, wz, this.seed);
-        if (biome > 0.52) continue;
+        if (biome > 0.52 || getOceanBlend(wx, wz, this.seed) > 0.22) continue;
         if (hash2D(wx, wz, this.seed + 3121) > 0.62) continue;
 
         const groundY = getTerrainHeight(wx, wz, this.seed);
+        if (groundY <= WATER_LEVEL + 1) continue; // Never grow trees underwater or on wet sandbar
         const trunkH = 4 + Math.floor(hash2D(wx, wz, this.seed + 3137) * 3); // 4..6
         const leanX = hash2D(wx, wz, this.seed + 3163) > 0.75 ? 1 : 0;
 
@@ -548,6 +635,121 @@ export class VoxelWorld {
       }
     }
 
+    // Rare Sunken Ocean Ruins & Paired Buried Coastal Treasure Chests
+    const minRx = Math.floor((baseWx - 160) / SUNKEN_RUIN_REGION_SIZE);
+    const maxRx = Math.floor((baseWx + CHUNK_SIZE + 160) / SUNKEN_RUIN_REGION_SIZE);
+    const minRz = Math.floor((baseWz - 160) / SUNKEN_RUIN_REGION_SIZE);
+    const maxRz = Math.floor((baseWz + CHUNK_SIZE + 160) / SUNKEN_RUIN_REGION_SIZE);
+
+    const placeChunkBlock = (wx: number, wy: number, wz: number, bid: BlockId): void => {
+      if (wy < 1 || wy >= CHUNK_HEIGHT) return;
+      const lx = wx - baseWx;
+      const lz = wz - baseWz;
+      if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
+        blocks[localIndex(lx, wy, lz)] = bid;
+      }
+    };
+
+    for (let rz = minRz; rz <= maxRz; rz++) {
+      for (let rx = minRx; rx <= maxRx; rx++) {
+        const ruin = getRuinSiteForRegion(rx, rz, this.seed);
+        if (!ruin) continue;
+
+        // 1. Sunken Ruin masonry overlapping this chunk
+        if (
+          ruin.x + 3 >= baseWx &&
+          ruin.x - 3 < baseWx + CHUNK_SIZE &&
+          ruin.z + 3 >= baseWz &&
+          ruin.z - 3 < baseWz + CHUNK_SIZE
+        ) {
+          const fy = ruin.floorY;
+          for (let dz = -2; dz <= 2; dz++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const bx = ruin.x + dx;
+              const bz = ruin.z + dz;
+              // Stone foundation anchored into seabed
+              for (let y = Math.max(1, fy - 2); y <= fy; y++) {
+                const isAltarCenter = dx === 0 && dz === 0 && y === fy;
+                placeChunkBlock(bx, y, bz, isAltarCenter ? BLOCK_IDS.RUIN_LANTERN : BLOCK_IDS.RUIN_BRICK);
+              }
+              // Clear aquatic plants above platform & keep underwater water intact
+              for (let y = fy + 1; y <= Math.min(WATER_LEVEL, fy + 5); y++) {
+                if (bx >= baseWx && bx < baseWx + CHUNK_SIZE && bz >= baseWz && bz < baseWz + CHUNK_SIZE) {
+                  const lx = bx - baseWx;
+                  const lz = bz - baseWz;
+                  const cur = blocks[localIndex(lx, y, lz)];
+                  if (isWaterLoggedPlant(cur) || cur === BLOCK_IDS.AIR) {
+                    blocks[localIndex(lx, y, lz)] = BLOCK_IDS.WATER;
+                  }
+                }
+              }
+            }
+          }
+
+          // 4 weathered corner pillars + top archway beam & glowing sea lanterns
+          const corners: [number, number, number][] = [
+            [-2, -2, 3],
+            [2, -2, 3],
+            [-2, 2, 2],
+            [2, 2, 3],
+          ];
+          for (const [cdx, cdz, ch] of corners) {
+            const bx = ruin.x + cdx;
+            const bz = ruin.z + cdz;
+            for (let dy = 1; dy <= ch; dy++) {
+              const block = dy === ch && cdx === -2 && cdz === -2 ? BLOCK_IDS.RUIN_LANTERN : BLOCK_IDS.RUIN_BRICK;
+              placeChunkBlock(bx, fy + dy, bz, block);
+            }
+          }
+          // Partial stone arch & second beacon lantern across north pillars
+          placeChunkBlock(ruin.x - 1, fy + 3, ruin.z - 2, BLOCK_IDS.RUIN_BRICK);
+          placeChunkBlock(ruin.x, fy + 4, ruin.z - 2, BLOCK_IDS.RUIN_LANTERN);
+          placeChunkBlock(ruin.x + 1, fy + 3, ruin.z - 2, BLOCK_IDS.RUIN_BRICK);
+
+          // Sunken Ruin Treasure Chest (contains Treasure Map!)
+          if (
+            ruin.chestX >= baseWx &&
+            ruin.chestX < baseWx + CHUNK_SIZE &&
+            ruin.chestZ >= baseWz &&
+            ruin.chestZ < baseWz + CHUNK_SIZE
+          ) {
+            placeChunkBlock(ruin.chestX, ruin.chestY, ruin.chestZ, BLOCK_IDS.TREASURE_CHEST);
+            const cKey = `${ruin.chestX},${ruin.chestY},${ruin.chestZ}`;
+            if (!this.generatedChests.has(cKey)) {
+              const info = { kind: 'ruin' as const, ruinX: ruin.x, ruinZ: ruin.z };
+              this.generatedChests.set(cKey, info);
+              this.newlyGeneratedChests.push({ key: cKey, ...info });
+            }
+          }
+        }
+
+        // 2. Paired Buried Coastal Treasure Chest (must be dug up 2 blocks deep)
+        const treasure = getBuriedTreasureSiteForRuin(ruin.x, ruin.z, this.seed);
+        if (
+          treasure.x >= baseWx &&
+          treasure.x < baseWx + CHUNK_SIZE &&
+          treasure.z >= baseWz &&
+          treasure.z < baseWz + CHUNK_SIZE
+        ) {
+          placeChunkBlock(treasure.x, treasure.y, treasure.z, BLOCK_IDS.TREASURE_CHEST);
+          // Conceal chest smoothly under sand/gravel layers so digging is required
+          for (let y = treasure.y + 1; y < treasure.surfaceY; y++) {
+            placeChunkBlock(treasure.x, y, treasure.z, BLOCK_IDS.SAND);
+          }
+          placeChunkBlock(treasure.x, treasure.surfaceY, treasure.z, BLOCK_IDS.GRAVEL);
+          // Remove any tall grass / rose right on the exact treasure tile so sand/gravel lies clean
+          placeChunkBlock(treasure.x, treasure.surfaceY + 1, treasure.z, BLOCK_IDS.AIR);
+
+          const tKey = `${treasure.x},${treasure.y},${treasure.z}`;
+          if (!this.generatedChests.has(tKey)) {
+            const info = { kind: 'buried' as const };
+            this.generatedChests.set(tKey, info);
+            this.newlyGeneratedChests.push({ key: tKey, ...info });
+          }
+        }
+      }
+    }
+
     // Apply persisted block diffs
     const dMap = this.diffs.get(key);
     if (dMap) {
@@ -564,6 +766,7 @@ export class VoxelWorld {
       skyTop,
       opaqueMesh: null,
       cutoutMesh: null,
+      waterMesh: null,
       dirty: true,
       generated: true,
       version: 1,
@@ -587,13 +790,16 @@ export class VoxelWorld {
   public ensureAreaSync(centerX: number, centerZ: number, radiusChunks: number): void {
     const ccx = Math.floor(centerX / CHUNK_SIZE);
     const ccz = Math.floor(centerZ / CHUNK_SIZE);
+    const areaChunks: Chunk[] = [];
     for (let dz = -radiusChunks; dz <= radiusChunks; dz++) {
       for (let dx = -radiusChunks; dx <= radiusChunks; dx++) {
         if (dx * dx + dz * dz <= radiusChunks * radiusChunks + 1) {
-          const c = this.generateChunkData(ccx + dx, ccz + dz);
-          if (c.dirty) this.meshChunk(c);
+          areaChunks.push(this.generateChunkData(ccx + dx, ccz + dz));
         }
       }
+    }
+    for (const c of areaChunks) {
+      if (c.dirty) this.meshChunk(c);
     }
   }
 
@@ -643,8 +849,9 @@ export class VoxelWorld {
       }
     }
 
-    // 4. Mesh dirty chunks (nearest first) within 4ms total frame budget
-    if (performance.now() - t0 < 4.0) {
+    // 4. Mesh dirty chunks (nearest first, up to 3 chunks) within 4ms total frame budget
+    let meshedCount = 0;
+    while (meshedCount < 3 && performance.now() - t0 < 4.0) {
       let bestChunk: Chunk | null = null;
       let bestDist = Infinity;
       for (const c of this.chunks.values()) {
@@ -655,9 +862,9 @@ export class VoxelWorld {
           bestChunk = c;
         }
       }
-      if (bestChunk) {
-        this.meshChunk(bestChunk);
-      }
+      if (!bestChunk) break;
+      this.meshChunk(bestChunk);
+      meshedCount++;
     }
 
     // 5. Step smooth falling Sand/Gravel entities
@@ -812,7 +1019,7 @@ export class VoxelWorld {
   private canFallThrough(bx: number, by: number, bz: number): boolean {
     if (by <= 0) return false;
     const id = this.getBlock(bx, by, bz);
-    return id === BLOCK_IDS.AIR || id === BLOCK_IDS.TALL_GRASS || id === BLOCK_IDS.ROSE;
+    return id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER || id === BLOCK_IDS.TALL_GRASS || id === BLOCK_IDS.ROSE || isWaterLoggedPlant(id);
   }
 
   private stepEnvironmentTicks(px: number, pz: number): void {
@@ -920,8 +1127,78 @@ export class VoxelWorld {
     const cUvRect: number[] = [];
     const cIdx: number[] = [];
 
+    const wPos: number[] = [];
+    const wNorm: number[] = [];
+    const wUv: number[] = [];
+    const wDepth: number[] = [];
+    const wFoam: number[] = [];
+    const wWaveMask: number[] = [];
+    const wIdx: number[] = [];
+
     const baseWx = chunk.cx * CHUNK_SIZE;
     const baseWz = chunk.cz * CHUNK_SIZE;
+
+    // Pre-cache cardinal neighbor chunks for fast cross-border lookups without Map/string churn
+    const nE = this.chunks.get(chunkKey(chunk.cx + 1, chunk.cz));
+    const nW = this.chunks.get(chunkKey(chunk.cx - 1, chunk.cz));
+    const nS = this.chunks.get(chunkKey(chunk.cx, chunk.cz + 1));
+    const nN = this.chunks.get(chunkKey(chunk.cx, chunk.cz - 1));
+
+    const getFast = (lx: number, ly: number, lz: number): BlockId => {
+      if (ly < 0) return BLOCK_IDS.BEDROCK;
+      if (ly >= CHUNK_HEIGHT) return BLOCK_IDS.AIR;
+      if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
+        return chunk.blocks[localIndex(lx, ly, lz)] as BlockId;
+      }
+      if (lx >= CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
+        if (!nE || !nE.generated) return BLOCK_IDS.AIR;
+        return nE.blocks[localIndex(lx - CHUNK_SIZE, ly, lz)] as BlockId;
+      }
+      if (lx < 0 && lz >= 0 && lz < CHUNK_SIZE) {
+        if (!nW || !nW.generated) return BLOCK_IDS.AIR;
+        return nW.blocks[localIndex(lx + CHUNK_SIZE, ly, lz)] as BlockId;
+      }
+      if (lz >= CHUNK_SIZE && lx >= 0 && lx < CHUNK_SIZE) {
+        if (!nS || !nS.generated) return BLOCK_IDS.AIR;
+        return nS.blocks[localIndex(lx, ly, lz - CHUNK_SIZE)] as BlockId;
+      }
+      if (lz < 0 && lx >= 0 && lx < CHUNK_SIZE) {
+        if (!nN || !nN.generated) return BLOCK_IDS.AIR;
+        return nN.blocks[localIndex(lx, ly, lz + CHUNK_SIZE)] as BlockId;
+      }
+      return this.getBlock(baseWx + lx, ly, baseWz + lz);
+    };
+
+    const isOpaqueFast = (lx: number, ly: number, lz: number): boolean => {
+      const id = getFast(lx, ly, lz);
+      if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
+      return !(BLOCKS[id]?.transparent ?? true);
+    };
+
+    const isSolidFast = (lx: number, ly: number, lz: number): boolean => {
+      const id = getFast(lx, ly, lz);
+      if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
+      return BLOCKS[id]?.solid ?? false;
+    };
+
+    const isSkyFast = (lx: number, ly: number, lz: number): boolean => {
+      if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
+        return ly > chunk.skyTop[lz * CHUNK_SIZE + lx];
+      }
+      if (lx >= CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE && nE?.generated) {
+        return ly > nE.skyTop[lz * CHUNK_SIZE + (lx - CHUNK_SIZE)];
+      }
+      if (lx < 0 && lz >= 0 && lz < CHUNK_SIZE && nW?.generated) {
+        return ly > nW.skyTop[lz * CHUNK_SIZE + (lx + CHUNK_SIZE)];
+      }
+      if (lz >= CHUNK_SIZE && lx >= 0 && lx < CHUNK_SIZE && nS?.generated) {
+        return ly > nS.skyTop[(lz - CHUNK_SIZE) * CHUNK_SIZE + lx];
+      }
+      if (lz < 0 && lx >= 0 && lx < CHUNK_SIZE && nN?.generated) {
+        return ly > nN.skyTop[(lz + CHUNK_SIZE) * CHUNK_SIZE + lx];
+      }
+      return this.isSkyExposed(baseWx + lx, ly, baseWz + lz);
+    };
 
     for (let ly = 0; ly < CHUNK_HEIGHT; ly++) {
       for (let lz = 0; lz < CHUNK_SIZE; lz++) {
@@ -929,23 +1206,103 @@ export class VoxelWorld {
         for (let lx = 0; lx < CHUNK_SIZE; lx++) {
           const bid = chunk.blocks[localIndex(lx, ly, lz)] as BlockId;
           if (bid === BLOCK_IDS.AIR) continue;
-          const def = BLOCKS[bid];
-          if (!def) continue;
           const wx = baseWx + lx;
 
-          // Cross-Billboard plants (Tall Grass & Rose)
+          // Dedicated Water Mesh Generation
+          if (bid === BLOCK_IDS.WATER) {
+            const aboveId = getFast(lx, ly + 1, lz);
+            const hasWaterAbove = aboveId === BLOCK_IDS.WATER || isWaterLoggedPlant(aboveId);
+            const topY = hasWaterAbove ? 1.0 : WATER_SURFACE_Y;
+
+            // Compute water column depth downward for Beer-Lambert color absorption
+            let depth = 1;
+            for (let dy = 1; dy <= 7; dy++) {
+              const belowId = getFast(lx, ly - dy, lz);
+              if (belowId === BLOCK_IDS.WATER || isWaterLoggedPlant(belowId)) depth++;
+              else break;
+            }
+
+            // Check horizontal neighbors for shoreline foam
+            const touchN = isSolidFast(lx, ly, lz - 1);
+            const touchS = isSolidFast(lx, ly, lz + 1);
+            const touchE = isSolidFast(lx + 1, ly, lz);
+            const touchW = isSolidFast(lx - 1, ly, lz);
+
+            for (const face of FACE_DIRS) {
+              const nlx = lx + face.dir[0];
+              const nly = ly + face.dir[1];
+              const nlz = lz + face.dir[2];
+
+              if (face.faceKind === 'side') {
+                const neighborUnloaded =
+                  (nlx >= CHUNK_SIZE && (!nE || !nE.generated)) ||
+                  (nlx < 0 && (!nW || !nW.generated)) ||
+                  (nlz >= CHUNK_SIZE && (!nS || !nS.generated)) ||
+                  (nlz < 0 && (!nN || !nN.generated));
+                if (neighborUnloaded) continue;
+              }
+
+              const neighborId = getFast(nlx, nly, nlz);
+
+              // Cull internal water-to-water / waterlogged-plant faces and faces buried against opaque solids
+              if (neighborId === BLOCK_IDS.WATER || isWaterLoggedPlant(neighborId)) continue;
+              const neighborDef = BLOCKS[neighborId];
+              if (neighborId !== BLOCK_IDS.AIR && neighborDef && !neighborDef.transparent) continue;
+
+              const vStart = wPos.length / 3;
+              for (let ci = 0; ci < 4; ci++) {
+                const c = face.corners[ci];
+                const fuv = face.uvs[ci];
+                const cy = c[1] > 0.5 ? topY : 0.0;
+                wPos.push(lx + c[0], ly + cy, lz + c[2]);
+                wNorm.push(face.dir[0], face.dir[1], face.dir[2]);
+                wUv.push(fuv[0], fuv[1]);
+                wDepth.push(depth);
+
+                // Shoreline foam & wave-lock on top surface vertices touching land
+                let foamVal = 0.0;
+                let waveMask = 0.0;
+                if (face.faceKind === 'top' && !hasWaterAbove) {
+                  const ox = c[0] === 0 ? -1 : 1;
+                  const oz = c[2] === 0 ? -1 : 1;
+                  const cornerTouchesSolid =
+                    (c[0] === 0 ? touchW : touchE) ||
+                    (c[2] === 0 ? touchN : touchS) ||
+                    isSolidFast(lx + ox, ly, lz + oz) ||
+                    isSolidFast(lx + ox, ly + 1, lz) ||
+                    isSolidFast(lx, ly + 1, lz + oz);
+                  foamVal = cornerTouchesSolid ? 1.0 : depth <= 1 ? 0.28 : 0.0;
+                  waveMask = cornerTouchesSolid ? 0.0 : 1.0;
+                } else if (face.faceKind === 'side' && c[1] > 0.5 && !hasWaterAbove) {
+                  foamVal = 0.25;
+                }
+                wFoam.push(foamVal);
+                wWaveMask.push(waveMask);
+              }
+              wIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+            }
+            continue;
+          }
+
+          const def = BLOCKS[bid];
+          if (!def) continue;
+
+          // Cross-Billboard plants (Tall Grass, Rose, Seagrass, Corals)
           if (def.crossBillboard) {
             const tile = def.tileTop;
             const rect = getTileUVRect(tile, this.atlas);
             const rw = rect.u1 - rect.u0;
             const rh = rect.v1 - rect.v0;
-            const skyExposed = this.isSkyExposed(wx, ly, wz) ? 1.0 : 0.45;
+            const isSubmerged = isWaterLoggedPlant(bid);
+            const skyExposed = isSkyFast(lx, ly, lz) ? 1.0 : 0.45;
             const tint: [number, number, number] = def.tintTop
               ? this.sampleGrassTint(wx, wz, ly)
               : [1.0, 1.0, 1.0];
 
             const jx = (hash2D(wx, wz, 51) - 0.5) * 0.24;
             const jz = (hash2D(wx, wz, 79) - 0.5) * 0.24;
+            const topH = isSubmerged ? 0.78 + hash2D(wx, wz, 137) * 0.24 : 0.95;
+            const topSway = isSubmerged ? (bid === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) : 1.0;
             const planes: [[number, number], [number, number]][] = [
               [[0.15, 0.15], [0.85, 0.85]],
               [[0.15, 0.85], [0.85, 0.15]],
@@ -955,14 +1312,14 @@ export class VoxelWorld {
               const pts: [number, number, number, number, number, number][] = [
                 [lx + p0[0] + jx, ly, lz + p0[1] + jz, rect.u0, rect.v1, 0.0],
                 [lx + p1[0] + jx, ly, lz + p1[1] + jz, rect.u1, rect.v1, 0.0],
-                [lx + p1[0] + jx, ly + 0.95, lz + p1[1] + jz, rect.u1, rect.v0, 1.0],
-                [lx + p0[0] + jx, ly + 0.95, lz + p0[1] + jz, rect.u0, rect.v0, 1.0],
+                [lx + p1[0] + jx, ly + topH, lz + p1[1] + jz, rect.u1, rect.v0, topSway],
+                [lx + p0[0] + jx, ly + topH, lz + p0[1] + jz, rect.u0, rect.v0, topSway],
               ];
               for (const [px, py, pz, u, v, sway] of pts) {
                 cPos.push(px, py, pz);
                 cNorm.push(0, 1, 0);
                 cUv.push(u, v);
-                cAO.push(sway > 0.5 ? 1.0 : 0.72);
+                cAO.push(sway > 0.1 ? 1.0 : 0.72);
                 cSky.push(skyExposed);
                 cTint.push(tint[0], tint[1], tint[2]);
                 cSway.push(sway);
@@ -985,14 +1342,14 @@ export class VoxelWorld {
           const idxArr = isCutout ? cIdx : oIdx;
 
           for (const face of FACE_DIRS) {
-            const nx = wx + face.dir[0];
-            const ny = ly + face.dir[1];
-            const nz = wz + face.dir[2];
+            const nlx = lx + face.dir[0];
+            const nly = ly + face.dir[1];
+            const nlz = lz + face.dir[2];
 
-            const neighborId = this.getBlock(nx, ny, nz);
+            const neighborId = getFast(nlx, nly, nlz);
             const neighborTransparent = neighborId === BLOCK_IDS.AIR || (BLOCKS[neighborId]?.transparent ?? false);
             if (!neighborTransparent) continue;
-            // Cull internal faces between adjacent leaves only partially? Keep outer/air-facing crisp
+            // Cull internal faces between adjacent leaves selectively
             if (isCutout && neighborId === BLOCK_IDS.LEAVES && (face.dir[1] < 0 || hash3D(wx, ly, wz, 7) > 0.35)) {
               continue;
             }
@@ -1014,14 +1371,13 @@ export class VoxelWorld {
             const rw = rect.u1 - rect.u0;
             const rh = rect.v1 - rect.v0;
 
-            const skyExposed = this.isSkyExposed(nx, ny, nz) ? 1.0 : 0.32;
+            const skyExposed = bid === BLOCK_IDS.RUIN_LANTERN ? 1.0 : isSkyFast(nlx, nly, nlz) ? 1.0 : 0.32;
             const useTint = (def.tintTop && face.faceKind === 'top') || bid === BLOCK_IDS.LEAVES;
             const tint: [number, number, number] = useTint
               ? this.sampleGrassTint(wx, wz, ly)
               : [1.0, 1.0, 1.0];
 
             const vStart = posArr.length / 3;
-            const cornerAOs: number[] = [];
 
             for (let ci = 0; ci < 4; ci++) {
               const c = face.corners[ci];
@@ -1031,33 +1387,30 @@ export class VoxelWorld {
               uvArr.push(rect.u0 + uv[0] * rw, rect.v0 + uv[1] * rh);
 
               // 3-Neighbor Vertex AO sampling in the plane adjacent to face
-              const vx = wx + c[0];
-              const vy = ly + c[1];
-              const vz = wz + c[2];
               let aoVal = 1.0;
-              if (!isCutout) {
+              if (!isCutout && bid !== BLOCK_IDS.RUIN_LANTERN) {
                 const sdx = c[0] === 0 ? -1 : 1;
                 const sdy = c[1] === 0 ? -1 : 1;
                 const sdz = c[2] === 0 ? -1 : 1;
                 if (face.dir[1] !== 0) {
-                  const s1 = this.isOpaque(vx + (c[0] === 0 ? -1 : 0), ny, wz);
-                  const s2 = this.isOpaque(wx, ny, vz + (c[2] === 0 ? -1 : 0));
-                  const cr = this.isOpaque(wx + sdx, ny, wz + sdz);
+                  const s1 = isOpaqueFast(lx + sdx, nly, lz);
+                  const s2 = isOpaqueFast(lx, nly, lz + sdz);
+                  const cr = isOpaqueFast(lx + sdx, nly, lz + sdz);
                   aoVal = this.vertexAO(s1, s2, cr);
                 } else if (face.dir[0] !== 0) {
-                  const s1 = this.isOpaque(nx, ly + sdy, wz);
-                  const s2 = this.isOpaque(nx, ly, wz + sdz);
-                  const cr = this.isOpaque(nx, ly + sdy, wz + sdz);
+                  const s1 = isOpaqueFast(nlx, ly + sdy, lz);
+                  const s2 = isOpaqueFast(nlx, ly, lz + sdz);
+                  const cr = isOpaqueFast(nlx, ly + sdy, lz + sdz);
                   aoVal = this.vertexAO(s1, s2, cr);
                 } else {
-                  const s1 = this.isOpaque(wx + sdx, ly, nz);
-                  const s2 = this.isOpaque(wx, ly + sdy, nz);
-                  const cr = this.isOpaque(wx + sdx, ly + sdy, nz);
+                  const s1 = isOpaqueFast(lx + sdx, ly, nlz);
+                  const s2 = isOpaqueFast(lx, ly + sdy, nlz);
+                  const cr = isOpaqueFast(lx + sdx, ly + sdy, nlz);
                   aoVal = this.vertexAO(s1, s2, cr);
                 }
               }
-              const combinedAO = clamp(aoVal * face.shade, 0.28, 1.0);
-              cornerAOs.push(combinedAO);
+              const combinedAO = bid === BLOCK_IDS.RUIN_LANTERN ? 1.0 : clamp(aoVal * face.shade, 0.28, 1.0);
+              _cornerAOs[ci] = combinedAO;
               aoArr.push(combinedAO);
               skyArr.push(skyExposed);
               tintArr.push(tint[0], tint[1], tint[2]);
@@ -1066,7 +1419,7 @@ export class VoxelWorld {
             }
 
             // Flip quad diagonal to avoid AO anisotropy artifacts
-            if (cornerAOs[0] + cornerAOs[2] > cornerAOs[1] + cornerAOs[3]) {
+            if (_cornerAOs[0] + _cornerAOs[2] > _cornerAOs[1] + _cornerAOs[3]) {
               idxArr.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
             } else {
               idxArr.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
@@ -1097,6 +1450,25 @@ export class VoxelWorld {
       mesh.matrixAutoUpdate = false;
       mesh.updateMatrix();
       chunk.cutoutMesh = mesh;
+      this.sceneGroup.add(mesh);
+    }
+
+    if (wPos.length > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(wPos, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(wNorm, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(wUv, 2));
+      geo.setAttribute('aDepth', new THREE.Float32BufferAttribute(wDepth, 1));
+      geo.setAttribute('aFoam', new THREE.Float32BufferAttribute(wFoam, 1));
+      geo.setAttribute('aWaveMask', new THREE.Float32BufferAttribute(wWaveMask, 1));
+      geo.setIndex(wIdx);
+      geo.computeBoundingSphere();
+      const mesh = new THREE.Mesh(geo, this.waterMat);
+      mesh.position.set(baseWx, 0, baseWz);
+      mesh.renderOrder = 2;
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      chunk.waterMesh = mesh;
       this.sceneGroup.add(mesh);
     }
   }
@@ -1137,6 +1509,11 @@ export class VoxelWorld {
       chunk.cutoutMesh.geometry.dispose();
       chunk.cutoutMesh = null;
     }
+    if (chunk.waterMesh) {
+      this.sceneGroup.remove(chunk.waterMesh);
+      chunk.waterMesh.geometry.dispose();
+      chunk.waterMesh = null;
+    }
   }
 
   public dispose(): void {
@@ -1154,7 +1531,7 @@ export class VoxelWorld {
     this.chunks.clear();
   }
 
-  // Fast Amanatides-Woo DDA Voxel Raycast
+  // Fast Amanatides-Woo DDA Voxel Raycast (passes through Air and Water)
   public raycast(origin: THREE.Vector3, dir: THREE.Vector3, maxDist: number): RaycastHit | null {
     const dx = dir.x;
     const dy = dir.y;
@@ -1187,7 +1564,7 @@ export class VoxelWorld {
     for (let step = 0; step < 96 && dist <= maxDist; step++) {
       if (by >= 0 && by < CHUNK_HEIGHT) {
         const bid = this.getBlock(bx, by, bz);
-        if (bid !== BLOCK_IDS.AIR) {
+        if (bid !== BLOCK_IDS.AIR && bid !== BLOCK_IDS.WATER) {
           return { wx: bx, wy: by, wz: bz, nx, ny, nz, blockId: bid, distance: dist };
         }
       }
@@ -1222,10 +1599,10 @@ export class VoxelWorld {
 
   // Occlusion check between two 3D points (for AI line-of-sight)
   public hasLineOfSight(a: THREE.Vector3, b: THREE.Vector3): boolean {
-    const dir = new THREE.Vector3().subVectors(b, a);
-    const dist = dir.length();
+    _losDir.subVectors(b, a);
+    const dist = _losDir.length();
     if (dist < 0.25) return true;
-    const hit = this.raycast(a, dir, dist - 0.15);
+    const hit = this.raycast(a, _losDir, dist - 0.15);
     if (!hit) return true;
     const hitDef = BLOCKS[hit.blockId];
     return hitDef ? !hitDef.solid : true;

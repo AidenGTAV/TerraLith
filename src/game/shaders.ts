@@ -3,6 +3,7 @@
 // ============================================================================
 
 import * as THREE from 'three';
+import { WATER_LEVEL } from './constants';
 import { type PBRAtlasSet } from './textures';
 
 export interface SkyUniforms {
@@ -75,53 +76,59 @@ export function createAtmosphericSkyMaterial(): { material: THREE.ShaderMaterial
         float sunElev = uSunDir.y;
         float up = max(dir.y, 0.001);
 
-        // Rayleigh + Mie atmospheric scattering approximation
-        float opticalDepth = 1.0 / (up + 0.12);
-        vec3 rayleighBeta = vec3(0.18, 0.42, 0.85);
-        float dayFactor = smoothstep(-0.18, 0.22, sunElev);
-        float sunsetFactor = exp(-abs(sunElev - 0.04) * 14.0);
+        // Rayleigh + Mie atmospheric scattering with smooth Golden Hour -> Blue Hour -> Night curve
+        float tDay = clamp((sunElev - (-0.28)) / (0.34 - (-0.28)), 0.0, 1.0);
+        float dayFactor = tDay * tDay * tDay * (tDay * (tDay * 6.0 - 15.0) + 10.0);
+        float goldenFactor = exp(-pow((sunElev - 0.12) / 0.18, 2.0));
+        float twilightFactor = exp(-pow((sunElev + 0.02) / 0.16, 2.0));
 
         vec3 zenithDay = vec3(0.12, 0.36, 0.78);
         vec3 horizonDay = vec3(0.62, 0.79, 0.94);
-        vec3 sunsetCol = vec3(0.98, 0.48, 0.20);
+        vec3 goldenCol = vec3(0.98, 0.62, 0.28);
+        vec3 twilightHorizonCol = vec3(0.86, 0.38, 0.34);
+        vec3 twilightZenithCol = vec3(0.11, 0.14, 0.32);
         vec3 nightZenith = vec3(0.012, 0.022, 0.055);
         vec3 nightHorizon = vec3(0.035, 0.058, 0.115);
 
         vec3 skyDay = mix(horizonDay, zenithDay, pow(up, 0.58));
-        skyDay = mix(skyDay, sunsetCol, sunsetFactor * pow(1.0 - up, 2.2) * 0.85);
+        skyDay = mix(skyDay, goldenCol, goldenFactor * pow(1.0 - up, 2.0) * 0.62);
 
+        vec3 skyTwilight = mix(twilightHorizonCol, twilightZenithCol, pow(up, 0.48));
         vec3 skyNight = mix(nightHorizon, nightZenith, pow(up, 0.65));
+
         vec3 col = mix(skyNight, skyDay, dayFactor);
+        col = mix(col, skyTwilight, twilightFactor * (0.42 + 0.44 * pow(1.0 - up, 1.8)));
 
         // Mie forward scattering around sun
         float sunCos = max(dot(dir, normalize(uSunDir)), 0.0);
-        float mie = pow(sunCos, 8.0) * 0.35 + pow(sunCos, 64.0) * 0.65;
-        vec3 sunGlowCol = mix(vec3(1.0, 0.55, 0.25), vec3(1.0, 0.96, 0.88), smoothstep(0.0, 0.4, sunElev));
-        col += sunGlowCol * mie * smoothstep(-0.15, 0.1, sunElev) * (1.0 - uStorminess * 0.7);
+        float mie = pow(sunCos, 6.0) * 0.32 + pow(sunCos, 48.0) * 0.65;
+        vec3 sunGlowCol = mix(vec3(1.0, 0.48, 0.22), vec3(1.0, 0.96, 0.88), smoothstep(-0.04, 0.38, sunElev));
+        col += sunGlowCol * mie * smoothstep(-0.22, 0.16, sunElev) * (1.0 - uStorminess * 0.7);
 
         // Sun disk + bloom core
         float sunDisk = smoothstep(0.9982, 0.9994, sunCos);
-        col += sunGlowCol * sunDisk * 3.8 * smoothstep(-0.08, 0.08, sunElev) * (1.0 - uCloudCover * 0.65);
+        col += sunGlowCol * sunDisk * 3.8 * smoothstep(-0.10, 0.10, sunElev) * (1.0 - uCloudCover * 0.65);
 
-        // Moon disk + halo at night
+        // Moon disk + halo gently emerging during blue hour
         float moonCos = max(dot(dir, normalize(uMoonDir)), 0.0);
-        float moonVis = smoothstep(0.15, -0.15, sunElev);
+        float moonVis = smoothstep(0.18, -0.24, sunElev);
         float moonDisk = smoothstep(0.9986, 0.9993, moonCos);
         float moonHalo = pow(moonCos, 24.0) * 0.28;
         col += vec3(0.75, 0.84, 1.0) * (moonDisk * 1.4 + moonHalo) * moonVis * (1.0 - uCloudCover * 0.7);
 
-        // Night Stars + Milky Way band
-        if (moonVis > 0.01 && dir.y > 0.0) {
+        // Night Stars + Milky Way band fading softly as dusk deepens
+        float starVis = smoothstep(-0.02, -0.28, sunElev);
+        if (starVis > 0.01 && dir.y > 0.0) {
           vec3 starCell = floor(dir * 260.0);
           float h = hash31(starCell);
           if (h > 0.9935) {
             float twinkle = 0.7 + 0.3 * sin(uTime * 2.5 + h * 120.0);
             float brightness = smoothstep(0.9935, 1.0, h) * twinkle * smoothstep(0.02, 0.22, dir.y);
-            col += vec3(0.85, 0.92, 1.0) * brightness * 1.6 * moonVis * (1.0 - uCloudCover * 0.85);
+            col += vec3(0.85, 0.92, 1.0) * brightness * 1.6 * starVis * (1.0 - uCloudCover * 0.85);
           }
           // Milky Way subtle band
           float band = exp(-pow(dot(dir, normalize(vec3(0.4, 0.6, -0.65))) * 3.2, 2.0));
-          col += vec3(0.06, 0.08, 0.14) * band * moonVis * (1.0 - uCloudCover * 0.9);
+          col += vec3(0.06, 0.08, 0.14) * band * starVis * (1.0 - uCloudCover * 0.9);
         }
 
         // Storm darkening & lightning flash horizon bloom
@@ -172,6 +179,7 @@ export interface TerrainShaderUniforms {
   uEnablePOM: { value: number };
   uPomSteps: { value: number };
   uTileSizeNorm: { value: number };
+  uWaterLevel: { value: number };
 }
 
 export function createTerrainMaterials(
@@ -201,6 +209,7 @@ export function createTerrainMaterials(
     uEnablePOM: { value: enablePOM ? 1.0 : 0.0 },
     uPomSteps: { value: pomSteps },
     uTileSizeNorm: { value: atlas.tileSize / atlas.atlasPx },
+    uWaterLevel: { value: WATER_LEVEL + 0.88 },
   };
 
   const applyTerrainShader = (mat: THREE.MeshStandardMaterial, isCutout: boolean) => {
@@ -271,6 +280,16 @@ export function createTerrainMaterials(
           uniform sampler2D uHeightMap;
           uniform float uEnablePOM;
           uniform float uPomSteps;
+          uniform float uWaterLevel;
+
+          float terrainCausticPattern(vec2 p, float t) {
+            vec2 p1 = p * 1.15 + vec2(t * 0.38, -t * 0.29);
+            vec2 p2 = p * 1.62 + vec2(-t * 0.31, t * 0.44);
+            float w1 = sin(p1.x + sin(p1.y * 1.4 + t * 0.7)) * cos(p1.y + cos(p1.x * 1.3 - t * 0.6));
+            float w2 = sin(p2.x * 1.2 - cos(p2.y * 1.1)) * cos(p2.y * 1.3 + sin(p2.x * 1.4));
+            float ridge = 1.0 - abs(w1 * 0.55 + w2 * 0.45);
+            return pow(clamp(ridge, 0.0, 1.0), 4.0);
+          }
         `
         )
         .replace(
@@ -278,9 +297,10 @@ export function createTerrainMaterials(
           /* glsl */ `
           vec2 pomUv = vMapUv;
           #ifdef USE_MAP
-            // Parallax Occlusion Mapping (Hoch / Ultra)
-            if (uEnablePOM > 0.5 && vUvRect.z > 0.001) {
-              vec3 viewDirW = normalize(cameraPosition - vWorldPos);
+            // Parallax Occlusion Mapping (Hoch / Ultra, culled beyond 22m for GPU speed)
+            vec3 toCamPom = cameraPosition - vWorldPos;
+            if (uEnablePOM > 0.5 && vUvRect.z > 0.001 && dot(toCamPom, toCamPom) < 484.0) {
+              vec3 viewDirW = normalize(toCamPom);
               // Simple tangent-space view approximation for axis-aligned voxel faces
               vec2 tShift = vec2(dot(viewDirW, vec3(1.0, 0.0, 0.0)), dot(viewDirW, vec3(0.0, 0.0, 1.0)));
               if (abs(vWorldNorm.x) > 0.5) tShift = vec2(viewDirW.z, viewDirW.y);
@@ -351,6 +371,22 @@ export function createTerrainMaterials(
           float downFacing = clamp(-vWorldNorm.y * 0.5 + 0.5, 0.0, 1.0);
           reflectedLight.indirectDiffuse += diffuseColor.rgb * uBounceColor * downFacing * 0.35 * vAO;
 
+          // Submerged terrain shoreline wet darkening + animated underwater caustics
+          float subDepth = uWaterLevel - vWorldPos.y;
+          if (subDepth > -0.25 && subDepth <= 0.25) {
+            float dampEdge = smoothstep(0.25, -0.05, subDepth);
+            reflectedLight.directDiffuse *= mix(1.0, 0.72, dampEdge * 0.65);
+          }
+          if (subDepth > 0.0) {
+            float sunHeight = smoothstep(-0.05, 0.3, uSunDir.y);
+            float causticFade = exp(-subDepth * 0.16) * (0.25 + 0.75 * smoothstep(-0.2, 0.8, vWorldNorm.y));
+            float caustics = terrainCausticPattern(vWorldPos.xz + vWorldPos.y * 0.25, uTime);
+            reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.45, 0.88, 1.0) * caustics * causticFade * sunHeight * 0.78;
+            vec3 waterTint = mix(vec3(1.0), vec3(0.42, 0.80, 0.92), clamp(subDepth * 0.22, 0.0, 0.75));
+            reflectedLight.directDiffuse *= waterTint;
+            reflectedLight.indirectDiffuse *= waterTint;
+          }
+
           ${
             isCutout
               ? /* glsl */ `
@@ -396,6 +432,238 @@ export function createTerrainMaterials(
   return { opaqueMat, cutoutMat, uniforms: sharedUniforms };
 }
 
+export interface WaterShaderUniforms {
+  uTime: { value: number };
+  uSunDir: { value: THREE.Vector3 };
+  uSunColor: { value: THREE.Color };
+  uMoonDir: { value: THREE.Vector3 };
+  uSkyHorizon: { value: THREE.Color };
+  uSkyZenith: { value: THREE.Color };
+  uFogColor: { value: THREE.Color };
+  uFogDensity: { value: number };
+  uWindVec: { value: THREE.Vector2 };
+  uStorminess: { value: number };
+  uLightningFlash: { value: number };
+  uCameraUnderwater: { value: number };
+}
+
+export function createWaterMaterial(): {
+  material: THREE.ShaderMaterial;
+  uniforms: WaterShaderUniforms;
+} {
+  const uniforms: WaterShaderUniforms = {
+    uTime: { value: 0 },
+    uSunDir: { value: new THREE.Vector3(0.4, 0.8, 0.3).normalize() },
+    uSunColor: { value: new THREE.Color(0xfff5e2) },
+    uMoonDir: { value: new THREE.Vector3(-0.4, -0.8, -0.3).normalize() },
+    uSkyHorizon: { value: new THREE.Color(0x9bc4e6) },
+    uSkyZenith: { value: new THREE.Color(0x1f5ec7) },
+    uFogColor: { value: new THREE.Color(0x9bc4e6) },
+    uFogDensity: { value: 0.0065 },
+    uWindVec: { value: new THREE.Vector2(0.8, 0.25) },
+    uStorminess: { value: 0.0 },
+    uLightningFlash: { value: 0.0 },
+    uCameraUnderwater: { value: 0.0 },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    vertexShader: /* glsl */ `
+      attribute float aDepth;
+      attribute float aFoam;
+      attribute float aWaveMask;
+
+      uniform float uTime;
+      uniform vec2 uWindVec;
+      uniform float uStorminess;
+
+      varying vec3 vWorldPos;
+      varying vec3 vGeomNorm;
+      varying float vDepth;
+      varying float vFoam;
+      varying float vWaveMask;
+      varying float vFogDepth;
+
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        float amp = (0.042 + uStorminess * 0.065) * aWaveMask;
+        float w1 = sin(wp.x * 0.95 + wp.z * 0.45 + uTime * 2.15 + uWindVec.x * 0.25);
+        float w2 = cos(wp.z * 1.15 - wp.x * 0.65 + uTime * 1.75 + uWindVec.y * 0.25);
+        float w3 = sin((wp.x + wp.z) * 1.9 - uTime * 2.8);
+        wp.y += (w1 * 0.5 + w2 * 0.35 + w3 * 0.15) * amp;
+
+        vWorldPos = wp.xyz;
+        vGeomNorm = normalize(mat3(modelMatrix) * normal);
+        vDepth = aDepth;
+        vFoam = aFoam;
+        vWaveMask = aWaveMask;
+
+        vec4 mvPos = viewMatrix * wp;
+        vFogDepth = -mvPos.z;
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform vec3 uMoonDir;
+      uniform vec3 uSkyHorizon;
+      uniform vec3 uSkyZenith;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+      uniform vec2 uWindVec;
+      uniform float uStorminess;
+      uniform float uLightningFlash;
+      uniform float uCameraUnderwater;
+
+      varying vec3 vWorldPos;
+      varying vec3 vGeomNorm;
+      varying float vDepth;
+      varying float vFoam;
+      varying float vWaveMask;
+      varying float vFogDepth;
+
+      float waterHash(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float waterNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        float a = waterHash(i);
+        float b = waterHash(i + vec2(1.0, 0.0));
+        float c = waterHash(i + vec2(0.0, 1.0));
+        float d = waterHash(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+      }
+
+      // Multi-octave wave height for analytical gradient normals
+      float waveField(vec2 p, float t) {
+        vec2 flow = uWindVec * 0.09;
+        float h = 0.0;
+        h += sin(p.x * 1.45 + p.y * 0.85 + t * 2.2 + flow.x) * 0.34;
+        h += cos(p.y * 1.85 - p.x * 0.95 + t * 1.85 + flow.y) * 0.28;
+        h += (waterNoise(p * 1.25 + vec2(t * 0.35, -t * 0.28)) - 0.5) * 0.48;
+        h += (waterNoise(p * 3.1 + vec2(-t * 0.55, t * 0.42)) - 0.5) * 0.22;
+        return h;
+      }
+
+      void main() {
+        vec3 viewVec = cameraPosition - vWorldPos;
+        float camDist = length(viewVec);
+        vec3 V = viewVec / max(camDist, 0.0001);
+
+        // Ensure front-facing normal even when viewed from underwater
+        vec3 baseN = normalize(vGeomNorm);
+        if (!gl_FrontFacing) baseN = -baseN;
+
+        // Distance attenuation for micro-ripples prevents far shimmering aliasing
+        float detailFade = 1.0 - smoothstep(18.0, 85.0, camDist);
+        float rippleStrength = (0.12 + uStorminess * 0.14) * detailFade;
+
+        vec3 N = baseN;
+        if (abs(baseN.y) > 0.5) {
+          float eps = 0.08;
+          vec2 p = vWorldPos.xz;
+          float hC = waveField(p, uTime);
+          float hX = waveField(p + vec2(eps, 0.0), uTime);
+          float hZ = waveField(p + vec2(0.0, eps), uTime);
+          vec3 pert = vec3((hC - hX) / eps, 1.0, (hC - hZ) / eps);
+          N = normalize(mix(baseN, normalize(pert) * sign(baseN.y), rippleStrength * 1.9));
+        } else {
+          // Subtle vertical shimmer along submerged block sides
+          float sideWave = sin(vWorldPos.y * 5.5 + uTime * 3.2 + vWorldPos.x + vWorldPos.z);
+          N = normalize(baseN + vec3(0.0, sideWave * 0.08 * detailFade, 0.0));
+        }
+
+        // Schlick Fresnel reflection coefficient
+        float ndv = clamp(dot(N, V), 0.0, 1.0);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.4);
+        fresnel = clamp(fresnel * (0.85 + 0.25 * uStorminess), 0.05, 0.95);
+
+        // Sky reflection vector
+        vec3 R = reflect(-V, N);
+        float reflUp = clamp(R.y, 0.0, 1.0);
+        vec3 reflCol = mix(uSkyHorizon, uSkyZenith, pow(reflUp, 0.55));
+
+        float sunElev = uSunDir.y;
+        float tW = clamp((sunElev - (-0.28)) / (0.34 - (-0.28)), 0.0, 1.0);
+        float dayFactor = tW * tW * tW * (tW * (tW * 6.0 - 15.0) + 10.0);
+        float sunsetFactor = exp(-pow((sunElev - 0.02) / 0.16, 2.0));
+
+        // Beer-Lambert depth color absorption: bright turquoise shallows -> deep cerulean ocean
+        float depthNorm = clamp((vDepth - 0.5) / 5.5, 0.0, 1.0);
+        vec3 shallowCol = mix(vec3(0.06, 0.18, 0.26), vec3(0.16, 0.66, 0.72), 0.22 + 0.78 * dayFactor);
+        vec3 deepCol = mix(vec3(0.015, 0.05, 0.11), vec3(0.03, 0.20, 0.40), 0.25 + 0.75 * dayFactor);
+        vec3 waterBody = mix(shallowCol, deepCol, smoothstep(0.0, 1.0, depthNorm));
+        waterBody = mix(waterBody, waterBody * 0.65 + vec3(0.06, 0.10, 0.14), uStorminess * 0.55);
+
+        // Subtle underwater caustic shimmer inside water volume
+        float internalShimmer = waterNoise(vWorldPos.xz * 1.8 + vec2(uTime * 0.4, -uTime * 0.32));
+        waterBody += vec3(0.04, 0.14, 0.16) * internalShimmer * (1.0 - depthNorm) * dayFactor;
+
+        vec3 col = mix(waterBody, reflCol, fresnel * (uCameraUnderwater > 0.5 ? 0.35 : 0.92));
+
+        // Crisp Sun Specular Glints & Horizon Sheen
+        vec3 sunDirN = normalize(uSunDir);
+        if (sunElev > -0.14) {
+          vec3 H = normalize(sunDirN + V);
+          float ndh = max(dot(N, H), 0.0);
+          float specTight = pow(ndh, 240.0) * 2.4;
+          float specBroad = pow(ndh, 36.0) * 0.26;
+          float sunVis = smoothstep(-0.14, 0.24, sunElev) * (1.0 - uStorminess * 0.78);
+          vec3 glintCol = mix(uSunColor, vec3(1.0, 0.72, 0.40), sunsetFactor * 0.62);
+          col += glintCol * (specTight + specBroad) * sunVis;
+        }
+
+        // Cool Moonlight Specular Sparkle at Night
+        float moonVis = smoothstep(0.16, -0.24, sunElev) * (1.0 - uStorminess * 0.75);
+        if (moonVis > 0.01) {
+          vec3 moonDirN = normalize(uMoonDir);
+          vec3 Hm = normalize(moonDirN + V);
+          float mSpec = pow(max(dot(N, Hm), 0.0), 140.0) * 0.65;
+          col += vec3(0.68, 0.84, 1.0) * mSpec * moonVis;
+        }
+
+        // Lightning reflection flash on wave crests
+        col += vec3(0.55, 0.76, 1.0) * uLightningFlash * (0.28 + fresnel * 0.55);
+
+        // Animated Shoreline Foam along touching blocks & wave crest foam in storms
+        float foamNoise = waterNoise(vWorldPos.xz * 3.8 + vec2(uTime * 0.55, uTime * 0.42));
+        float waveLap = 0.5 + 0.5 * sin(uTime * 2.6 + (vWorldPos.x + vWorldPos.z) * 1.4);
+        float shoreFoam = smoothstep(0.28, 0.78, vFoam * (0.65 + 0.45 * foamNoise + 0.25 * waveLap));
+        float crestFoam = smoothstep(0.76, 0.96, foamNoise * (0.55 + uStorminess * 0.55)) * uStorminess * 0.35 * vWaveMask;
+        float foamFactor = clamp(shoreFoam + crestFoam, 0.0, 1.0);
+        vec3 foamColor = mix(vec3(0.28, 0.36, 0.44), vec3(0.92, 0.97, 1.0), 0.28 + 0.72 * dayFactor);
+        col = mix(col, foamColor, foamFactor * 0.82);
+
+        // Depth-driven alpha: transparent shallows, richer opaque deep water & solid foam
+        float baseAlpha = mix(0.42, 0.88, smoothstep(0.0, 1.0, depthNorm));
+        float alpha = clamp(max(baseAlpha, fresnel * 0.78), 0.38, 0.94);
+        alpha = mix(alpha, 0.92, foamFactor * 0.75);
+        if (uCameraUnderwater > 0.5) {
+          alpha *= 0.62;
+        }
+
+        // Exponential Fog matching scene.fog (THREE.FogExp2)
+        float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+        col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
 // 3-Layer Self-Shadowing Silver-Lining Volumetric Cloud Material (§4.7)
 export function createCloudLayerMaterial(
   cloudTex: THREE.Texture,
@@ -417,6 +685,8 @@ export function createCloudLayerMaterial(
       uLightningFlash: { value: 0.0 },
       uOpacity: { value: 0.78 - layerIndex * 0.14 },
       uLayerIdx: { value: layerIndex },
+      uDayFactor: { value: 1.0 },
+      uTwilightFactor: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -440,6 +710,8 @@ export function createCloudLayerMaterial(
       uniform float uLightningFlash;
       uniform float uOpacity;
       uniform float uLayerIdx;
+      uniform float uDayFactor;
+      uniform float uTwilightFactor;
       varying vec2 vUv;
       varying vec3 vWorldPos;
 
@@ -468,10 +740,13 @@ export function createCloudLayerMaterial(
         float forward = pow(max(dot(viewDir, normalize(uSunDir)), 0.0), 5.0);
         float edgeMask = 1.0 - smoothstep(thresh, thresh + 0.16, d);
 
-        vec3 baseCol = mix(uSkyColor * 0.72, vec3(0.97, 0.98, 1.0), selfShadow * (1.0 - uDarkness * 0.78));
+        // Smooth day -> rose/peach twilight -> cool midnight cloudlit palette
+        vec3 litCloud = mix(vec3(0.14, 0.19, 0.32), vec3(0.97, 0.98, 1.0), uDayFactor);
+        litCloud = mix(litCloud, vec3(0.96, 0.62, 0.50), uTwilightFactor * 0.58);
+        vec3 baseCol = mix(uSkyColor * 0.76, litCloud, selfShadow * (1.0 - uDarkness * 0.78));
         baseCol = mix(baseCol, vec3(0.15, 0.18, 0.25), uDarkness * 0.70);
         baseCol *= (0.86 + uLayerIdx * 0.07);
-        baseCol += uSunColor * forward * (0.38 + edgeMask * 1.05) * (1.0 - uDarkness * 0.55);
+        baseCol += uSunColor * forward * (0.38 + edgeMask * 1.05) * (1.0 - uDarkness * 0.55) * (0.18 + 0.82 * uDayFactor + 0.35 * uTwilightFactor);
 
         // Internal thunderhead lightning glow illuminating dense cloud cores
         float corePulse = smoothstep(thresh + 0.1, thresh + 0.42, d);

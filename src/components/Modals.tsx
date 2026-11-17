@@ -2,8 +2,10 @@ import React from 'react';
 import {
   QUALITY_ORDER,
   type GameSettings,
+  type Language,
   type QualityPresetName,
 } from '../game/constants';
+import { getQualityLabel, getUI } from '../game/i18n';
 
 interface SettingsModalProps {
   settings: GameSettings;
@@ -12,20 +14,44 @@ interface SettingsModalProps {
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange, onClose }) => {
+  const lang = settings.language;
+  const ui = getUI(lang);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
       <div className="glass-panel rounded-xl p-6 w-full max-w-lg text-slate-100 max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-5">
-          <h2 className="font-display text-2xl font-bold text-amber-100">Einstellungen</h2>
+          <h2 className="font-display text-2xl font-bold text-amber-100">{ui.settingsTitle}</h2>
           <button type="button" onClick={onClose} className="game-btn px-3 py-1.5 text-xs">
-            Zurück
+            {ui.close}
           </button>
         </div>
 
         <div className="space-y-4 text-sm">
+          {/* Language Toggle */}
+          <div>
+            <div className="text-xs font-semibold text-slate-300 mb-1.5">{ui.languageSetting}</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onChange({ ...settings, language: 'de' })}
+                className={`game-btn py-2 text-xs ${lang === 'de' ? 'game-btn-primary' : ''}`}
+              >
+                {ui.langDe} (DE)
+              </button>
+              <button
+                type="button"
+                onClick={() => onChange({ ...settings, language: 'en' })}
+                className={`game-btn py-2 text-xs ${lang === 'en' ? 'game-btn-primary' : ''}`}
+              >
+                {ui.langEn} (EN)
+              </button>
+            </div>
+          </div>
+
           {/* Quality Preset */}
           <div>
-            <div className="text-xs font-semibold text-slate-300 mb-1.5">Grafik-Preset (F4)</div>
+            <div className="text-xs font-semibold text-slate-300 mb-1.5">{ui.graphicsPreset} (F4)</div>
             <div className="grid grid-cols-4 gap-1.5">
               {QUALITY_ORDER.map((q: QualityPresetName) => (
                 <button
@@ -34,7 +60,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
                   onClick={() => onChange({ ...settings, quality: q })}
                   className={`game-btn py-2 text-xs ${settings.quality === q ? 'game-btn-primary' : ''}`}
                 >
-                  {q}
+                  {getQualityLabel(q, lang)}
                 </button>
               ))}
             </div>
@@ -43,7 +69,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
           {/* Render Distance */}
           <label className="block">
             <div className="flex justify-between text-xs mb-1">
-              <span>Sichtweite (Chunks)</span>
+              <span>{ui.renderDistance}</span>
               <span className="font-mono-tabular text-amber-300">{settings.renderDistance}</span>
             </div>
             <input
@@ -60,7 +86,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
           {/* FOV */}
           <label className="block">
             <div className="flex justify-between text-xs mb-1">
-              <span>Sichtfeld (FOV)</span>
+              <span>{ui.fovLabel}</span>
               <span className="font-mono-tabular text-amber-300">{settings.fov}°</span>
             </div>
             <input
@@ -77,7 +103,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
           {/* Day Length */}
           <label className="block">
             <div className="flex justify-between text-xs mb-1">
-              <span>Tageslänge</span>
+              <span>{ui.dayLengthLabel}</span>
               <span className="font-mono-tabular text-amber-300">{Math.round(settings.dayLengthSeconds / 60)} Min</span>
             </div>
             <input
@@ -94,7 +120,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
           {/* Exposure */}
           <label className="block">
             <div className="flex justify-between text-xs mb-1">
-              <span>Belichtung (ACES Exposure)</span>
+              <span>{ui.exposureLabel}</span>
               <span className="font-mono-tabular text-amber-300">{settings.exposure.toFixed(2)}</span>
             </div>
             <input
@@ -111,7 +137,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
           {/* Master Volume */}
           <label className="block">
             <div className="flex justify-between text-xs mb-1">
-              <span>Lautstärke</span>
+              <span>{ui.volumeLabel}</span>
               <span className="font-mono-tabular text-amber-300">{Math.round(settings.masterVolume * 100)}%</span>
             </div>
             <input
@@ -132,14 +158,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
               onClick={() => onChange({ ...settings, postProcessing: !settings.postProcessing })}
               className={`game-btn py-2 px-3 text-xs ${settings.postProcessing ? 'game-btn-primary' : ''}`}
             >
-              Post-Processing: {settings.postProcessing ? 'An' : 'Aus'}
+              Post-Processing: {settings.postProcessing ? (lang === 'en' ? 'On' : 'An') : (lang === 'en' ? 'Off' : 'Aus')}
             </button>
             <button
               type="button"
               onClick={() => onChange({ ...settings, cameraShake: !settings.cameraShake })}
               className={`game-btn py-2 px-3 text-xs ${settings.cameraShake ? 'game-btn-primary' : ''}`}
             >
-              Kamerawackeln: {settings.cameraShake ? 'An' : 'Aus'}
+              {lang === 'en' ? 'Camera Bob' : 'Kamerawackeln'}:{' '}
+              {settings.cameraShake ? (lang === 'en' ? 'On' : 'An') : (lang === 'en' ? 'Off' : 'Aus')}
             </button>
           </div>
         </div>
@@ -148,31 +175,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onChange
   );
 };
 
-export const ControlsModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+export const ControlsModal: React.FC<{ language: Language; onClose: () => void }> = ({ language, onClose }) => {
+  const ui = getUI(language);
   const rows: Array<[string, string]> = [
-    ['W A S D / Pfeile', 'Bewegen (2× W = Sprinten)'],
-    ['Leertaste', 'Springen (Creative 2× = Fliegen, hoch)'],
-    ['Shift', 'Schleichen / Sinken beim Fliegen'],
-    ['Linke Maustaste', 'Block abbauen / Angreifen'],
-    ['Rechte Maustaste', 'Block platzieren / Nahrung essen'],
-    ['Mausrad / 1–9', 'Schnellleiste wechseln'],
-    ['E', 'Inventar & Handwerk'],
-    ['Esc', 'Pause & Speichern'],
-    ['M', 'Audio Stummschalten'],
-    ['F1', 'HUD ein-/ausblenden'],
-    ['F2', 'PNG-Screenshot speichern'],
-    ['F3', 'Debug-Telemetrie'],
-    ['F4', 'Grafik-Preset wechseln'],
-    ['F6', 'KI-Inspektor & Blackboard'],
+    ['W A S D / Arrows', `${ui.ctrlMove} (2× W = ${ui.ctrlSprint})`],
+    ['Space', ui.ctrlJump],
+    ['Shift', ui.ctrlSneak],
+    [language === 'en' ? 'Left Click' : 'Linke Maustaste', ui.ctrlMine],
+    [language === 'en' ? 'Right Click' : 'Rechte Maustaste', ui.ctrlPlace],
+    [language === 'en' ? 'Wheel / 1–9' : 'Mausrad / 1–9', ui.ctrlHotbar],
+    ['E', ui.ctrlInventory],
+    ['F5', ui.ctrlPerspective],
+    ['Esc', ui.ctrlPause],
+    ['M', language === 'en' ? 'Toggle Mute' : 'Audio Stummschalten'],
+    ['F1', ui.ctrlHud],
+    ['F2', ui.ctrlScreenshot],
+    ['F3', ui.ctrlDebug],
+    ['F4', ui.graphicsPreset],
+    ['F6', language === 'en' ? 'AI Inspector & Blackboard' : 'KI-Inspektor & Blackboard'],
   ];
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
-      <div className="glass-panel rounded-xl p-6 w-full max-w-md text-slate-100">
+      <div className="glass-panel rounded-xl p-6 w-full max-w-md text-slate-100 max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
-          <h2 className="font-display text-2xl font-bold text-amber-100">Steuerung</h2>
+          <h2 className="font-display text-2xl font-bold text-amber-100">{ui.controlsTitle}</h2>
           <button type="button" onClick={onClose} className="game-btn px-3 py-1.5 text-xs">
-            Zurück
+            {ui.close}
           </button>
         </div>
         <div className="divide-y divide-white/10 text-xs">
@@ -189,60 +218,98 @@ export const ControlsModal: React.FC<{ onClose: () => void }> = ({ onClose }) =>
 };
 
 interface PauseModalProps {
+  exportingHtml?: boolean;
+  language: Language;
   onResume: () => void;
   onOpenSettings: () => void;
   onOpenControls: () => void;
+  onExportHtml: () => void;
   onMainMenu: () => void;
 }
 
 export const PauseModal: React.FC<PauseModalProps> = ({
+  exportingHtml = false,
+  language,
   onResume,
   onOpenSettings,
   onOpenControls,
+  onExportHtml,
   onMainMenu,
-}) => (
-  <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 p-4">
-    <div className="glass-panel rounded-xl p-6 w-full max-w-sm text-slate-100 text-center">
-      <h2 className="font-display text-2xl font-bold text-amber-100 mb-1">Pausiert</h2>
-      <p className="text-xs text-slate-400 mb-5">Spielstand wird automatisch gesichert.</p>
-      <div className="flex flex-col gap-2.5">
-        <button type="button" onClick={onResume} className="game-btn game-btn-primary py-2.5 text-sm">
-          Weiterspielen
-        </button>
-        <button type="button" onClick={onOpenSettings} className="game-btn py-2.5 text-sm">
-          Einstellungen
-        </button>
-        <button type="button" onClick={onOpenControls} className="game-btn py-2.5 text-sm">
-          Steuerung
-        </button>
-        <button type="button" onClick={onMainMenu} className="game-btn py-2.5 text-sm mt-1">
-          Hauptmenü
-        </button>
+}) => {
+  const ui = getUI(language);
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 p-4">
+      <div className="glass-panel rounded-xl p-6 w-full max-w-sm text-slate-100 text-center">
+        <h2 className="font-display text-2xl font-bold text-amber-100 mb-1">{ui.pauseTitle}</h2>
+        <p className="text-xs text-slate-400 mb-5">{ui.pauseSubtitle}</p>
+        <div className="flex flex-col gap-2.5">
+          <button type="button" onClick={onResume} className="game-btn game-btn-primary py-2.5 text-sm">
+            {ui.resume}
+          </button>
+          <button type="button" onClick={onOpenSettings} className="game-btn py-2.5 text-sm">
+            {ui.settings}
+          </button>
+          <button type="button" onClick={onOpenControls} className="game-btn py-2.5 text-sm">
+            {ui.controls}
+          </button>
+          <button
+            type="button"
+            disabled={exportingHtml}
+            onClick={onExportHtml}
+            className="game-btn py-2.5 text-sm text-amber-100"
+          >
+            {exportingHtml ? (language === 'en' ? 'Exporting HTML...' : 'Exportiere HTML...') : ui.exportHtml}
+          </button>
+          <button type="button" onClick={onMainMenu} className="game-btn py-2.5 text-sm mt-1">
+            {ui.backToMenu}
+          </button>
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};
 
 interface DeathModalProps {
+  cause?: 'generic' | 'drowning';
+  language: Language;
   onRespawn: () => void;
   onMainMenu: () => void;
 }
 
-export const DeathModal: React.FC<DeathModalProps> = ({ onRespawn, onMainMenu }) => (
-  <div className="fixed inset-0 z-40 flex items-center justify-center bg-red-950/60 p-4">
-    <div className="glass-panel rounded-xl p-7 w-full max-w-sm text-slate-100 text-center border-red-500/40">
-      <h2 className="font-display text-3xl font-bold text-red-300 mb-2">Du bist gestorben</h2>
-      <p className="text-xs text-slate-300 mb-6">
-        Deine Welt und Blöcke bleiben erhalten.
-      </p>
-      <div className="flex flex-col gap-2.5">
-        <button type="button" onClick={onRespawn} className="game-btn game-btn-primary py-2.5 text-sm">
-          Wiederbeleben
-        </button>
-        <button type="button" onClick={onMainMenu} className="game-btn py-2.5 text-sm">
-          Hauptmenü
-        </button>
+export const DeathModal: React.FC<DeathModalProps> = ({
+  cause = 'generic',
+  language,
+  onRespawn,
+  onMainMenu,
+}) => {
+  const ui = getUI(language);
+  const title =
+    cause === 'drowning'
+      ? language === 'en'
+        ? 'You Drowned'
+        : 'Du bist ertrunken'
+      : ui.deathTitle;
+  const sub =
+    cause === 'drowning'
+      ? language === 'en'
+        ? 'You ran out of oxygen underwater. Your world & blocks are safe.'
+        : 'Dir ist unter Wasser die Luft ausgegangen. Deine Welt bleibt erhalten.'
+      : ui.deathSubtitle;
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-red-950/60 p-4">
+      <div className="glass-panel rounded-xl p-7 w-full max-w-sm text-slate-100 text-center border-red-500/40">
+        <h2 className="font-display text-3xl font-bold text-red-300 mb-2">{title}</h2>
+        <p className="text-xs text-slate-300 mb-6">{sub}</p>
+        <div className="flex flex-col gap-2.5">
+          <button type="button" onClick={onRespawn} className="game-btn game-btn-primary py-2.5 text-sm">
+            {ui.respawn}
+          </button>
+          <button type="button" onClick={onMainMenu} className="game-btn py-2.5 text-sm">
+            {ui.backToMenu}
+          </button>
+        </div>
       </div>
     </div>
-  </div>
-);
+  );
+};

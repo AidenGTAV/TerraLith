@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { PathServer, selectWildlifeChunkSpawnCoords } from './ai';
-import { CHUNK_SIZE, WEATHER_DEFS, type WeatherId } from './constants';
+import { BLOCK_IDS, CHUNK_SIZE, WEATHER_DEFS, type WeatherId } from './constants';
 import { createDefaultDirectorStats, createDefaultProfile, computePreferredStyle } from './storage';
 
 // Minimal mock VoxelWorld for deterministic HPA* pathfinding unit test
@@ -110,4 +110,74 @@ test('selectWildlifeChunkSpawnCoords populates multiple distant chunks outside s
   }
   assert.ok(spawnedChunks >= 6, `Expected herds across distant exploration chunks, got ${spawnedChunks}`);
 });
+
+test('PathServer routes around water pools instead of wading through deep water', () => {
+  const ps = new PathServer();
+  const waterCols = new Set<string>();
+  for (let z = -2; z <= 2; z++) {
+    waterCols.add(`4,${z}`);
+  }
+  const world = {
+    worldVersion: 1,
+    isSolid(wx: number, wy: number, _wz: number): boolean {
+      return Math.floor(wy) < 30 && !(waterCols.has(`${Math.floor(wx)},${Math.floor(_wz)}`) && Math.floor(wy) >= 28);
+    },
+    getBlock(wx: number, wy: number, wz: number): number {
+      const bx = Math.floor(wx);
+      const by = Math.floor(wy);
+      const bz = Math.floor(wz);
+      if (waterCols.has(`${bx},${bz}`) && by >= 28 && by <= 30) {
+        return BLOCK_IDS.WATER;
+      }
+      return by < 30 ? BLOCK_IDS.STONE : BLOCK_IDS.AIR;
+    },
+  };
+
+  const path = ps.findPathHPA(
+    world as never,
+    {
+      agentId: 2,
+      start: new THREE.Vector3(1.5, 30, 0.5),
+      goal: new THREE.Vector3(7.5, 30, 0.5),
+      allowDig: false,
+      allowTwoBlockDrop: false,
+      dangerMap: [],
+      priority: 1,
+      callback: () => {},
+    },
+    10
+  );
+
+  assert.ok(path !== null && path.length >= 2);
+  for (const pt of path) {
+    const bx = Math.floor(pt.x);
+    const bz = Math.floor(pt.z);
+    assert.equal(waterCols.has(`${bx},${bz}`), false, `Path stepped into water column (${bx},${bz})`);
+  }
+});
+
+test('Underwater seagrass and corals are water-logged plants with valid drops, fish & dolphin combat support', async () => {
+  const { isWaterLoggedPlant } = await import('./world');
+  const { getMeleeDamage } = await import('./rules');
+  const { AI_CONFIG, BLOCKS, WATER_LEVEL } = await import('./constants');
+
+  assert.equal(isWaterLoggedPlant(BLOCK_IDS.SEAGRASS), true);
+  assert.equal(isWaterLoggedPlant(BLOCK_IDS.CORAL_RED), true);
+  assert.equal(isWaterLoggedPlant(BLOCK_IDS.CORAL_BLUE), true);
+  assert.equal(isWaterLoggedPlant(BLOCK_IDS.CORAL_GOLD), true);
+  assert.equal(isWaterLoggedPlant(BLOCK_IDS.WATER), false);
+  assert.equal(isWaterLoggedPlant(BLOCK_IDS.TALL_GRASS), false);
+
+  for (const id of [BLOCK_IDS.SEAGRASS, BLOCK_IDS.CORAL_RED, BLOCK_IDS.CORAL_BLUE, BLOCK_IDS.CORAL_GOLD]) {
+    assert.equal(BLOCKS[id].crossBillboard, true);
+    assert.equal(BLOCKS[id].solid, false);
+    assert.ok(BLOCKS[id].drop);
+  }
+  assert.ok(WATER_LEVEL > 10);
+  assert.ok(AI_CONFIG.maxDolphins >= 4);
+  assert.ok(getMeleeDamage('sword', 'fish') >= 7);
+  assert.ok(getMeleeDamage('sword', 'dolphin') >= 7);
+});
+
+
 

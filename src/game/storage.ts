@@ -2,8 +2,8 @@
 // PERSISTENCE (localStorage): WORLD DIFFS, PLAYER, SETTINGS, AI PROFILE
 // ============================================================================
 
-import { DEFAULT_SETTINGS, SAVE_STORAGE_KEY, type GameMode, type GameSettings, type WeatherId } from './constants';
-import { type FurnaceState, type SlotArray } from './rules';
+import { DEFAULT_SETTINGS, SAVE_STORAGE_KEY, type GameMode, type GameSettings, type Language, type WeatherId } from './constants';
+import { createInitialArmorSlots, type ArmorSlots, type FurnaceState, type SlotArray } from './rules';
 
 export interface PlayerProfileStats {
   totalPlaySeconds: number;
@@ -44,6 +44,7 @@ export interface SaveGameData {
   };
   hotbarIndex: number;
   inventory: SlotArray;
+  armor?: ArmorSlots;
   timeOfDay: number; // 0..1
   weather: {
     current: WeatherId;
@@ -56,6 +57,7 @@ export interface SaveGameData {
   // Only edited block diffs: [chunkKey, [[localIndex, blockId], ...]]
   chunkDiffs: Array<[string, Array<[number, number]>]>;
   furnaces?: Record<string, FurnaceState>;
+  chests?: Record<string, SlotArray>;
   playerProfile: PlayerProfileStats;
   directorStats: DirectorSavedStats;
 }
@@ -93,24 +95,49 @@ export function computePreferredStyle(profile: PlayerProfileStats): PlayerProfil
   return 'balanced';
 }
 
-export function saveGameToStorage(data: SaveGameData, storage: Storage | null = typeof window !== 'undefined' ? window.localStorage : null): boolean {
-  if (!storage) return false;
+function getSafeLocalStorage(): Storage | null {
   try {
-    storage.setItem(SAVE_STORAGE_KEY, JSON.stringify(data));
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveGameToStorage(data: SaveGameData, storage?: Storage | null): boolean {
+  try {
+    const target = storage === undefined ? getSafeLocalStorage() : storage;
+    if (!target) return false;
+    target.setItem(SAVE_STORAGE_KEY, JSON.stringify(data));
     return true;
   } catch {
     return false;
   }
 }
 
-export function loadGameFromStorage(storage: Storage | null = typeof window !== 'undefined' ? window.localStorage : null): SaveGameData | null {
-  if (!storage) return null;
+export function loadGameFromStorage(storage?: Storage | null): SaveGameData | null {
   try {
-    const raw = storage.getItem(SAVE_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as SaveGameData;
+    let parsed: SaveGameData | null = null;
+    const target = storage === undefined ? getSafeLocalStorage() : storage;
+    let raw: string | null = null;
+    if (target) {
+      try {
+        raw = target.getItem(SAVE_STORAGE_KEY);
+      } catch {
+        raw = null;
+      }
+    }
+    if (raw) {
+      parsed = JSON.parse(raw) as SaveGameData;
+    } else if (typeof window !== 'undefined') {
+      const embedded = (window as unknown as { __TERRALITH_EMBEDDED_SAVE__?: SaveGameData }).__TERRALITH_EMBEDDED_SAVE__;
+      if (embedded && typeof embedded.seed === 'number' && embedded.player) {
+        parsed = embedded;
+      }
+    }
     if (!parsed || typeof parsed.seed !== 'number' || !parsed.player) return null;
     parsed.settings = { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) };
+    parsed.armor = { ...createInitialArmorSlots(), ...(parsed.armor || {}) };
     parsed.playerProfile = { ...createDefaultProfile(), ...(parsed.playerProfile || {}) };
     parsed.directorStats = { ...createDefaultDirectorStats(), ...(parsed.directorStats || {}) };
     return parsed;
@@ -119,19 +146,20 @@ export function loadGameFromStorage(storage: Storage | null = typeof window !== 
   }
 }
 
-export function deleteSaveFromStorage(storage: Storage | null = typeof window !== 'undefined' ? window.localStorage : null): void {
-  if (!storage) return;
+export function deleteSaveFromStorage(storage?: Storage | null): void {
   try {
-    storage.removeItem(SAVE_STORAGE_KEY);
+    const target = storage === undefined ? getSafeLocalStorage() : storage;
+    if (!target) return;
+    target.removeItem(SAVE_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
 }
 
-export function formatSaveTimestamp(iso: string): string {
+export function formatSaveTimestamp(iso: string, lang: Language = 'de'): string {
   try {
     const d = new Date(iso);
-    return d.toLocaleString('de-DE', {
+    return d.toLocaleString(lang === 'en' ? 'en-US' : 'de-DE', {
       day: '2-digit',
       month: '2-digit',
       year: 'numeric',

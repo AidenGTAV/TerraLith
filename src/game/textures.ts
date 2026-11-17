@@ -605,6 +605,326 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       }
       break;
     }
+
+    case TILE_INDEX.SEAGRASS: {
+      // Lush undulating emerald-teal ribbon seagrass blades with glowing midribs
+      let bladeMask = 0;
+      let bladeShade = 0.65;
+      let tipGlow = 0;
+      let midrib = 0;
+      for (let i = 0; i < 8; i++) {
+        const bx = 0.10 + (i / 7) * 0.80 + (hash2D(i, 1, 2101) - 0.5) * 0.06;
+        const maxH = 0.62 + hash2D(i, 2, 2111) * 0.34;
+        const wave = Math.sin(v * 7.5 + i * 1.4) * 0.065 * v;
+        const drift = (hash2D(i, 3, 2129) - 0.5) * 0.14 * v * v;
+        const halfW = 0.048 * (1.0 - v * 0.52);
+        const cx = bx + wave + drift;
+        const dist = Math.abs(u - cx);
+        if (v <= maxH && dist < halfW) {
+          bladeMask = 1;
+          const vNorm = v / maxH;
+          bladeShade = 0.62 + 0.38 * vNorm + (hash2D(i, 4, 2137) - 0.5) * 0.14;
+          tipGlow = smoothstep(maxH - 0.18, maxH, v);
+          midrib = dist < halfW * 0.28 ? 1.0 : 0.0;
+        }
+      }
+      if (bladeMask < 0.5) {
+        a = 0;
+        r = 34; g = 132; b = 96;
+        break;
+      }
+      r = (32 + tipGlow * 62 + midrib * 16) * bladeShade;
+      g = (152 + tipGlow * 68 + midrib * 28) * bladeShade;
+      b = (98 + tipGlow * 42 + midrib * 12) * bladeShade;
+      h = 0.48 + tipGlow * 0.25 + midrib * 0.12;
+      rough = 0.42 - midrib * 0.08;
+      ao = 0.68 + 0.32 * v;
+      break;
+    }
+
+    case TILE_INDEX.CORAL_RED: {
+      // Branching Crimson/Coral-Orange Fire Coral fan with bright living tips
+      const segments: Array<[number, number, number, number, number]> = [
+        [0.50, 0.00, 0.50, 0.30, 0.070],
+        [0.50, 0.28, 0.28, 0.58, 0.055],
+        [0.50, 0.28, 0.72, 0.56, 0.055],
+        [0.28, 0.56, 0.16, 0.84, 0.042],
+        [0.28, 0.56, 0.38, 0.88, 0.042],
+        [0.72, 0.54, 0.60, 0.86, 0.042],
+        [0.72, 0.54, 0.84, 0.82, 0.042],
+        [0.50, 0.34, 0.50, 0.72, 0.046],
+        [0.50, 0.70, 0.46, 0.92, 0.036],
+      ];
+      let hitD = 999;
+      let hitW = 0.05;
+      for (const [x1, y1, x2, y2, w] of segments) {
+        const vx = x2 - x1;
+        const vy = y2 - y1;
+        const len2 = vx * vx + vy * vy;
+        const t = clamp(((u - x1) * vx + (v - y1) * vy) / Math.max(1e-5, len2), 0, 1);
+        const px = x1 + vx * t;
+        const py = y1 + vy * t;
+        const d = Math.hypot(u - px, v - py) + (meso - 0.5) * 0.02;
+        if (d < w && d < hitD) {
+          hitD = d;
+          hitW = w;
+        }
+      }
+      if (hitD > hitW) {
+        a = 0;
+        r = 210; g = 55; b = 75;
+        break;
+      }
+      const pore = worley2D(u * 18, v * 18, 18, 2207);
+      const tipLight = smoothstep(0.45, 0.9, v);
+      const edgeRim = clamp(1.0 - hitD / hitW, 0, 1);
+      r = 198 + tipLight * 54 + (1 - pore.f1) * 18;
+      g = 38 + tipLight * 96 + (1 - pore.f1) * 14;
+      b = 64 + tipLight * 52 + (1 - pore.f1) * 16;
+      h = 0.45 + edgeRim * 0.45 - (pore.f1 < 0.25 ? 0.12 : 0);
+      rough = 0.52;
+      ao = 0.72 + 0.28 * v;
+      break;
+    }
+
+    case TILE_INDEX.CORAL_BLUE: {
+      // Upright Azure Organ-Pipe / Tube Coral cluster with glowing cyan polyp rims
+      const tubes: Array<[number, number, number, number]> = [
+        [0.20, 0.62, 0.085, 0.00],
+        [0.36, 0.84, 0.092, 0.02],
+        [0.52, 0.94, 0.098, 0.00],
+        [0.68, 0.78, 0.088, 0.01],
+        [0.83, 0.58, 0.078, 0.00],
+      ];
+      let inTube = false;
+      let isRim = false;
+      let isHollow = false;
+      let shade = 0.8;
+      for (const [cx, topH, hw, tilt] of tubes) {
+        const tx = cx + tilt * v;
+        const dx = Math.abs(u - tx);
+        const rimDist = Math.hypot((u - tx) / hw, (v - topH) / (hw * 0.55));
+        if (rimDist < 1.0) {
+          inTube = true;
+          if (rimDist < 0.58) isHollow = true;
+          else isRim = true;
+          shade = 1.0;
+          break;
+        }
+        if (v <= topH && dx < hw) {
+          inTube = true;
+          shade = 0.68 + 0.32 * (1.0 - dx / hw);
+          break;
+        }
+      }
+      if (!inTube) {
+        a = 0;
+        r = 40; g = 140; b = 220;
+        break;
+      }
+      const ridge = meso * 24;
+      if (isHollow) {
+        r = 16; g = 46; b = 92;
+        h = 0.2;
+        ao = 0.45;
+      } else if (isRim) {
+        r = 128; g = 236; b = 255;
+        h = 0.92;
+        ao = 1.0;
+      } else {
+        r = (36 + ridge * 0.6) * shade;
+        g = (138 + ridge) * shade + v * 28;
+        b = (232 + ridge * 0.5) * shade;
+        h = 0.55 + shade * 0.3;
+        ao = 0.72 + 0.28 * v;
+      }
+      rough = 0.44;
+      break;
+    }
+
+    case TILE_INDEX.CORAL_GOLD: {
+      // Golden-Amber Staghorn / Brain Fan Coral
+      const branches: Array<[number, number, number, number, number]> = [
+        [0.50, 0.00, 0.50, 0.26, 0.075],
+        [0.50, 0.24, 0.24, 0.48, 0.056],
+        [0.50, 0.24, 0.76, 0.46, 0.056],
+        [0.24, 0.46, 0.14, 0.76, 0.044],
+        [0.24, 0.46, 0.38, 0.78, 0.044],
+        [0.76, 0.44, 0.62, 0.80, 0.044],
+        [0.76, 0.44, 0.88, 0.72, 0.044],
+        [0.38, 0.76, 0.46, 0.94, 0.036],
+        [0.62, 0.78, 0.56, 0.93, 0.036],
+      ];
+      let hitD = 999;
+      let hitW = 0.05;
+      for (const [x1, y1, x2, y2, w] of branches) {
+        const vx = x2 - x1;
+        const vy = y2 - y1;
+        const len2 = vx * vx + vy * vy;
+        const t = clamp(((u - x1) * vx + (v - y1) * vy) / Math.max(1e-5, len2), 0, 1);
+        const px = x1 + vx * t;
+        const py = y1 + vy * t;
+        const d = Math.hypot(u - px, v - py) + (micro - 0.5) * 0.022;
+        if (d < w && d < hitD) {
+          hitD = d;
+          hitW = w;
+        }
+      }
+      if (hitD > hitW) {
+        a = 0;
+        r = 232; g = 175; b = 45;
+        break;
+      }
+      const polyp = speckle(u, v, 24, 0.76, 2311);
+      const tipLight = smoothstep(0.42, 0.92, v);
+      const edgeRim = clamp(1.0 - hitD / hitW, 0, 1);
+      r = 216 + tipLight * 38 + polyp * 24;
+      g = 138 + tipLight * 82 + polyp * 20;
+      b = 22 + tipLight * 68 + polyp * 14;
+      h = 0.46 + edgeRim * 0.42 + polyp * 0.08;
+      rough = 0.48;
+      ao = 0.74 + 0.26 * v;
+      break;
+    }
+
+    case TILE_INDEX.RUIN_BRICK: {
+      // Weathered ocean stone masonry with cyan-moss mortar seams & carved relief
+      const brickRow = Math.floor(v * 4.0);
+      const offsetU = (brickRow % 2) * 0.5;
+      const bu = (u * 2.0 + offsetU) % 1.0;
+      const bv = (v * 4.0) % 1.0;
+      const mortar = Math.min(Math.min(bu, 1 - bu) * 2.0, Math.min(bv, 1 - bv)) < 0.085 ? 1.0 : 0.0;
+      const moss = smoothstep(0.56, 0.76, fbm2D(u * 8, v * 8, 3, 2, 0.5, 6101, 8));
+      const grain = fbm2D(u * 14, v * 14, 3, 2, 0.5, 6113, 14);
+      const cracks = crackNetwork(u, v, 7, 6121);
+      r = 72 + grain * 42 - cracks * 22;
+      g = 94 + grain * 44 - cracks * 18;
+      b = 104 + grain * 42 - cracks * 14;
+      if (moss > 0.1) {
+        r = r * (1 - moss * 0.48) + 46 * moss * 0.48;
+        g = g * (1 - moss * 0.48) + 124 * moss * 0.48;
+        b = b * (1 - moss * 0.48) + 92 * moss * 0.48;
+      }
+      if (mortar > 0.5) {
+        r *= 0.62; g *= 0.68; b *= 0.72;
+      }
+      h = mortar > 0.5 ? 0.16 : 0.62 + grain * 0.24 - cracks * 0.22;
+      ao = mortar > 0.5 ? 0.52 : 0.84 + 0.16 * bevelMask(bu, bv, 0.12);
+      rough = mortar > 0.5 ? 0.94 : 0.78 - moss * 0.14;
+      break;
+    }
+
+    case TILE_INDEX.RUIN_LANTERN: {
+      // Glowing deep-sea aquamarine crystal framed in carved dark stone
+      const dx = Math.abs(u - 0.5);
+      const dy = Math.abs(v - 0.5);
+      const edge = Math.max(dx, dy);
+      const inFrame = edge > 0.39;
+      const pulse = fbm2D(u * 7, v * 7, 3, 2, 0.5, 6203, 7);
+      const centerGlow = 1.0 - smoothstep(0.08, 0.39, Math.hypot(u - 0.5, v - 0.5));
+      if (inFrame) {
+        const grain = fbm2D(u * 12, v * 12, 2, 2, 0.5, 6211, 12);
+        r = 66 + grain * 32;
+        g = 110 + grain * 36;
+        b = 118 + grain * 34;
+        h = 0.76 + grain * 0.14;
+        rough = 0.58;
+        ao = 0.85;
+      } else {
+        r = 128 + centerGlow * 96 + pulse * 28;
+        g = 228 + centerGlow * 27 + pulse * 18;
+        b = 226 + centerGlow * 29;
+        h = 0.38 + centerGlow * 0.32 + pulse * 0.12;
+        rough = 0.26;
+        ao = 1.0;
+      }
+      break;
+    }
+
+    case TILE_INDEX.CHEST_TOP: {
+      // Oak planks lid with iron corner bands
+      const dx = Math.min(u, 1 - u);
+      const dy = Math.min(v, 1 - v);
+      const ironBand = dx < 0.12 || dy < 0.12 || Math.abs(u - 0.5) < 0.045;
+      const woodGrain = directionalStreaks(u, v, 0, 2, 16, 6301, 16);
+      const plankSeam = Math.abs(((v * 4) % 1) - 0.5) > 0.45 ? 0.68 : 1.0;
+      if (ironBand) {
+        const metalNoise = fbm2D(u * 12, v * 12, 2, 2, 0.5, 6311, 12);
+        r = 78 + metalNoise * 36;
+        g = 84 + metalNoise * 34;
+        b = 92 + metalNoise * 34;
+        h = 0.82 + metalNoise * 0.1;
+        rough = 0.36;
+        metal = 0.78;
+        ao = 0.92;
+      } else {
+        r = (146 + woodGrain * 44) * plankSeam;
+        g = (98 + woodGrain * 30) * plankSeam;
+        b = (48 + woodGrain * 18) * plankSeam;
+        h = 0.56 + woodGrain * 0.16;
+        rough = 0.68;
+        ao = 0.88 * bevelMask(u, v, 0.08);
+      }
+      break;
+    }
+
+    case TILE_INDEX.CHEST_SIDE: {
+      // Oak plank chest wall with iron trim straps & horizontal lid seam
+      const dx = Math.min(u, 1 - u);
+      const dy = Math.min(v, 1 - v);
+      const lidSeam = Math.abs(v - 0.66) < 0.032;
+      const ironBand = dx < 0.11 || dy < 0.1;
+      const woodGrain = directionalStreaks(u, v, 0, 2, 16, 6323, 16);
+      if (lidSeam) {
+        r = 38; g = 26; b = 16;
+        h = 0.18; rough = 0.9; ao = 0.45;
+      } else if (ironBand) {
+        const mn = fbm2D(u * 12, v * 12, 2, 2, 0.5, 6329, 12);
+        r = 76 + mn * 34; g = 82 + mn * 34; b = 90 + mn * 34;
+        h = 0.8; rough = 0.36; metal = 0.78; ao = 0.9;
+      } else {
+        r = 142 + woodGrain * 42;
+        g = 94 + woodGrain * 28;
+        b = 46 + woodGrain * 16;
+        h = 0.55 + woodGrain * 0.15;
+        rough = 0.68;
+        ao = 0.86;
+      }
+      break;
+    }
+
+    case TILE_INDEX.CHEST_FRONT: {
+      // Chest front: iron rim + brass/gold clasp lock at center-top
+      const dx = Math.min(u, 1 - u);
+      const dy = Math.min(v, 1 - v);
+      const isLock = Math.abs(u - 0.5) < 0.095 && v > 0.44 && v < 0.74;
+      const lidSeam = Math.abs(v - 0.66) < 0.032 && !isLock;
+      const ironBand = dx < 0.11 || dy < 0.1;
+      const woodGrain = directionalStreaks(u, v, 0, 2, 16, 6343, 16);
+      if (isLock) {
+        const keyhole = Math.abs(u - 0.5) < 0.025 && v > 0.50 && v < 0.62;
+        if (keyhole) {
+          r = 28; g = 22; b = 16; h = 0.35; rough = 0.85;
+        } else {
+          r = 236; g = 186; b = 58; h = 0.94; rough = 0.24; metal = 0.88; ao = 1.0;
+        }
+      } else if (lidSeam) {
+        r = 38; g = 26; b = 16;
+        h = 0.18; rough = 0.9; ao = 0.45;
+      } else if (ironBand) {
+        const mn = fbm2D(u * 12, v * 12, 2, 2, 0.5, 6353, 12);
+        r = 76 + mn * 34; g = 82 + mn * 34; b = 90 + mn * 34;
+        h = 0.8; rough = 0.36; metal = 0.78; ao = 0.9;
+      } else {
+        r = 144 + woodGrain * 42;
+        g = 96 + woodGrain * 28;
+        b = 46 + woodGrain * 16;
+        h = 0.55 + woodGrain * 0.15;
+        rough = 0.68;
+        ao = 0.86;
+      }
+      break;
+    }
   }
 
   return {
@@ -621,7 +941,7 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
 
 export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBRAtlasSet {
   const pad = 4;
-  const gridCols = 5;
+  const gridCols = 6;
   const slotSize = tileSize + pad * 2;
   const atlasPx = gridCols * slotSize;
   const ss = tileSize <= 64 ? 4 : 2; // 4x4 supersampling up to 64x64, 2x2 for 128x128 (256x256 effective)
@@ -645,7 +965,7 @@ export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBR
   const imgO = ctxO.createImageData(atlasPx, atlasPx);
   const imgH = ctxH.createImageData(atlasPx, atlasPx);
 
-  const numTiles = 19;
+  const numTiles = 28;
   const tileAvgColors: THREE.Color[] = [];
   const heightBuf = new Float32Array(tileSize * tileSize);
 

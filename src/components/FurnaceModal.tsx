@@ -5,8 +5,9 @@ import {
   MAX_STACK,
   SMELTING_RECIPES,
   type GameMode,
-  type ItemDef,
+  type Language,
 } from '../game/constants';
+import { getCategoryLabel, getItemDescription, getItemName, getUI } from '../game/i18n';
 import {
   addItemToInventory,
   cloneSlots,
@@ -24,29 +25,25 @@ interface FurnaceModalProps {
   furnace: FurnaceState;
   icons: Record<string, string>;
   mode: GameMode;
+  language: Language;
   onUpdateSlots: (next: SlotArray) => void;
   onUpdateFurnace: (next: FurnaceState) => void;
   onPlayCraftSound?: () => void;
   onClose: () => void;
 }
 
-const CATEGORY_LABELS: Record<ItemDef['category'], string> = {
-  block: 'Baublock',
-  tool: 'Werkzeug',
-  material: 'Material',
-  food: 'Nahrung',
-};
-
 export const FurnaceModal: React.FC<FurnaceModalProps> = ({
   slots,
   furnace,
   icons,
   mode,
+  language,
   onUpdateSlots,
   onUpdateFurnace,
   onPlayCraftSound,
   onClose,
 }) => {
+  const ui = getUI(language);
   const [cursor, setCursor] = useState<InventorySlot | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoverItemId, setHoverItemId] = useState<string | null>(null);
@@ -57,7 +54,13 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
 
   const handleClose = () => {
     if (cursor) {
-      const added = addItemToInventory(slots, cursor.itemId, cursor.count, cursor.durability);
+      const added = addItemToInventory(
+        slots,
+        cursor.itemId,
+        cursor.count,
+        cursor.durability,
+        cursor.treasureTarget
+      );
       onUpdateSlots(added.slots);
     }
     onClose();
@@ -80,7 +83,6 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
     const button = e.button === 2 ? 'right' : 'left';
     const target = slots[index];
 
-    // Smart Shift+Click into Furnace Input or Fuel slot
     if (e.shiftKey && target) {
       if (SMELTING_RECIPES[target.itemId]) {
         const curIn = furnace.input;
@@ -133,7 +135,13 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
     e.preventDefault();
     const current = furnace[field];
     if (e.shiftKey && current) {
-      const added = addItemToInventory(slots, current.itemId, current.count, current.durability);
+      const added = addItemToInventory(
+        slots,
+        current.itemId,
+        current.count,
+        current.durability,
+        current.treasureTarget
+      );
       onUpdateSlots(added.slots);
       onUpdateFurnace({
         ...furnace,
@@ -198,6 +206,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
     const def = slot ? ITEMS[slot.itemId] : null;
     const dur = getDurabilityInfo(slot);
     const iconUrl = slot ? icons[slot.itemId] : undefined;
+    const itemName = slot ? getItemName(slot.itemId, language) : '';
     const isRare = def?.rareGlow;
     const durColor = dur
       ? dur.ratio > 0.55
@@ -220,7 +229,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           setHoverItemId(null);
           setHoverSlot(null);
         }}
-        aria-label={`${label}${def ? `: ${def.name} (${slot?.count})` : ' (leer)'}`}
+        aria-label={`${label}${def ? `: ${itemName} (${slot?.count})` : ''}`}
         className={`w-12 h-12 rounded-lg flex items-center justify-center relative transition-all duration-150 cursor-pointer
           bg-[#0b1017]/95 shadow-[inset_0_2px_6px_rgba(0,0,0,0.85),0_1px_0_rgba(255,255,255,0.06)]
           border ${
@@ -240,7 +249,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
         {iconUrl && (
           <img
             src={iconUrl}
-            alt={def?.name ?? ''}
+            alt={itemName}
             className={`w-9 h-9 object-contain pointer-events-none drop-shadow-[0_3px_4px_rgba(0,0,0,0.65)] ${
               dur ? 'mb-0.5' : ''
             }`}
@@ -280,7 +289,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3.5 mb-4 border-b border-white/10">
           <div>
             <h2 className="font-display text-2xl font-bold tracking-wide text-amber-100 flex items-center gap-2.5">
-              <span>Ofen · Braten &amp; Schmelzen</span>
+              <span>{ui.furnaceTitle}</span>
               <span
                 className={`text-[11px] font-sans font-semibold px-2 py-0.5 rounded border ${
                   isLit
@@ -288,16 +297,16 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                     : 'bg-slate-800/80 border-white/10 text-slate-400'
                 }`}
               >
-                {isLit ? `Glut aktiv · ${furnace.burnRemaining.toFixed(1)}s` : 'Bereit'}
+                {isLit ? `${ui.furnaceLit} · ${furnace.burnRemaining.toFixed(1)}s` : ui.furnaceIdle}
               </span>
             </h2>
             <div className="text-xs text-slate-400 mt-0.5 font-mono-tabular">
-              {mode === 'creative' ? 'Kreativ-Modus' : 'Überlebens-Modus'} · {usedSlots} / 36 Plätze belegt
+              {mode === 'creative' ? ui.modeCreative : ui.modeSurvival} · {usedSlots} / 36
             </div>
           </div>
 
           <button type="button" onClick={handleClose} className="game-btn px-3.5 py-1.5 text-xs">
-            Schließen (E)
+            {ui.close} (E)
           </button>
         </div>
 
@@ -306,18 +315,20 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           {/* Chamber */}
           <div className="md:col-span-5 rounded-xl bg-[#0b1017]/80 border border-white/10 p-4 flex items-center justify-center gap-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
             <div className="flex flex-col items-center gap-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Rohgut</span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                {ui.furnaceInput}
+              </span>
               {renderSlotBtn(
                 furnace.input,
                 'furnace-input',
-                'Input-Slot',
+                ui.furnaceInput,
                 (e) => handleFurnaceChamberMouseDown('input', e),
                 undefined,
                 'border-amber-400/35 hover:border-amber-300'
               )}
 
               {/* Flame Burn Meter */}
-              <div className="flex items-center gap-2 my-0.5" aria-label={`Brennstoff-Glut ${Math.round(burnRatio * 100)}%`}>
+              <div className="flex items-center gap-2 my-0.5">
                 <div className="w-7 h-7 rounded-md bg-[#070a0f] border border-white/10 flex items-center justify-center relative overflow-hidden">
                   <div
                     className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-orange-600/75 to-amber-400/75 transition-all duration-150"
@@ -339,12 +350,14 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
               {renderSlotBtn(
                 furnace.fuel,
                 'furnace-fuel',
-                'Brennstoff-Slot',
+                ui.furnaceFuel,
                 (e) => handleFurnaceChamberMouseDown('fuel', e),
                 undefined,
                 'border-orange-500/35 hover:border-orange-400'
               )}
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Brennstoff</span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                {ui.furnaceFuel}
+              </span>
             </div>
 
             {/* Cook Progress Arrow */}
@@ -356,9 +369,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 />
               </div>
               <svg
-                className={`w-7 h-7 transition-colors ${
-                  cookRatio > 0 ? 'text-amber-300' : 'text-slate-600'
-                }`}
+                className={`w-7 h-7 transition-colors ${cookRatio > 0 ? 'text-amber-300' : 'text-slate-600'}`}
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -369,14 +380,14 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 <path d="M5 12h14" />
                 <path d="m13 6 6 6-6 6" />
               </svg>
-              <span className="text-[10px] font-mono-tabular text-slate-400">
-                {Math.round(cookRatio * 100)}%
-              </span>
+              <span className="text-[10px] font-mono-tabular text-slate-400">{Math.round(cookRatio * 100)}%</span>
             </div>
 
             {/* Output Slot */}
             <div className="flex flex-col items-center gap-2">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/85">Ausgabe</span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/85">
+                {ui.furnaceResult}
+              </span>
               <button
                 type="button"
                 onMouseDown={handleOutputMouseDown}
@@ -389,10 +400,8 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                   setHoverItemId(null);
                   setHoverSlot(null);
                 }}
-                aria-label={`Ausgabe-Slot${
-                  furnace.output && ITEMS[furnace.output.itemId]
-                    ? `: ${ITEMS[furnace.output.itemId].name} (${furnace.output.count})`
-                    : ' (leer)'
+                aria-label={`${ui.furnaceResult}${
+                  furnace.output ? `: ${getItemName(furnace.output.itemId, language)}` : ''
                 }`}
                 className={`w-16 h-16 rounded-xl border-2 flex items-center justify-center relative transition-all cursor-pointer ${
                   furnace.output
@@ -403,7 +412,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 {furnace.output && icons[furnace.output.itemId] && (
                   <img
                     src={icons[furnace.output.itemId]}
-                    alt={ITEMS[furnace.output.itemId]?.name ?? ''}
+                    alt={getItemName(furnace.output.itemId, language)}
                     className="w-11 h-11 object-contain pointer-events-none drop-shadow-[0_3px_5px_rgba(0,0,0,0.75)]"
                   />
                 )}
@@ -413,7 +422,9 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                   </span>
                 )}
               </button>
-              <span className="text-[10px] text-slate-400">Shift-Klick nimmt alles</span>
+              <span className="text-[10px] text-slate-400">
+                {language === 'en' ? 'Shift-Click takes all' : 'Shift-Klick nimmt alles'}
+              </span>
             </div>
           </div>
 
@@ -421,7 +432,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           <div className="md:col-span-7 rounded-xl bg-[#0b1017]/75 border border-white/10 p-3.5 flex flex-col justify-between">
             <div>
               <div className="text-xs font-semibold uppercase tracking-wider text-amber-200/85 mb-2">
-                Braten &amp; Schmelzen
+                {ui.furnaceGuide}
               </div>
               <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                 {Object.values(SMELTING_RECIPES).map((rec) => {
@@ -434,13 +445,19 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                       className="flex items-center justify-between gap-2 text-[11px] rounded-md bg-slate-900/70 border border-white/8 px-2.5 py-1"
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
-                        {icons[inItem.id] && <img src={icons[inItem.id]} alt="" className="w-4 h-4 object-contain shrink-0" />}
-                        <span className="text-slate-300 whitespace-nowrap">{inItem.name}</span>
+                        {icons[inItem.id] && (
+                          <img src={icons[inItem.id]} alt="" className="w-4 h-4 object-contain shrink-0" />
+                        )}
+                        <span className="text-slate-300 whitespace-nowrap">{getItemName(inItem.id, language)}</span>
                       </div>
                       <span className="text-amber-400 shrink-0">→</span>
                       <div className="flex items-center gap-1.5 min-w-0">
-                        {icons[outItem.id] && <img src={icons[outItem.id]} alt="" className="w-4 h-4 object-contain shrink-0" />}
-                        <span className="text-amber-100 font-medium whitespace-nowrap">{outItem.name}</span>
+                        {icons[outItem.id] && (
+                          <img src={icons[outItem.id]} alt="" className="w-4 h-4 object-contain shrink-0" />
+                        )}
+                        <span className="text-amber-100 font-medium whitespace-nowrap">
+                          {getItemName(outItem.id, language)}
+                        </span>
                       </div>
                     </div>
                   );
@@ -449,9 +466,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
             </div>
 
             <div className="mt-2.5 pt-2 border-t border-white/10 text-[10px] text-slate-400 leading-relaxed">
-              <span className="text-orange-300 font-semibold">Brennstoffe:</span> Holzkohle ({FUEL_BURN_TIMES.charcoal}s),
-              Holz ({FUEL_BURN_TIMES.wood}s), Bretter ({FUEL_BURN_TIMES.planks}s), Stöcke ({FUEL_BURN_TIMES.sticks}s).
-              <span className="block text-slate-500 mt-0.5">Erze-Schmelzen wird automatisch unterstützt.</span>
+              {ui.furnaceValidFuels}
             </div>
           </div>
         </div>
@@ -459,14 +474,14 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
         {/* Main 3x9 Inventory Bag */}
         <div className="rounded-xl bg-[#0b1017]/65 border border-white/8 p-3.5 mb-3">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">Rucksack</span>
-            <span className="text-[11px] text-slate-400">
-              Shift+Klick füllt Rohgut bzw. Brennstoff direkt ein
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              {language === 'en' ? 'Backpack' : 'Rucksack'}
             </span>
+            <span className="text-[11px] text-slate-400">{ui.clickToTake}</span>
           </div>
           <div className="grid grid-cols-9 gap-1.5 justify-items-center">
             {slots.slice(9, 36).map((slot, i) =>
-              renderSlotBtn(slot, `f-inv-${i}`, `Inventar-Slot ${i + 1}`, (e) => handleInventoryMouseDown(i + 9, e))
+              renderSlotBtn(slot, `f-inv-${i}`, `Bag ${i + 1}`, (e) => handleInventoryMouseDown(i + 9, e))
             )}
           </div>
         </div>
@@ -474,17 +489,11 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
         {/* Hotbar Row */}
         <div className="rounded-xl bg-gradient-to-b from-amber-950/25 to-[#0b1017]/80 border border-amber-400/25 p-3.5 mb-3">
           <div className="text-xs font-semibold uppercase tracking-wider text-amber-200/90 mb-2">
-            Schnellleiste (Tasten 1–9)
+            Hotbar (1–9)
           </div>
           <div className="grid grid-cols-9 gap-1.5 justify-items-center">
             {slots.slice(0, 9).map((slot, i) =>
-              renderSlotBtn(
-                slot,
-                `f-hb-${i}`,
-                `Schnellleiste ${i + 1}`,
-                (e) => handleInventoryMouseDown(i, e),
-                i + 1
-              )
+              renderSlotBtn(slot, `f-hb-${i}`, `Hotbar ${i + 1}`, (e) => handleInventoryMouseDown(i, e), i + 1)
             )}
           </div>
         </div>
@@ -497,25 +506,26 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 {icons[inspectedItem.id] && (
                   <img src={icons[inspectedItem.id]} alt="" className="w-6 h-6 object-contain shrink-0" />
                 )}
-                <span className="text-xs font-semibold text-amber-100 shrink-0">{inspectedItem.name}</span>
+                <span className="text-xs font-semibold text-amber-100 shrink-0">
+                  {getItemName(inspectedItem.id, language)}
+                </span>
                 <span className="text-[11px] text-slate-400 truncate">
-                  {CATEGORY_LABELS[inspectedItem.category]} · {inspectedItem.description}
+                  {getCategoryLabel(inspectedItem.category, language)} ·{' '}
+                  {getItemDescription(inspectedItem.id, language)}
                 </span>
               </div>
               <div className="text-[11px] font-mono-tabular text-amber-300/90 shrink-0">
                 {inspectedItem.hungerRestore ? `+${inspectedItem.hungerRestore} Hunger` : ''}
                 {FUEL_BURN_TIMES[inspectedItem.id]
-                  ? `${inspectedItem.hungerRestore ? ' · ' : ''}Brenndauer ${FUEL_BURN_TIMES[inspectedItem.id]}s`
+                  ? `${inspectedItem.hungerRestore ? ' · ' : ''}${FUEL_BURN_TIMES[inspectedItem.id]}s`
                   : ''}
                 {inspectedItem.maxDurability && hoverSlot && hoverSlot.itemId === inspectedItem.id
-                  ? ` · Haltbarkeit ${hoverSlot.durability ?? inspectedItem.maxDurability}/${inspectedItem.maxDurability}`
+                  ? ` · ${hoverSlot.durability ?? inspectedItem.maxDurability}/${inspectedItem.maxDurability}`
                   : ''}
               </div>
             </>
           ) : (
-            <div className="text-xs text-slate-500">
-              Lege rohes Fleisch oder Holz oben ein und Brennstoff darunter.
-            </div>
+            <div className="text-xs text-slate-500">{ui.furnaceIdle}</div>
           )}
         </div>
       </div>

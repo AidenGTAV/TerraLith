@@ -12,14 +12,22 @@ import {
   WATER_LEVEL,
   type BlockId,
 } from './constants';
-import { clamp, getBiomeBlend, hash2D } from './noise';
-import { createAnimalRig, createZombieRig, type AnimalSpecies, type CreatureRig } from './models';
+import { clamp, getBiomeBlend, getOceanBlend, hash2D } from './noise';
+import {
+  createAnimalRig,
+  createDolphinRig,
+  createFishRig,
+  createZombieRig,
+  type AnimalSpecies,
+  type CreatureRig,
+  type FishSpecies,
+} from './models';
 import { type VoxelWorld } from './world';
 import { type ParticleSystem } from './particles';
 import { type ProceduralAudioEngine } from './audio';
 import { type DirectorSavedStats, type PlayerProfileStats, computePreferredStyle } from './storage';
 
-export type AgentKind = 'animal' | 'zombie';
+export type AgentKind = 'animal' | 'zombie' | 'fish' | 'dolphin';
 export type ZombieState = 'Dormant' | 'Wander' | 'Suspicious' | 'Investigate' | 'Hunt' | 'Siege' | 'Attack' | 'Retreat' | 'Burn';
 export type PackRole = 'none' | 'binder' | 'flanker' | 'rear';
 
@@ -72,7 +80,7 @@ export interface PersonalityTraits {
 export interface AIAgent {
   id: number;
   kind: AgentKind;
-  species: AnimalSpecies | 'zombie';
+  species: AnimalSpecies | FishSpecies | 'dolphin' | 'zombie';
   isBaby: boolean;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
@@ -286,8 +294,10 @@ export class PathServer {
       const y = base + dy;
       if (y <= 1 || y >= CHUNK_HEIGHT - 2) continue;
       const belowSolid = world.isSolid(bx, y - 1, bz);
-      const feetClear = !world.isSolid(bx, y, bz);
-      const headClear = !world.isSolid(bx, y + 1, bz);
+      const feetBlock = world.getBlock(bx, y, bz);
+      const headBlock = world.getBlock(bx, y + 1, bz);
+      const feetClear = !world.isSolid(bx, y, bz) && feetBlock !== BLOCK_IDS.WATER;
+      const headClear = !world.isSolid(bx, y + 1, bz) && headBlock !== BLOCK_IDS.WATER;
       if (belowSolid && feetClear && headClear) return y;
     }
     return null;
@@ -547,6 +557,8 @@ export class AIManager {
   private auctionTimer = 0;
   private playerEstVel = new THREE.Vector3();
   private populatedWildlifeChunks = new Set<string>();
+  private populatedFishChunks = new Set<string>();
+  private populatedDolphinChunks = new Set<string>();
 
   // Performance telemetry for F3/F6
   public lastPerceptionMs = 0;
@@ -613,6 +625,224 @@ export class AIManager {
         }
       }
     }
+
+    // Spawn an initial colorful fish school (all 4 species) in the Spawn Lake around (21, 15)
+    const fishOrder: FishSpecies[] = ['cod', 'salmon', 'clownfish', 'pufferfish', 'cod', 'salmon', 'clownfish', 'pufferfish'];
+    let fishPlaced = 0;
+    for (let r = 1; r <= 12 && fishPlaced < fishOrder.length; r++) {
+      for (let k = 0; k < 10 && fishPlaced < fishOrder.length; k++) {
+        const ang = (k / 10) * Math.PI * 2 + r * 0.45;
+        const fx = Math.floor(21 + Math.cos(ang) * r) + 0.5;
+        const fz = Math.floor(15 + Math.sin(ang) * r) + 0.5;
+        const fPos = this.findFishSpawnPos(fx, fz);
+        if (fPos) {
+          this.spawnFish(fishOrder[fishPlaced], fPos);
+          fishPlaced++;
+        }
+      }
+    }
+
+    // Spawn a playful initial Dolphin pod if Ocean water is already loaded near playerPos
+    let dolphinsPlaced = 0;
+    for (let r = 6; r <= 34 && dolphinsPlaced < 3; r += 4) {
+      for (let k = 0; k < 12 && dolphinsPlaced < 3; k++) {
+        const ang = (k / 12) * Math.PI * 2 + r * 0.3;
+        const dx = Math.floor(playerPos.x + Math.cos(ang) * r) + 0.5;
+        const dz = Math.floor(playerPos.z + Math.sin(ang) * r) + 0.5;
+        const dPos = this.findDolphinSpawnPos(dx, dz);
+        if (dPos) {
+          this.spawnDolphin(dPos);
+          dolphinsPlaced++;
+        }
+      }
+    }
+  }
+
+  public spawnFish(species: FishSpecies, pos: THREE.Vector3): AIAgent {
+    const rig = createFishRig(species);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const agent: AIAgent = {
+      id: this.nextEntityId++,
+      kind: 'fish',
+      species,
+      isBaby: false,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(Math.sin(Math.random() * Math.PI * 2) * 1.1, 0, Math.cos(Math.random() * Math.PI * 2) * 1.1),
+      yaw: Math.random() * Math.PI * 2,
+      hp: 4,
+      maxHp: 4,
+      hunger: 0.3,
+      age: Math.random() * 100,
+      onGround: false,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.4 + Math.random() * 0.5,
+        timidity: 0.5 + Math.random() * 0.4,
+        sociability: 0.7 + Math.random() * 0.3,
+        metabolism: 0.3,
+        stamina: 0.8,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0,
+      currentGoal: 'swim',
+      candidateGoal: 'swim',
+      candidateGoalTime: 0,
+      currentAction: 'swim',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Dormant',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6.28,
+      blinkTimer: 99,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: 999999,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 999999,
+      nextUtilityTick: 999999,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  private findFishSpawnPos(wx: number, wz: number): THREE.Vector3 | null {
+    const bx = Math.floor(wx);
+    const bz = Math.floor(wz);
+    if (!this.world.isWater(bx, WATER_LEVEL, bz)) return null;
+    if (!this.world.isWater(bx, WATER_LEVEL - 1, bz)) return null;
+    const isDeep = this.world.isWater(bx, WATER_LEVEL - 2, bz);
+    const spawnY = isDeep ? WATER_LEVEL - 1.1 : WATER_LEVEL - 0.55;
+    if (this.world.isSolid(bx, Math.floor(spawnY), bz)) return null;
+    return new THREE.Vector3(bx + 0.5, spawnY, bz + 0.5);
+  }
+
+  public spawnDolphin(pos: THREE.Vector3): AIAgent {
+    const rig = createDolphinRig();
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const agent: AIAgent = {
+      id: this.nextEntityId++,
+      kind: 'dolphin',
+      species: 'dolphin',
+      isBaby: false,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(Math.sin(Math.random() * Math.PI * 2) * 3.0, 0, Math.cos(Math.random() * Math.PI * 2) * 3.0),
+      yaw: Math.random() * Math.PI * 2,
+      hp: 14,
+      maxHp: 14,
+      hunger: 0.3,
+      age: Math.random() * 100,
+      onGround: false,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.85,
+        timidity: 0.2,
+        sociability: 0.9,
+        metabolism: 0.4,
+        stamina: 0.95,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0.7,
+      currentGoal: 'swim',
+      candidateGoal: 'swim',
+      candidateGoalTime: 0,
+      currentAction: 'swim',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Dormant',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 2.5 + Math.random() * 5.0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6.28,
+      blinkTimer: 99,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 4 + Math.random() * 9,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 999999,
+      nextUtilityTick: 999999,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  private findDolphinSpawnPos(wx: number, wz: number): THREE.Vector3 | null {
+    const bx = Math.floor(wx);
+    const bz = Math.floor(wz);
+    if (!this.world.isWater(bx, WATER_LEVEL, bz)) return null;
+    if (!this.world.isWater(bx, WATER_LEVEL - 1, bz)) return null;
+    if (!this.world.isWater(bx, WATER_LEVEL - 2, bz)) return null;
+    const oceanBlend = getOceanBlend(bx, bz, this.world.seed);
+    if (oceanBlend < 0.34) {
+      // Only allow in non-ocean basins if large open deep water (4+ blocks wide)
+      for (const [dx, dz] of [[4, 0], [-4, 0], [0, 4], [0, -4]]) {
+        if (!this.world.isWater(bx + dx, WATER_LEVEL - 1, bz + dz)) return null;
+      }
+    }
+    const spawnY = WATER_LEVEL - 0.85;
+    if (this.world.isSolid(bx, Math.floor(spawnY), bz)) return null;
+    return new THREE.Vector3(bx + 0.5, spawnY, bz + 0.5);
   }
 
   public spawnAnimal(species: AnimalSpecies, pos: THREE.Vector3, isBaby = false): AIAgent {
@@ -814,7 +1044,9 @@ export class AIManager {
     });
     if (agent.dangerMap.length > 16) agent.dangerMap.shift();
 
-    if (agent.kind === 'animal') {
+    if (agent.kind === 'fish' || agent.kind === 'dolphin') {
+      agent.panicUntil = this.simTime + 6.0;
+    } else if (agent.kind === 'animal') {
       agent.playerFamiliarity = 0; // Hit resets habituation immediately
       agent.panicUntil = this.simTime + 8.5;
       agent.callAnimTimer = 0.35;
@@ -879,7 +1111,8 @@ export class AIManager {
     isCreative: boolean,
     renderScale: number,
     createItemMeshFn: (itemId: string) => THREE.Group,
-    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void
+    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void,
+    playerInBoat = false
   ): void {
     this.simTime += dt;
     this.directorStats.lastFightAgoSec += dt;
@@ -918,10 +1151,10 @@ export class AIManager {
     // 3. AI-Director Pacing & Sector Spawning (§10.8)
     this.updateDirector(dt, playerPos, playerLookDir, playerHealth, playerHunger, sunElevation, renderScale);
 
-    // 4. Spatial hash busy tiles for group collision penalty
+    // 4. Spatial hash busy tiles for group collision penalty (skip aquatic creatures)
     this.pathServer.clearBusyTiles();
     for (const a of this.agents) {
-      if (!a.dead) this.pathServer.markBusyTile(a.pos.x, a.pos.z);
+      if (!a.dead && a.kind !== 'fish' && a.kind !== 'dolphin') this.pathServer.markBusyTile(a.pos.x, a.pos.z);
     }
 
     // 5. Auction-based Pack Role Assignment for Zombies (§9 & §10.6)
@@ -938,7 +1171,7 @@ export class AIManager {
     const isDawnOrDay = sunElevation > 0.08;
 
     for (const a of this.agents) {
-      if (a.dead) continue;
+      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin') continue;
       if (this.simTime >= a.nextPerceptionTick) {
         const dist = a.pos.distanceTo(playerPos);
         const interval = dist > AI_CONFIG.lodHalfDist ? 1 / AI_CONFIG.farTickHz : dist > AI_CONFIG.lodFullDist ? 0.4 : 1 / AI_CONFIG.perceptionHz;
@@ -951,7 +1184,7 @@ export class AIManager {
     // 7. Layer 2: Utility & Layer 3: HTN
     const tU0 = performance.now();
     for (const a of this.agents) {
-      if (a.dead) continue;
+      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin') continue;
       if (this.simTime >= a.nextUtilityTick) {
         const dist = a.pos.distanceTo(playerPos);
         a.nextUtilityTick = this.simTime + (dist > AI_CONFIG.lodHalfDist ? 2.0 : 0.32 + Math.random() * 0.12);
@@ -962,7 +1195,7 @@ export class AIManager {
 
     const tH0 = performance.now();
     for (const a of this.agents) {
-      if (a.dead) continue;
+      if (a.dead || a.kind === 'fish' || a.kind === 'dolphin') continue;
       this.stepHTN(a, playerPos, playerLookDir, isDawnOrDay, dt, onDamagePlayer);
     }
     this.lastHTNMs = performance.now() - tH0;
@@ -983,7 +1216,7 @@ export class AIManager {
         continue;
       }
 
-      // Despawn far idle zombies (§9) and distant wild animals so new chunk herds can spawn as player travels
+      // Despawn far idle zombies (§9), distant wild animals, and far fish
       const distP = a.pos.distanceTo(playerPos);
       if (a.kind === 'zombie' && distP > AI_CONFIG.zombieDespawnDist && this.simTime - a.lastKnownPlayerTime > AI_CONFIG.zombieDespawnIdleSec) {
         this.removeAgentScene(a);
@@ -993,6 +1226,24 @@ export class AIManager {
       if (a.kind === 'animal' && distP > 84) {
         this.removeAgentScene(a);
         this.agents.splice(i, 1);
+        continue;
+      }
+      if (a.kind === 'fish') {
+        if (distP > 72) {
+          this.removeAgentScene(a);
+          this.agents.splice(i, 1);
+          continue;
+        }
+        this.updateFishLocomotionAndAnim(a, dt, playerPos);
+        continue;
+      }
+      if (a.kind === 'dolphin') {
+        if (distP > 96) {
+          this.removeAgentScene(a);
+          this.agents.splice(i, 1);
+          continue;
+        }
+        this.updateDolphinLocomotionAndAnim(a, dt, playerPos, playerInBoat);
         continue;
       }
 
@@ -1069,11 +1320,65 @@ export class AIManager {
     const zCount = this.agents.filter((a) => a.kind === 'zombie' && !a.dead).length;
     let animalAgents = this.agents.filter((a) => a.kind === 'animal' && !a.dead);
     let nearbyAnimals = animalAgents.filter((a) => a.pos.distanceTo(playerPos) < 64).length;
+    const fishAgents = this.agents.filter((a) => a.kind === 'fish' && !a.dead);
+    const fishCap = Math.round(AI_CONFIG.maxFish * (renderScale < 0.8 ? 0.72 : 1.0));
+    const dolphinAgents = this.agents.filter((a) => a.kind === 'dolphin' && !a.dead);
+    const dolphinCap = Math.round(AI_CONFIG.maxDolphins * (renderScale < 0.8 ? 0.75 : 1.0));
 
-    // Prune unloaded chunks from wildlife memory so revisiting areas later repopulates cleanly
+    // Prune unloaded chunks from wildlife/fish/dolphin memory so revisiting areas later repopulates cleanly
     for (const cKey of this.populatedWildlifeChunks) {
       if (!this.world.chunks.has(cKey)) {
         this.populatedWildlifeChunks.delete(cKey);
+      }
+    }
+    for (const cKey of this.populatedFishChunks) {
+      if (!this.world.chunks.has(cKey)) {
+        this.populatedFishChunks.delete(cKey);
+      }
+    }
+    for (const cKey of this.populatedDolphinChunks) {
+      if (!this.world.chunks.has(cKey)) {
+        this.populatedDolphinChunks.delete(cKey);
+      }
+    }
+
+    // Populate water chunks with swimming fish shoals & ocean dolphin pods
+    for (const chunk of this.world.chunks.values()) {
+      if (!chunk.generated) continue;
+      if (!this.populatedFishChunks.has(chunk.key)) {
+        this.populatedFishChunks.add(chunk.key);
+        if (fishAgents.length < fishCap) {
+          const fishSpeciesList: FishSpecies[] = ['cod', 'salmon', 'clownfish', 'pufferfish'];
+          const sp = fishSpeciesList[Math.abs(chunk.cx * 7 + chunk.cz * 13) % fishSpeciesList.length];
+          let placedInChunk = 0;
+          for (let attempt = 0; attempt < 6 && placedInChunk < 2 && fishAgents.length < fishCap; attempt++) {
+            const fx = chunk.cx * CHUNK_SIZE + 2 + Math.floor(hash2D(chunk.cx + attempt, chunk.cz, this.world.seed + 8111) * 12);
+            const fz = chunk.cz * CHUNK_SIZE + 2 + Math.floor(hash2D(chunk.cx, chunk.cz + attempt, this.world.seed + 8123) * 12);
+            const fPos = this.findFishSpawnPos(fx, fz);
+            if (fPos) {
+              const f = this.spawnFish(sp, fPos);
+              fishAgents.push(f);
+              placedInChunk++;
+            }
+          }
+        }
+      }
+
+      if (!this.populatedDolphinChunks.has(chunk.key)) {
+        this.populatedDolphinChunks.add(chunk.key);
+        if (dolphinAgents.length < dolphinCap && hash2D(chunk.cx, chunk.cz, this.world.seed + 8443) < 0.52) {
+          let placedDolphins = 0;
+          for (let attempt = 0; attempt < 5 && placedDolphins < 2 && dolphinAgents.length < dolphinCap; attempt++) {
+            const dx = chunk.cx * CHUNK_SIZE + 3 + Math.floor(hash2D(chunk.cx + attempt, chunk.cz, this.world.seed + 8467) * 10);
+            const dz = chunk.cz * CHUNK_SIZE + 3 + Math.floor(hash2D(chunk.cx, chunk.cz + attempt, this.world.seed + 8479) * 10);
+            const dPos = this.findDolphinSpawnPos(dx, dz);
+            if (dPos) {
+              const dol = this.spawnDolphin(dPos);
+              dolphinAgents.push(dol);
+              placedDolphins++;
+            }
+          }
+        }
       }
     }
 
@@ -1198,7 +1503,7 @@ export class AIManager {
 
   private findAnimalSpawnSurfaceY(wx: number, wz: number): number | null {
     const sy = this.world.getSurfaceY(wx, wz);
-    if (sy <= WATER_LEVEL) return null;
+    if (sy <= WATER_LEVEL + 1) return null;
     const ground = this.world.getBlock(wx, sy - 1, wz);
     if (ground !== BLOCK_IDS.GRASS_BLOCK && ground !== BLOCK_IDS.DIRT) return null;
     if (this.world.isSolid(wx, sy, wz) || this.world.isSolid(wx, sy + 1, wz)) return null;
@@ -1884,10 +2189,16 @@ export class AIManager {
       a.stuckTimer = 0;
     }
 
-    // Apply horizontal velocity & step-up / gravity
-    a.vel.x = THREE.MathUtils.lerp(a.vel.x, desiredVx, Math.min(1, dt * 8));
-    a.vel.z = THREE.MathUtils.lerp(a.vel.z, desiredVz, Math.min(1, dt * 8));
-    a.vel.y -= 24 * dt;
+    // Apply horizontal velocity & step-up / water buoyancy / gravity
+    const inWater = this.world.isWater(a.pos.x, a.pos.y + 0.35, a.pos.z);
+    const speedDrag = inWater ? 0.68 : 1.0;
+    a.vel.x = THREE.MathUtils.lerp(a.vel.x, desiredVx * speedDrag, Math.min(1, dt * 8));
+    a.vel.z = THREE.MathUtils.lerp(a.vel.z, desiredVz * speedDrag, Math.min(1, dt * 8));
+    if (inWater) {
+      a.vel.y = THREE.MathUtils.clamp(a.vel.y + 30.0 * dt, -4.0, 2.8);
+    } else {
+      a.vel.y -= 24 * dt;
+    }
 
     const nx = a.pos.x + a.vel.x * dt;
     const nz = a.pos.z + a.vel.z * dt;
@@ -1895,7 +2206,7 @@ export class AIManager {
 
     // Step up 1-block ledges automatically
     if (this.world.isSolid(nx, footY, nz)) {
-      if (!this.world.isSolid(nx, footY + 1, nz) && !this.world.isSolid(nx, footY + 2, nz) && a.onGround) {
+      if (!this.world.isSolid(nx, footY + 1, nz) && !this.world.isSolid(nx, footY + 2, nz) && (a.onGround || inWater)) {
         a.vel.y = 7.0;
         a.onGround = false;
       }
@@ -2047,6 +2358,275 @@ export class AIManager {
     }
   }
 
+  private updateFishLocomotionAndAnim(a: AIAgent, dt: number, playerPos: THREE.Vector3): void {
+    const t = this.simTime;
+    a.hitFlashTimer = Math.max(0, a.hitFlashTimer - dt);
+    const isPanic = a.panicUntil > t;
+
+    // Gentle wandering & turning inside water
+    a.strafeTimer -= dt;
+    if (a.strafeTimer <= 0) {
+      a.strafeTimer = 1.6 + Math.random() * 2.8;
+      a.strafeDir = (Math.random() - 0.5) * 2.2; // desired yaw rate
+    }
+
+    const distToPlayer = a.pos.distanceTo(playerPos);
+    let desiredSpeed = isPanic ? 3.4 : a.species === 'salmon' ? 1.55 : a.species === 'cod' ? 1.25 : 1.05;
+    if (!isPanic && distToPlayer < 4.5) {
+      desiredSpeed *= 1.5;
+    }
+
+    // Steer away from player when close or panicked
+    if (distToPlayer < 5.5 && (isPanic || distToPlayer < 3.2)) {
+      const awayYaw = Math.atan2(a.pos.x - playerPos.x, a.pos.z - playerPos.z);
+      let diff = awayYaw - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 5.0);
+    } else {
+      a.yaw += a.strafeDir * dt * 0.65;
+    }
+
+    // Look ahead to stay inside water and avoid solid terrain or shores
+    const fwdX = Math.sin(a.yaw);
+    const fwdZ = Math.cos(a.yaw);
+    const probeX = a.pos.x + fwdX * 1.15;
+    const probeZ = a.pos.z + fwdZ * 1.15;
+    const probeY = Math.floor(a.pos.y);
+    const probeIsWater = this.world.isWater(probeX, probeY, probeZ) && !this.world.isSolid(probeX, probeY, probeZ);
+
+    if (!probeIsWater) {
+      // Try left or right clear water, otherwise reverse smoothly
+      const leftYaw = a.yaw + Math.PI * 0.45;
+      const rightYaw = a.yaw - Math.PI * 0.45;
+      const lx = a.pos.x + Math.sin(leftYaw) * 1.15;
+      const lz = a.pos.z + Math.cos(leftYaw) * 1.15;
+      const rx = a.pos.x + Math.sin(rightYaw) * 1.15;
+      const rz = a.pos.z + Math.cos(rightYaw) * 1.15;
+      if (this.world.isWater(lx, probeY, lz) && !this.world.isSolid(lx, probeY, lz)) {
+        a.yaw += dt * 4.5;
+      } else if (this.world.isWater(rx, probeY, rz) && !this.world.isSolid(rx, probeY, rz)) {
+        a.yaw -= dt * 4.5;
+      } else {
+        a.yaw += Math.PI * 0.75 * dt * 4.0;
+      }
+      desiredSpeed *= 0.45;
+    }
+
+    const dirX = Math.sin(a.yaw);
+    const dirZ = Math.cos(a.yaw);
+    a.vel.x = THREE.MathUtils.lerp(a.vel.x, dirX * desiredSpeed, Math.min(1, dt * 5.0));
+    a.vel.z = THREE.MathUtils.lerp(a.vel.z, dirZ * desiredSpeed, Math.min(1, dt * 5.0));
+
+    // Vertical swimming target between surface - 0.35 and bottom
+    const targetBandY = WATER_LEVEL - 0.55 + Math.sin(t * 0.9 + a.id * 1.7) * 0.45;
+    const inWaterHere = this.world.isWater(a.pos.x, Math.floor(a.pos.y), a.pos.z);
+    if (!inWaterHere) {
+      // Flop down if above water
+      a.vel.y -= 14 * dt;
+    } else {
+      a.vel.y = THREE.MathUtils.lerp(a.vel.y, (targetBandY - a.pos.y) * 1.4, Math.min(1, dt * 3.0));
+    }
+
+    const nx = a.pos.x + a.vel.x * dt;
+    const ny = a.pos.y + a.vel.y * dt;
+    const nz = a.pos.z + a.vel.z * dt;
+
+    if (!this.world.isSolid(nx, Math.floor(a.pos.y), a.pos.z)) a.pos.x = nx;
+    else a.yaw += Math.PI * 0.6;
+
+    if (!this.world.isSolid(a.pos.x, Math.floor(a.pos.y), nz)) a.pos.z = nz;
+    else a.yaw += Math.PI * 0.6;
+
+    const clampedY = Math.min(WATER_LEVEL + 0.3, ny);
+    if (!this.world.isSolid(a.pos.x, Math.floor(clampedY - 0.12), a.pos.z)) {
+      a.pos.y = clampedY;
+    } else {
+      a.vel.y = Math.max(0.4, a.vel.y);
+    }
+
+    // Apply transform & procedural fin/tail animation
+    a.rig.root.position.copy(a.pos);
+    a.rig.root.rotation.y = a.yaw;
+
+    const swimFreq = isPanic ? 18 : 8.5;
+    const tailAmp = isPanic ? 0.55 : 0.34;
+    a.walkPhase += dt * swimFreq;
+    if (a.rig.tailPivot) {
+      a.rig.tailPivot.rotation.y = Math.sin(a.walkPhase) * tailAmp;
+    }
+    a.rig.bodyPivot.rotation.y = Math.sin(a.walkPhase + Math.PI * 0.4) * 0.06;
+    a.rig.bodyPivot.rotation.z = Math.sin(t * 2.2 + a.id) * 0.05;
+
+    // Pectoral fins flutter
+    for (let f = 0; f < a.rig.wingPivots.length; f++) {
+      const sign = f === 0 ? -1 : 1;
+      a.rig.wingPivots[f].rotation.y = sign * (0.18 + Math.sin(a.walkPhase * 0.8 + f) * 0.25);
+    }
+
+    // Pufferfish defensive inflation when threatened or player swims close
+    if (a.species === 'pufferfish') {
+      const puffTarget = isPanic || distToPlayer < 3.4 ? 1.42 : 1.0;
+      const curScale = a.rig.bodyPivot.scale.x;
+      const nextScale = THREE.MathUtils.lerp(curScale, puffTarget, Math.min(1, dt * 6));
+      a.rig.bodyPivot.scale.setScalar(nextScale);
+    }
+
+    // Hit flash tint
+    for (const mat of a.rig.materials) {
+      if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
+      else mat.emissive.setHex(0x000000);
+    }
+  }
+
+  private updateDolphinLocomotionAndAnim(
+    a: AIAgent,
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerInBoat: boolean
+  ): void {
+    const t = this.simTime;
+    a.hitFlashTimer = Math.max(0, a.hitFlashTimer - dt);
+    a.lungeCooldown = Math.max(0, a.lungeCooldown - dt);
+    const isPanic = a.panicUntil > t;
+
+    a.strafeTimer -= dt;
+    if (a.strafeTimer <= 0) {
+      a.strafeTimer = 1.8 + Math.random() * 2.4;
+      a.strafeDir = (Math.random() - 0.5) * 1.4;
+    }
+
+    const distToPlayer = a.pos.distanceTo(playerPos);
+    const playerNearWater = playerInBoat || this.world.isWater(playerPos.x, WATER_LEVEL, playerPos.z);
+
+    // Occasional cheerful dolphin chirp near player
+    if (t >= a.nextCallTime && distToPlayer < 26) {
+      a.nextCallTime = t + 7 + Math.random() * 10;
+      this.audio.playDolphinCall(a.pos);
+    }
+
+    let desiredSpeed = isPanic ? 6.0 : playerInBoat && distToPlayer < 24 ? 5.1 : 3.6;
+
+    // Steering: flee if struck, playfully orbit boats/swimmers, otherwise cruise open ocean
+    if (isPanic && distToPlayer < 20) {
+      const awayYaw = Math.atan2(a.pos.x - playerPos.x, a.pos.z - playerPos.z);
+      let diff = awayYaw - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 4.5);
+    } else if (playerNearWater && distToPlayer > 5.5 && distToPlayer < 28) {
+      const orbitSide = a.id % 2 === 0 ? 1 : -1;
+      const toPlayerYaw = Math.atan2(playerPos.x - a.pos.x, playerPos.z - a.pos.z);
+      const orbitBias = distToPlayer < 10.5 ? orbitSide * 0.95 : 0;
+      let diff = toPlayerYaw + orbitBias - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 2.8);
+    } else {
+      a.yaw += a.strafeDir * dt * 0.55;
+    }
+
+    // Water-only lookahead steering
+    const fwdX = Math.sin(a.yaw);
+    const fwdZ = Math.cos(a.yaw);
+    const probeX = a.pos.x + fwdX * 2.2;
+    const probeZ = a.pos.z + fwdZ * 2.2;
+    const probeOk =
+      this.world.isWater(probeX, WATER_LEVEL, probeZ) &&
+      this.world.isWater(probeX, WATER_LEVEL - 1, probeZ) &&
+      !this.world.isSolid(probeX, WATER_LEVEL - 1, probeZ);
+
+    if (!probeOk) {
+      const leftYaw = a.yaw + Math.PI * 0.45;
+      const rightYaw = a.yaw - Math.PI * 0.45;
+      const lOk = this.world.isWater(a.pos.x + Math.sin(leftYaw) * 2.2, WATER_LEVEL - 1, a.pos.z + Math.cos(leftYaw) * 2.2);
+      const rOk = this.world.isWater(a.pos.x + Math.sin(rightYaw) * 2.2, WATER_LEVEL - 1, a.pos.z + Math.cos(rightYaw) * 2.2);
+      if (lOk) a.yaw += dt * 4.2;
+      else if (rOk) a.yaw -= dt * 4.2;
+      else a.yaw += Math.PI * 0.8 * dt * 4.0;
+      desiredSpeed *= 0.65;
+    }
+
+    const inWaterNow = this.world.isWater(a.pos.x, Math.floor(a.pos.y), a.pos.z);
+    const wasAirborne = a.pos.y > WATER_LEVEL + 0.72;
+
+    // Breaching leap out of open water!
+    if (
+      inWaterNow &&
+      probeOk &&
+      a.lungeCooldown <= 0 &&
+      a.pos.y > WATER_LEVEL - 1.35 &&
+      !this.world.isSolid(a.pos.x, WATER_LEVEL + 2, a.pos.z)
+    ) {
+      a.lungeCooldown = 5.5 + Math.random() * 6.5;
+      a.vel.y = 6.6 + Math.random() * 1.4;
+      desiredSpeed = 5.6;
+      if (distToPlayer < 42) {
+        this.audio.playWaterSplash(0.75, a.pos, true);
+        if (Math.random() < 0.75) this.audio.playDolphinCall(a.pos);
+        this.particles.spawnBurst(a.pos.x, WATER_LEVEL + 0.9, a.pos.z, new THREE.Color(0xdbf0ff), 10, 2.8, 0.12, 0.75);
+      }
+    }
+
+    const dirX = Math.sin(a.yaw);
+    const dirZ = Math.cos(a.yaw);
+    a.vel.x = THREE.MathUtils.lerp(a.vel.x, dirX * desiredSpeed, Math.min(1, dt * 4.5));
+    a.vel.z = THREE.MathUtils.lerp(a.vel.z, dirZ * desiredSpeed, Math.min(1, dt * 4.5));
+
+    if (!inWaterNow || a.pos.y > WATER_LEVEL + 0.6) {
+      // Airborne breaching arc
+      a.vel.y -= 16.5 * dt;
+    } else {
+      const targetSwimY = WATER_LEVEL - 0.65 + Math.sin(t * 1.1 + a.id * 1.9) * 0.5;
+      a.vel.y = THREE.MathUtils.lerp(a.vel.y, (targetSwimY - a.pos.y) * 1.8, Math.min(1, dt * 3.2));
+    }
+
+    const nx = a.pos.x + a.vel.x * dt;
+    const ny = a.pos.y + a.vel.y * dt;
+    const nz = a.pos.z + a.vel.z * dt;
+
+    if (!this.world.isSolid(nx, Math.floor(Math.min(a.pos.y, WATER_LEVEL)), a.pos.z)) a.pos.x = nx;
+    else a.yaw += Math.PI * 0.65;
+
+    if (!this.world.isSolid(a.pos.x, Math.floor(Math.min(a.pos.y, WATER_LEVEL)), nz)) a.pos.z = nz;
+    else a.yaw += Math.PI * 0.65;
+
+    if (!this.world.isSolid(a.pos.x, Math.floor(ny - 0.2), a.pos.z)) {
+      a.pos.y = ny;
+    } else {
+      a.vel.y = Math.max(0.6, a.vel.y);
+    }
+
+    const nowAirborne = a.pos.y > WATER_LEVEL + 0.72;
+    if (wasAirborne && !nowAirborne && a.vel.y < -1.2 && distToPlayer < 42) {
+      this.audio.playWaterSplash(0.85, a.pos, false);
+      this.particles.spawnBurst(a.pos.x, WATER_LEVEL + 0.9, a.pos.z, new THREE.Color(0xdbf0ff), 12, 3.1, 0.13, 0.8);
+    }
+
+    // Apply transform, pitch along trajectory & cetacean vertical fluke animation
+    a.rig.root.position.copy(a.pos);
+    a.rig.root.rotation.y = a.yaw;
+
+    const horizSpeed = Math.hypot(a.vel.x, a.vel.z);
+    const targetPitch = -THREE.MathUtils.clamp(Math.atan2(a.vel.y, Math.max(1.2, horizSpeed)), -0.78, 0.78);
+    a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, targetPitch, Math.min(1, dt * 8));
+
+    a.walkPhase += dt * (isPanic ? 14 : 7.5);
+    if (a.rig.tailPivot) {
+      // Dolphins swim with vertical up/down fluke strokes!
+      a.rig.tailPivot.rotation.x = Math.sin(a.walkPhase) * 0.42;
+    }
+    a.rig.headPivot.rotation.x = Math.sin(a.walkPhase + 0.9) * 0.08;
+    for (let f = 0; f < a.rig.wingPivots.length; f++) {
+      a.rig.wingPivots[f].rotation.x = Math.sin(a.walkPhase + 0.4) * 0.18;
+    }
+
+    for (const mat of a.rig.materials) {
+      if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
+      else mat.emissive.setHex(0x000000);
+    }
+  }
+
   private rallyNearbyZombies(caller: AIAgent, targetPos: THREE.Vector3): void {
     if (this.simTime - caller.lastRallyTime < 4.5) return;
     caller.lastRallyTime = this.simTime;
@@ -2078,6 +2658,20 @@ export class AIManager {
         this.spawnDroppedItem('raw_chicken', 1, dropPos, createItemMeshFn('raw_chicken'));
         this.spawnDroppedItem('feather', 1 + (Math.random() < 0.5 ? 1 : 0), dropPos.clone().add(new THREE.Vector3(0.2, 0, 0)), createItemMeshFn('feather'));
       }
+    } else if (a.kind === 'fish') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.2, 0));
+      const dropItem =
+        a.species === 'cod'
+          ? 'raw_cod'
+          : a.species === 'salmon'
+            ? 'raw_salmon'
+            : a.species === 'clownfish'
+              ? 'clownfish'
+              : 'pufferfish';
+      this.spawnDroppedItem(dropItem, 1, dropPos, createItemMeshFn(dropItem));
+    } else if (a.kind === 'dolphin') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.25, 0));
+      this.spawnDroppedItem('raw_cod', 1 + (Math.random() < 0.5 ? 1 : 0), dropPos, createItemMeshFn('raw_cod'));
     }
     this.particles.spawnBurst(a.pos.x, a.pos.y + 0.6, a.pos.z, new THREE.Color(0.85, 0.85, 0.85), 10, 2.2, 0.16);
     this.removeAgentScene(a);
@@ -2104,7 +2698,7 @@ export class AIManager {
 
     for (const a of this.agents) {
       if (a.dead) continue;
-      if (a.kind === 'animal') {
+      if (a.kind === 'animal' || a.kind === 'fish' || a.kind === 'dolphin') {
         animals++;
         animalActs[a.currentAction] = (animalActs[a.currentAction] || 0) + 1;
       } else {

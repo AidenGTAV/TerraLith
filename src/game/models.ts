@@ -3,11 +3,12 @@
 // ============================================================================
 
 import * as THREE from 'three';
-import { BLOCKS, ITEMS, type BlockId } from './constants';
+import { BLOCKS, ITEMS, type ArmorTier, type BlockId } from './constants';
 import { clamp, directionalStreaks, fbm2D, hash2D, smoothstep, speckle, worley2D } from './noise';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
 
 export type AnimalSpecies = 'pig' | 'cow' | 'sheep' | 'chicken';
+export type FishSpecies = 'cod' | 'salmon' | 'clownfish' | 'pufferfish';
 
 export interface CreatureRig {
   root: THREE.Group;
@@ -359,6 +360,213 @@ function buildSharedMaterialLib() {
     };
   });
 
+  // Cod scales (olive-slate dorsal fading to silver-cream flank)
+  const fishCodMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const scale = Math.sin(u * 38) * Math.sin(v * 38) * 0.5 + 0.5;
+    const dorsal = smoothstep(0.35, 0.78, v);
+    const mottling = fbm2D(u * 8, v * 8, 2, 2, 0.5, 1409) * 22;
+    return {
+      r: THREE.MathUtils.lerp(202, 114, dorsal) + scale * 16 + mottling * 0.5,
+      g: THREE.MathUtils.lerp(194, 118, dorsal) + scale * 16 + mottling * 0.5,
+      b: THREE.MathUtils.lerp(168, 92, dorsal) + scale * 14,
+      rough: 0.34 - scale * 0.08,
+      metal: 0.28,
+      h: 0.45 + scale * 0.35,
+    };
+  });
+
+  // Salmon scales (blue-teal back, warm rose-silver side, dark spots)
+  const fishSalmonMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const scale = Math.sin(u * 42) * Math.sin(v * 42) * 0.5 + 0.5;
+    const dorsal = smoothstep(0.45, 0.85, v);
+    const spot = speckle(u, v, 14, 0.82, 1433);
+    const rBase = THREE.MathUtils.lerp(218, 56, dorsal) - spot * 72;
+    const gBase = THREE.MathUtils.lerp(136, 98, dorsal) - spot * 48;
+    const bBase = THREE.MathUtils.lerp(132, 108, dorsal) - spot * 42;
+    return {
+      r: rBase + scale * 14,
+      g: gBase + scale * 14,
+      b: bBase + scale * 14,
+      rough: 0.30 - scale * 0.08,
+      metal: 0.30,
+      h: 0.48 + scale * 0.32,
+    };
+  });
+
+  // Clownfish scales (vivid reef orange with crisp white vertical bands)
+  const fishClownMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const scale = Math.sin(u * 36) * Math.sin(v * 36) * 0.5 + 0.5;
+    const inBand = (u > 0.24 && u < 0.38) || (u > 0.64 && u < 0.78);
+    const bandEdge = (Math.abs(u - 0.24) < 0.035 || Math.abs(u - 0.38) < 0.035 || Math.abs(u - 0.64) < 0.035 || Math.abs(u - 0.78) < 0.035);
+    if (inBand) {
+      return { r: 244, g: 244, b: 248, rough: 0.32, metal: 0.1, h: 0.62 };
+    }
+    if (bandEdge) {
+      return { r: 28, g: 26, b: 30, rough: 0.42, metal: 0.05, h: 0.45 };
+    }
+    return {
+      r: 246 + scale * 8,
+      g: 108 + scale * 22 - (1 - v) * 14,
+      b: 28 + scale * 10,
+      rough: 0.34,
+      metal: 0.12,
+      h: 0.5 + scale * 0.3,
+    };
+  });
+
+  // Pufferfish skin (golden-tan back, cream belly, dark speckles)
+  const fishPufferMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const belly = smoothstep(0.45, 0.15, v);
+    const spot = speckle(u, v, 12, 0.74, 1471) * (1 - belly);
+    return {
+      r: THREE.MathUtils.lerp(228, 244, belly) - spot * 115,
+      g: THREE.MathUtils.lerp(186, 232, belly) - spot * 95,
+      b: THREE.MathUtils.lerp(82, 186, belly) - spot * 48,
+      rough: 0.52,
+      metal: 0.05,
+      h: 0.45 + spot * 0.38,
+    };
+  });
+
+  // Cooked fish fillet
+  const fishCookedMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const flake = directionalStreaks(u, v, 0.25, 4, 24, 1511, 8);
+    const sear = Math.sin((u + v * 0.3) * 24) > 0.75 ? 1.0 : 0.0;
+    return {
+      r: (218 + flake * 28) * (sear ? 0.68 : 1.0),
+      g: (158 + flake * 26) * (sear ? 0.62 : 1.0),
+      b: (96 + flake * 18) * (sear ? 0.56 : 1.0),
+      rough: 0.38 + sear * 0.25,
+      metal: 0.0,
+      h: 0.5 + flake * 0.32,
+    };
+  });
+
+  // Dolphin sleek wet blue-slate dorsal skin
+  const dolphinBackMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const sheen = fbm2D(u * 6, v * 6, 2, 2.0, 0.5, 1601);
+    const streak = directionalStreaks(u, v, 0.0, 4, 14, 1613, 8);
+    return {
+      r: 72 + sheen * 24 + streak * 10,
+      g: 112 + sheen * 28 + streak * 12,
+      b: 146 + sheen * 32 + streak * 14,
+      rough: 0.22 - sheen * 0.06,
+      metal: 0.08,
+      h: 0.52 + sheen * 0.25,
+    };
+  });
+
+  // Dolphin pale silver-pearl belly
+  const dolphinBellyMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const sheen = fbm2D(u * 5, v * 5, 2, 2.0, 0.5, 1627);
+    return {
+      r: 206 + sheen * 24,
+      g: 220 + sheen * 20,
+      b: 232 + sheen * 18,
+      rough: 0.24,
+      metal: 0.05,
+      h: 0.55 + sheen * 0.18,
+    };
+  });
+
+  // Caulking & planked oak hull for Wooden Boat
+  const boatOakMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const plank = Math.abs((v * 4) % 1 - 0.5) > 0.45 ? 1 : 0;
+    const grain = directionalStreaks(u, v, 0.02, 4, 24, 1709, 8);
+    return {
+      r: (166 + grain * 36) * (plank ? 0.52 : 1.0),
+      g: (116 + grain * 26) * (plank ? 0.52 : 1.0),
+      b: (66 + grain * 16) * (plank ? 0.54 : 1.0),
+      rough: 0.62 - grain * 0.1,
+      metal: 0.0,
+      h: plank ? 0.22 : 0.55 + grain * 0.3,
+    };
+  });
+
+  // Leaf Armor (lush layered oak leaves with midrib veins)
+  const armorLeafMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const vein = Math.abs(((u * 3 + v * 0.5) % 1) - 0.5) < 0.08 ? 1 : 0;
+    const mottling = fbm2D(u * 8, v * 8, 3, 2, 0.5, 1801);
+    return {
+      r: 46 + mottling * 34 + vein * 18,
+      g: 128 + mottling * 46 + vein * 24,
+      b: 44 + mottling * 22 + vein * 10,
+      rough: 0.72 - vein * 0.12,
+      metal: 0.0,
+      h: 0.45 + mottling * 0.3 + vein * 0.2,
+    };
+  });
+
+  // Stick Armor (bound seasoned hardwood slats with rope seams)
+  const armorStickMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const slat = Math.abs(((u * 5) % 1) - 0.5) > 0.42 ? 1 : 0;
+    const lash = Math.abs(v - 0.25) < 0.06 || Math.abs(v - 0.75) < 0.06 ? 1 : 0;
+    const grain = directionalStreaks(u, v, 0, 2, 18, 1823, 8);
+    if (lash) {
+      return { r: 174, g: 146, b: 96, rough: 0.85, metal: 0, h: 0.78 };
+    }
+    return {
+      r: (146 + grain * 36) * (slat ? 0.56 : 1.0),
+      g: (96 + grain * 24) * (slat ? 0.56 : 1.0),
+      b: (52 + grain * 14) * (slat ? 0.56 : 1.0),
+      rough: 0.62,
+      metal: 0,
+      h: slat ? 0.22 : 0.6 + grain * 0.25,
+    };
+  });
+
+  // Leather Armor (dark saddle-stitched hide with warm patina)
+  const armorLeatherMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const seam = (u < 0.1 || u > 0.9 || v < 0.1 || v > 0.9) && ((Math.floor(u * 16) + Math.floor(v * 16)) % 2 === 0);
+    const wear = fbm2D(u * 7, v * 7, 3, 2, 0.5, 1847);
+    if (seam) {
+      return { r: 198, g: 162, b: 108, rough: 0.72, metal: 0, h: 0.75 };
+    }
+    return {
+      r: 124 + wear * 34,
+      g: 68 + wear * 24,
+      b: 36 + wear * 14,
+      rough: 0.52 - wear * 0.12,
+      metal: 0.04,
+      h: 0.48 + wear * 0.26,
+    };
+  });
+
+  // Stone Armor (carved slate-granite plate with chamfered highlights)
+  const armorStoneMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const gran = fbm2D(u * 10, v * 10, 3, 2, 0.5, 1871);
+    const bevel = Math.min(u, 1 - u, v, 1 - v) < 0.12 ? 28 : 0;
+    const speck = speckle(u, v, 20, 0.8, 1889) * 26;
+    return {
+      r: 122 + gran * 36 + bevel - speck * 0.4,
+      g: 128 + gran * 36 + bevel - speck * 0.4,
+      b: 138 + gran * 38 + bevel - speck * 0.2,
+      rough: clamp(0.42 - bevel * 0.004 + gran * 0.14, 0.26, 0.72),
+      metal: 0.22,
+      h: 0.55 + gran * 0.24 + bevel * 0.006,
+    };
+  });
+
+  // Parchment scroll texture with X mark for Treasure Map
+  const parchmentMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const fiber = fbm2D(u * 9, v * 9, 3, 2, 0.5, 1907);
+    const border = Math.min(u, 1 - u, v, 1 - v) < 0.08;
+    const d1 = Math.abs(u - v);
+    const d2 = Math.abs(u - (1 - v));
+    const isX = u > 0.3 && u < 0.7 && v > 0.3 && v < 0.7 && (d1 < 0.065 || d2 < 0.065);
+    if (isX) {
+      return { r: 196, g: 38, b: 32, rough: 0.78, metal: 0, h: 0.56 };
+    }
+    return {
+      r: (224 + fiber * 22) * (border ? 0.78 : 1.0),
+      g: (198 + fiber * 18) * (border ? 0.74 : 1.0),
+      b: (146 + fiber * 16) * (border ? 0.68 : 1.0),
+      rough: 0.82,
+      metal: 0,
+      h: 0.48 + fiber * 0.2,
+    };
+  });
+
   return {
     toolWood: makeMaterialFromMaps(toolWoodMaps),
     toolWoodBlade: makeMaterialFromMaps(toolWoodBladeMaps),
@@ -377,6 +585,33 @@ function buildSharedMaterialLib() {
     chicken: makeMaterialFromMaps(chickenMaps),
     zombieSkin: makeMaterialFromMaps(zombieSkinMaps),
     zombieCloth: makeMaterialFromMaps(zombieClothMaps),
+    fishCod: makeMaterialFromMaps(fishCodMaps),
+    fishSalmon: makeMaterialFromMaps(fishSalmonMaps),
+    fishClownfish: makeMaterialFromMaps(fishClownMaps),
+    fishPufferfish: makeMaterialFromMaps(fishPufferMaps),
+    fishCooked: makeMaterialFromMaps(fishCookedMaps),
+    dolphinBack: makeMaterialFromMaps(dolphinBackMaps),
+    dolphinBelly: makeMaterialFromMaps(dolphinBellyMaps),
+    boatOak: makeMaterialFromMaps(boatOakMaps),
+    armorLeaf: makeMaterialFromMaps(armorLeafMaps),
+    armorStick: makeMaterialFromMaps(armorStickMaps),
+    armorLeather: makeMaterialFromMaps(armorLeatherMaps),
+    armorStone: makeMaterialFromMaps(armorStoneMaps),
+    parchment: makeMaterialFromMaps(parchmentMaps),
+    gold: new THREE.MeshStandardMaterial({ color: 0xf6c431, roughness: 0.26, metalness: 0.85, envMapIntensity: 1.15 }),
+    aquamarine: new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0284c7,
+      emissiveIntensity: 0.42,
+      roughness: 0.22,
+      metalness: 0.24,
+      envMapIntensity: 1.2,
+    }),
+    playerHair: new THREE.MeshStandardMaterial({ color: 0x3b2618, roughness: 0.82, metalness: 0.0 }),
+    playerPants: new THREE.MeshStandardMaterial({ color: 0x2d3f54, roughness: 0.86, metalness: 0.0 }),
+    playerEyeBlue: new THREE.MeshStandardMaterial({ color: 0x2c7ab8, roughness: 0.28, metalness: 0.05 }),
+    fishFin: new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.45, metalness: 0.08 }),
+    fishSalmonBelly: new THREE.MeshStandardMaterial({ color: 0xe6847c, roughness: 0.35, metalness: 0.15 }),
     darkDetail: new THREE.MeshStandardMaterial({ color: 0x1b1d22, roughness: 0.65, metalness: 0.05 }),
     eyeWhite: new THREE.MeshStandardMaterial({ color: 0xf4f4f0, roughness: 0.25, metalness: 0.0 }),
     zombieEye: new THREE.MeshStandardMaterial({ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.75, roughness: 0.3 }),
@@ -582,8 +817,130 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       addPart(0.26, 0.18, 0.26, 0, -0.02, 0, lib.egg);
       break;
     }
+    case 'raw_cod':
+    case 'cooked_cod': {
+      const fMat = itemId === 'cooked_cod' ? lib.fishCooked : lib.fishCod;
+      addPart(0.14, 0.18, 0.36, 0, 0, 0.04, fMat);
+      addPart(0.10, 0.14, 0.10, 0, 0, 0.24, fMat);
+      addPart(0.03, 0.20, 0.14, 0, 0, -0.20, lib.fishFin);
+      addPart(0.03, 0.09, 0.20, 0, 0.13, -0.02, lib.fishFin);
+      break;
+    }
+    case 'raw_salmon':
+    case 'cooked_salmon': {
+      const fMat = itemId === 'cooked_salmon' ? lib.fishCooked : lib.fishSalmon;
+      addPart(0.13, 0.17, 0.42, 0, 0, 0.03, fMat);
+      addPart(0.09, 0.13, 0.11, 0, 0, 0.26, fMat);
+      addPart(0.03, 0.10, 0.14, 0, 0.07, -0.24, lib.fishFin);
+      addPart(0.03, 0.10, 0.14, 0, -0.07, -0.24, lib.fishFin);
+      addPart(0.03, 0.08, 0.18, 0, 0.12, -0.04, lib.fishFin);
+      break;
+    }
+    case 'clownfish': {
+      addPart(0.12, 0.18, 0.28, 0, 0, 0.02, lib.fishClownfish);
+      addPart(0.13, 0.18, 0.05, 0, 0, 0.04, lib.eyeWhite);
+      addPart(0.13, 0.16, 0.045, 0, 0, -0.07, lib.eyeWhite);
+      addPart(0.03, 0.14, 0.10, 0, 0, -0.17, lib.fishClownfish);
+      addPart(0.03, 0.08, 0.14, 0, 0.12, -0.01, lib.fishClownfish);
+      break;
+    }
+    case 'pufferfish': {
+      addPart(0.24, 0.24, 0.26, 0, 0, 0, lib.fishPufferfish);
+      addPart(0.04, 0.04, 0.04, 0.13, 0.06, 0.04, lib.boneTooth);
+      addPart(0.04, 0.04, 0.04, -0.13, 0.06, 0.04, lib.boneTooth);
+      addPart(0.04, 0.04, 0.04, 0, 0.13, 0, lib.boneTooth);
+      addPart(0.03, 0.10, 0.09, 0, 0, -0.16, lib.fishFin);
+      break;
+    }
+    case 'boat': {
+      // Miniature oak rowing boat icon & held item model
+      addPart(0.32, 0.04, 0.46, 0, -0.06, 0, lib.boatOak); // Floor
+      addPart(0.045, 0.11, 0.46, -0.16, 0.01, 0, lib.boatOak); // Left gunwale
+      addPart(0.045, 0.11, 0.46, 0.16, 0.01, 0, lib.boatOak); // Right gunwale
+      addPart(0.32, 0.11, 0.05, 0, 0.01, 0.22, lib.boatOak); // Stern
+      addPart(0.26, 0.11, 0.06, 0, 0.01, -0.23, lib.boatOak); // Tapered bow
+      addPart(0.28, 0.035, 0.09, 0, 0.02, 0.02, lib.toolWoodBlade); // Bench seat
+      addPart(0.24, 0.025, 0.035, -0.21, 0.07, 0.01, lib.toolWood, 0, 0.18, -0.22); // Left oar
+      addPart(0.24, 0.025, 0.035, 0.21, 0.07, 0.01, lib.toolWood, 0, -0.18, 0.22); // Right oar
+      break;
+    }
+    case 'treasure_map': {
+      // Unrolled treasure parchment scroll with red X & wooden dowel handles
+      addPart(0.36, 0.025, 0.40, 0, 0, 0, lib.parchment);
+      addPart(0.42, 0.055, 0.055, 0, 0.01, -0.20, lib.toolWood);
+      addPart(0.42, 0.055, 0.055, 0, 0.01, 0.20, lib.toolWood);
+      addPart(0.03, 0.062, 0.062, -0.21, 0.01, 0.20, lib.gold);
+      addPart(0.03, 0.062, 0.062, 0.21, 0.01, 0.20, lib.gold);
+      break;
+    }
+    case 'ocean_gem': {
+      // Faceted glowing aquamarine ocean relic in gold bezel
+      addPart(0.24, 0.28, 0.18, 0, 0, 0, lib.aquamarine);
+      addPart(0.16, 0.36, 0.14, 0, 0, 0, lib.aquamarine);
+      addPart(0.30, 0.16, 0.14, 0, 0, 0, lib.aquamarine);
+      addPart(0.10, 0.06, 0.20, 0, 0.16, 0, lib.gold);
+      break;
+    }
+    case 'golden_apple': {
+      // Gleaming faceted golden apple with stem & emerald leaf
+      addPart(0.28, 0.26, 0.28, 0, -0.02, 0, lib.gold);
+      addPart(0.22, 0.30, 0.22, 0, -0.01, 0, lib.gold);
+      addPart(0.04, 0.11, 0.04, 0, 0.17, 0, lib.toolWood, 0.15, 0, -0.12);
+      addPart(0.12, 0.03, 0.07, 0.07, 0.19, 0.02, lib.armorLeaf, 0.2, 0.3, 0.35);
+      break;
+    }
     default: {
-      addPart(0.25, 0.25, 0.25, 0, 0, 0, lib.toolMetal);
+      if (def?.category === 'armor' && def.armorTier && def.armorSlot) {
+        const tierMat =
+          def.armorTier === 'leaf'
+            ? lib.armorLeaf
+            : def.armorTier === 'stick'
+            ? lib.armorStick
+            : def.armorTier === 'leather'
+            ? lib.armorLeather
+            : lib.armorStone;
+        const trimMat =
+          def.armorTier === 'leaf'
+            ? lib.toolWood
+            : def.armorTier === 'stick'
+            ? lib.leather
+            : def.armorTier === 'leather'
+            ? lib.gold
+            : lib.toolMetal;
+
+        if (def.armorSlot === 'helmet') {
+          addPart(0.32, 0.22, 0.32, 0, 0.03, 0, tierMat); // Crown
+          addPart(0.35, 0.06, 0.35, 0, -0.05, 0, trimMat); // Brow/rim band
+          addPart(0.06, 0.14, 0.24, -0.16, -0.06, 0.02, tierMat); // Cheek L
+          addPart(0.06, 0.14, 0.24, 0.16, -0.06, 0.02, tierMat); // Cheek R
+          if (def.armorTier === 'leaf') {
+            addPart(0.14, 0.10, 0.04, 0.10, 0.16, 0.04, tierMat, 0.2, 0.2, -0.4); // Sprout leaf crest
+          } else if (def.armorTier === 'stone') {
+            addPart(0.06, 0.16, 0.05, 0, -0.04, -0.17, trimMat); // Nose guard
+          }
+        } else if (def.armorSlot === 'chestplate') {
+          addPart(0.30, 0.34, 0.18, 0, -0.01, 0, tierMat); // Torso plate
+          addPart(0.13, 0.13, 0.20, -0.20, 0.11, 0, tierMat, 0, 0, 0.18); // Pauldron L
+          addPart(0.13, 0.13, 0.20, 0.20, 0.11, 0, tierMat, 0, 0, -0.18); // Pauldron R
+          addPart(0.32, 0.06, 0.20, 0, -0.13, 0, trimMat); // Waist belt
+          addPart(0.08, 0.08, 0.03, 0, 0.04, -0.10, trimMat); // Chest emblem
+        } else if (def.armorSlot === 'leggings') {
+          addPart(0.30, 0.08, 0.18, 0, 0.14, 0, trimMat); // Waistband
+          addPart(0.12, 0.28, 0.16, -0.085, -0.04, 0, tierMat); // Leg L
+          addPart(0.12, 0.28, 0.16, 0.085, -0.04, 0, tierMat); // Leg R
+          addPart(0.135, 0.07, 0.175, -0.085, -0.02, -0.01, trimMat); // Knee plate L
+          addPart(0.135, 0.07, 0.175, 0.085, -0.02, -0.01, trimMat); // Knee plate R
+        } else {
+          // boots
+          addPart(0.13, 0.16, 0.14, -0.095, -0.04, 0.02, tierMat); // Cuff L
+          addPart(0.13, 0.16, 0.14, 0.095, -0.04, 0.02, tierMat); // Cuff R
+          addPart(0.135, 0.07, 0.21, -0.095, -0.12, -0.02, trimMat); // Toe & sole L
+          addPart(0.135, 0.07, 0.21, 0.095, -0.12, -0.02, trimMat); // Toe & sole R
+        }
+      } else {
+        addPart(0.25, 0.25, 0.25, 0, 0, 0, lib.toolMetal);
+      }
+      break;
     }
   }
 
@@ -1123,3 +1480,619 @@ export function createZombieRig(variantSeed: number): CreatureRig {
     materials,
   };
 }
+
+// ============================================================================
+// SWIMMING VOXEL FISH MODELS (Kabeljau, Lachs, Clownfisch, Kugelfisch)
+// ============================================================================
+
+export function createFishRig(species: FishSpecies): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const eyelids: THREE.Object3D[] = [];
+  const wingPivots: THREE.Object3D[] = [];
+  let boxCount = 0;
+  const materials: THREE.MeshStandardMaterial[] = [];
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    if (!materials.includes(mat)) materials.push(mat);
+    return m;
+  };
+
+  const torso = new THREE.Group();
+  bodyPivot.add(torso);
+  const headPivot = new THREE.Group();
+  bodyPivot.add(headPivot);
+  const tailPivot = new THREE.Group();
+  bodyPivot.add(tailPivot);
+
+  if (species === 'cod') {
+    const mat = lib.fishCod;
+    // Sleek olive-silver Cod body (+Z forward)
+    box(torso, 0.18, 0.23, 0.40, 0, 0, 0, mat);
+    box(torso, 0.14, 0.16, 0.12, 0, -0.01, -0.24, mat); // Tail peduncle
+    box(torso, 0.035, 0.11, 0.22, 0, 0.15, -0.03, lib.fishFin); // Dorsal fin
+    box(torso, 0.03, 0.07, 0.12, 0, -0.14, -0.08, lib.fishFin); // Anal fin
+    // Head + barbels
+    headPivot.position.set(0, 0, 0.22);
+    box(headPivot, 0.16, 0.19, 0.14, 0, 0, 0.05, mat);
+    box(headPivot, 0.12, 0.12, 0.08, 0, -0.02, 0.13, mat); // Snout
+    box(headPivot, 0.02, 0.05, 0.02, -0.03, -0.09, 0.14, lib.beakGold); // Chin barbel
+    box(headPivot, 0.02, 0.05, 0.02, 0.03, -0.09, 0.14, lib.beakGold);
+    for (const sx of [-1, 1]) {
+      box(headPivot, 0.025, 0.05, 0.05, sx * 0.082, 0.03, 0.06, lib.eyeWhite);
+      box(headPivot, 0.03, 0.03, 0.03, sx * 0.086, 0.03, 0.065, lib.darkDetail);
+      const fin = new THREE.Group();
+      fin.position.set(sx * 0.095, -0.03, 0.06);
+      bodyPivot.add(fin);
+      box(fin, 0.11, 0.06, 0.09, sx * 0.04, 0, -0.02, lib.fishFin);
+      wingPivots.push(fin);
+    }
+    // Tail fin
+    tailPivot.position.set(0, 0, -0.28);
+    box(tailPivot, 0.03, 0.24, 0.16, 0, 0, -0.08, lib.fishFin);
+  } else if (species === 'salmon') {
+    const mat = lib.fishSalmon;
+    // Longer streamlined Salmon with rose flank & forked V-tail
+    box(torso, 0.16, 0.22, 0.48, 0, 0, 0, mat);
+    box(torso, 0.17, 0.11, 0.38, 0, -0.04, 0.0, lib.fishSalmonBelly);
+    box(torso, 0.12, 0.14, 0.14, 0, 0, -0.29, mat);
+    box(torso, 0.03, 0.11, 0.20, 0, 0.15, 0.02, lib.fishFin); // Dorsal
+    box(torso, 0.025, 0.06, 0.07, 0, 0.12, -0.20, lib.fishFin); // Adipose fin
+    headPivot.position.set(0, 0, 0.26);
+    box(headPivot, 0.14, 0.17, 0.14, 0, 0, 0.05, mat);
+    box(headPivot, 0.10, 0.10, 0.09, 0, -0.02, 0.14, mat);
+    for (const sx of [-1, 1]) {
+      box(headPivot, 0.025, 0.045, 0.045, sx * 0.072, 0.03, 0.07, lib.eyeWhite);
+      box(headPivot, 0.03, 0.028, 0.028, sx * 0.076, 0.03, 0.075, lib.darkDetail);
+      const fin = new THREE.Group();
+      fin.position.set(sx * 0.088, -0.04, 0.09);
+      bodyPivot.add(fin);
+      box(fin, 0.12, 0.055, 0.10, sx * 0.05, 0, -0.02, lib.fishFin);
+      wingPivots.push(fin);
+    }
+    tailPivot.position.set(0, 0, -0.34);
+    box(tailPivot, 0.028, 0.12, 0.15, 0, 0.08, -0.08, lib.fishFin);
+    box(tailPivot, 0.028, 0.12, 0.15, 0, -0.08, -0.08, lib.fishFin);
+  } else if (species === 'clownfish') {
+    const mat = lib.fishClownfish;
+    // Vivid Reef Clownfish with crisp white vertical bands
+    box(torso, 0.14, 0.22, 0.30, 0, 0, 0, mat);
+    box(torso, 0.15, 0.225, 0.055, 0, 0, 0.05, lib.eyeWhite); // Mid white band
+    box(torso, 0.145, 0.20, 0.045, 0, 0, -0.09, lib.eyeWhite); // Rear white band
+    box(torso, 0.03, 0.11, 0.18, 0, 0.14, 0.0, mat); // Rounded dorsal
+    box(torso, 0.03, 0.06, 0.10, 0, -0.12, -0.05, mat);
+    headPivot.position.set(0, 0, 0.16);
+    box(headPivot, 0.13, 0.18, 0.11, 0, 0, 0.04, mat);
+    for (const sx of [-1, 1]) {
+      box(headPivot, 0.025, 0.05, 0.05, sx * 0.068, 0.03, 0.05, lib.eyeWhite);
+      box(headPivot, 0.03, 0.03, 0.03, sx * 0.072, 0.03, 0.055, lib.darkDetail);
+      const fin = new THREE.Group();
+      fin.position.set(sx * 0.078, -0.02, 0.04);
+      bodyPivot.add(fin);
+      box(fin, 0.10, 0.08, 0.08, sx * 0.04, 0, -0.01, mat);
+      wingPivots.push(fin);
+    }
+    tailPivot.position.set(0, 0, -0.17);
+    box(tailPivot, 0.028, 0.18, 0.12, 0, 0, -0.06, mat);
+  } else {
+    // Pufferfish (Kugelfisch): round golden-cream body with spines & fluttering fins
+    const mat = lib.fishPufferfish;
+    box(torso, 0.26, 0.25, 0.28, 0, 0, 0, mat);
+    box(torso, 0.20, 0.20, 0.31, 0, 0, 0, mat);
+    box(torso, 0.03, 0.08, 0.10, 0, 0.15, -0.04, lib.fishFin); // Tiny dorsal
+    // Cute spines around body
+    for (const [sx, sy, sz] of [
+      [-0.15, 0.05, 0.06], [0.15, 0.05, 0.06],
+      [-0.15, -0.05, -0.06], [0.15, -0.05, -0.06],
+      [0, 0.145, 0.06], [0, -0.145, 0.02],
+      [-0.08, 0.14, -0.07], [0.08, 0.14, -0.07],
+    ]) {
+      box(torso, 0.035, 0.035, 0.035, sx, sy, sz, lib.boneTooth);
+    }
+    headPivot.position.set(0, 0, 0.14);
+    box(headPivot, 0.08, 0.05, 0.04, 0, -0.04, 0.04, lib.pinkAccent); // Pouty mouth
+    for (const sx of [-1, 1]) {
+      box(headPivot, 0.03, 0.065, 0.065, sx * 0.12, 0.04, -0.01, lib.eyeWhite);
+      box(headPivot, 0.035, 0.04, 0.04, sx * 0.125, 0.04, 0.0, lib.darkDetail);
+      const fin = new THREE.Group();
+      fin.position.set(sx * 0.135, 0.0, 0.0);
+      bodyPivot.add(fin);
+      box(fin, 0.09, 0.07, 0.07, sx * 0.04, 0, 0, lib.fishFin);
+      wingPivots.push(fin);
+    }
+    tailPivot.position.set(0, 0, -0.16);
+    box(tailPivot, 0.026, 0.12, 0.10, 0, 0, -0.05, lib.fishFin);
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot: null,
+    eyelids,
+    tailPivot,
+    ears: [],
+    legs: [],
+    arms: [],
+    wingPivots,
+    boxCount,
+    materials,
+  };
+}
+
+// ============================================================================
+// DOLPHIN & WOODEN BOAT VOXEL MODELS
+// ============================================================================
+
+export function createDolphinRig(): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const eyelids: THREE.Object3D[] = [];
+  const wingPivots: THREE.Object3D[] = [];
+  let boxCount = 0;
+  const materials: THREE.MeshStandardMaterial[] = [];
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    if (!materials.includes(mat)) materials.push(mat);
+    return m;
+  };
+
+  const torso = new THREE.Group();
+  bodyPivot.add(torso);
+  const headPivot = new THREE.Group();
+  bodyPivot.add(headPivot);
+  const tailPivot = new THREE.Group();
+  bodyPivot.add(tailPivot);
+
+  // Streamlined Dolphin body (+Z forward)
+  box(torso, 0.44, 0.36, 0.88, 0, 0.03, 0.0, lib.dolphinBack); // Upper slate-blue torso
+  box(torso, 0.38, 0.14, 0.82, 0, -0.15, 0.02, lib.dolphinBelly); // Pale silver belly
+  box(torso, 0.34, 0.28, 0.34, 0, 0.01, -0.56, lib.dolphinBack); // Rear peduncle taper
+  box(torso, 0.26, 0.10, 0.30, 0, -0.11, -0.54, lib.dolphinBelly); // Rear belly taper
+  // Curved swept dorsal fin
+  box(torso, 0.075, 0.26, 0.24, 0, 0.30, -0.06, lib.dolphinBack, -0.26, 0, 0);
+  box(torso, 0.06, 0.14, 0.14, 0, 0.42, -0.14, lib.dolphinBack, -0.34, 0, 0);
+
+  // Rounded melon forehead + characteristic dolphin rostrum snout
+  headPivot.position.set(0, 0.01, 0.44);
+  box(headPivot, 0.40, 0.35, 0.34, 0, 0.03, 0.14, lib.dolphinBack);
+  box(headPivot, 0.34, 0.12, 0.28, 0, -0.13, 0.14, lib.dolphinBelly);
+  box(headPivot, 0.15, 0.11, 0.28, 0, -0.05, 0.40, lib.dolphinBack); // Upper rostrum
+  box(headPivot, 0.13, 0.06, 0.24, 0, -0.10, 0.38, lib.dolphinBelly); // Lower rostrum
+  // Expressive eyes
+  for (const sx of [-1, 1]) {
+    box(headPivot, 0.03, 0.06, 0.06, sx * 0.205, 0.04, 0.20, lib.eyeWhite);
+    box(headPivot, 0.035, 0.04, 0.04, sx * 0.21, 0.04, 0.205, lib.darkDetail);
+  }
+
+  // Swept pectoral flippers (wingPivots)
+  for (const sx of [-1, 1]) {
+    const fin = new THREE.Group();
+    fin.position.set(sx * 0.22, -0.09, 0.18);
+    bodyPivot.add(fin);
+    box(fin, 0.30, 0.055, 0.16, sx * 0.13, -0.04, -0.05, lib.dolphinBack, 0, sx * 0.32, sx * -0.25);
+    wingPivots.push(fin);
+  }
+
+  // Horizontal cetacean tail fluke (animated up/down on tailPivot.rotation.x!)
+  tailPivot.position.set(0, 0.0, -0.72);
+  box(tailPivot, 0.22, 0.18, 0.26, 0, 0, -0.12, lib.dolphinBack); // Tail stem
+  box(tailPivot, 0.64, 0.055, 0.22, 0, 0, -0.29, lib.dolphinBack); // Wide horizontal fluke
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot: null,
+    eyelids,
+    tailPivot,
+    ears: [],
+    legs: [],
+    arms: [],
+    wingPivots,
+    boxCount,
+    materials,
+  };
+}
+
+export interface BoatRig {
+  root: THREE.Group;
+  hull: THREE.Group;
+  leftOar: THREE.Group;
+  rightOar: THREE.Group;
+}
+
+export function createBoatRig(): BoatRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const hull = new THREE.Group();
+  root.add(hull);
+
+  const part = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.Material,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    return m;
+  };
+
+  // Oak Boat Hull (oriented along -Z forward when yaw = 0 so player look matches bow)
+  part(hull, 1.32, 0.12, 1.92, 0, 0.06, 0.02, lib.boatOak); // Bottom keel/floor
+  part(hull, 1.06, 0.06, 1.72, 0, 0.13, 0.0, lib.toolWoodBlade); // Inner floorboards
+  part(hull, 0.14, 0.44, 1.92, -0.66, 0.28, 0.02, lib.boatOak); // Port gunwale
+  part(hull, 0.14, 0.44, 1.92, 0.66, 0.28, 0.02, lib.boatOak); // Starboard gunwale
+  part(hull, 1.32, 0.44, 0.16, 0, 0.28, 0.94, lib.boatOak); // Stern transom (+Z)
+  part(hull, 1.08, 0.44, 0.20, 0, 0.28, -0.94, lib.boatOak); // Forward bow (-Z)
+  part(hull, 0.72, 0.42, 0.18, 0, 0.29, -1.08, lib.boatOak); // Pointed prow tip
+  part(hull, 1.18, 0.08, 0.34, 0, 0.30, 0.14, lib.toolWoodBlade); // Rower bench seat
+  part(hull, 1.18, 0.08, 0.24, 0, 0.30, -0.44, lib.toolWoodBlade); // Forward thwart
+
+  // Oarlocks
+  part(hull, 0.08, 0.10, 0.10, -0.71, 0.52, -0.02, lib.toolMetal);
+  part(hull, 0.08, 0.10, 0.10, 0.71, 0.52, -0.02, lib.toolMetal);
+
+  // Left & Right articulated oars
+  const leftOar = new THREE.Group();
+  leftOar.position.set(-0.72, 0.52, -0.02);
+  hull.add(leftOar);
+  part(leftOar, 0.98, 0.06, 0.06, -0.34, 0, 0, lib.toolWood, 0, 0, 0.22); // Shaft
+  part(leftOar, 0.42, 0.03, 0.17, -0.90, -0.12, 0, lib.toolWoodBlade, 0.2, 0, 0.22); // Paddle blade
+
+  const rightOar = new THREE.Group();
+  rightOar.position.set(0.72, 0.52, -0.02);
+  hull.add(rightOar);
+  part(rightOar, 0.98, 0.06, 0.06, 0.34, 0, 0, lib.toolWood, 0, 0, -0.22); // Shaft
+  part(rightOar, 0.42, 0.03, 0.17, 0.90, -0.12, 0, lib.toolWoodBlade, 0.2, 0, -0.22); // Paddle blade
+
+  return { root, hull, leftOar, rightOar };
+}
+
+// ============================================================================
+// ARTICULATED 3D PLAYER CHARACTER RIG (F5 Views + 4 Craftable Armor Sets)
+// ============================================================================
+
+export interface ArmorTierMeshes {
+  leaf: THREE.Group;
+  stick: THREE.Group;
+  leather: THREE.Group;
+  stone: THREE.Group;
+}
+
+export interface PlayerCharacterRig {
+  root: THREE.Group;
+  bodyPivot: THREE.Group;
+  torso: THREE.Group;
+  headPivot: THREE.Group;
+  leftArm: THREE.Group;
+  rightArm: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  heldItemAnchor: THREE.Group;
+  armorGroups: {
+    helmet: ArmorTierMeshes;
+    chestplate: ArmorTierMeshes;
+    leftPauldron: ArmorTierMeshes;
+    rightPauldron: ArmorTierMeshes;
+    leftLegging: ArmorTierMeshes;
+    rightLegging: ArmorTierMeshes;
+    leftBoot: ArmorTierMeshes;
+    rightBoot: ArmorTierMeshes;
+  };
+  materials: THREE.MeshStandardMaterial[];
+}
+
+export function createPlayerCharacterRig(): PlayerCharacterRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const materials: THREE.MeshStandardMaterial[] = [];
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    if (!materials.includes(mat)) materials.push(mat);
+    return m;
+  };
+
+  // Note: Character faces local -Z (matching camera & boat bow orientation)
+  // --- TORSO (hip height 0.72 -> shoulder 1.38) ---
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.72, 0);
+  bodyPivot.add(torso);
+  box(torso, 0.44, 0.62, 0.24, 0, 0.31, 0, lib.playerSleeve); // Main explorer tunic
+  box(torso, 0.455, 0.08, 0.255, 0, 0.06, 0, lib.leather); // Leather adventurer belt
+  box(torso, 0.09, 0.085, 0.03, 0, 0.06, -0.132, lib.gold); // Brass belt buckle
+  box(torso, 0.18, 0.10, 0.03, 0, 0.56, -0.115, lib.playerSkin); // Front neck collar V
+  // Rolled explorer satchel / bedroll across back (+Z)
+  box(torso, 0.34, 0.28, 0.12, 0, 0.34, 0.16, lib.leather);
+  box(torso, 0.38, 0.10, 0.10, 0, 0.18, 0.17, lib.wool);
+
+  // --- HEAD (neck y=1.36, head height 0.42 -> total ~1.80) ---
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 1.36, 0);
+  bodyPivot.add(headPivot);
+  box(headPivot, 0.40, 0.40, 0.40, 0, 0.22, 0, lib.playerSkin); // Head cranium
+  // Layered sculpted hair cap, bangs & sideburns
+  box(headPivot, 0.425, 0.12, 0.425, 0, 0.39, 0.005, lib.playerHair);
+  box(headPivot, 0.425, 0.28, 0.12, 0, 0.26, 0.16, lib.playerHair); // Back hair
+  box(headPivot, 0.14, 0.07, 0.04, -0.12, 0.34, -0.205, lib.playerHair); // Forehead lock L
+  box(headPivot, 0.18, 0.06, 0.04, 0.08, 0.35, -0.205, lib.playerHair); // Forehead lock R
+  // Facial features on -Z front face
+  for (const sx of [-1, 1]) {
+    box(headPivot, 0.085, 0.055, 0.02, sx * 0.09, 0.22, -0.202, lib.eyeWhite);
+    box(headPivot, 0.048, 0.052, 0.025, sx * 0.085, 0.22, -0.204, lib.playerEyeBlue);
+    box(headPivot, 0.095, 0.026, 0.025, sx * 0.09, 0.268, -0.205, lib.playerHair); // Brow
+    box(headPivot, 0.04, 0.08, 0.06, sx * 0.21, 0.21, 0.0, lib.playerSkin); // Ears
+  }
+  box(headPivot, 0.06, 0.06, 0.04, 0, 0.16, -0.21, lib.playerSkin); // Nose bridge
+  box(headPivot, 0.11, 0.025, 0.02, 0, 0.095, -0.203, lib.leather); // Determined mouth line
+
+  // --- ARMS (shoulder at y=1.30, length 0.62 down) ---
+  const buildArm = (side: -1 | 1): THREE.Group => {
+    const arm = new THREE.Group();
+    arm.position.set(side * 0.30, 1.30, 0);
+    bodyPivot.add(arm);
+    box(arm, 0.17, 0.28, 0.18, 0, -0.14, 0, lib.playerSleeve); // Upper sleeve
+    box(arm, 0.18, 0.04, 0.19, 0, -0.28, 0, lib.leather); // Leather sleeve cuff
+    box(arm, 0.155, 0.30, 0.16, 0, -0.44, 0, lib.playerSkin); // Forearm & fist
+    return arm;
+  };
+  const leftArm = buildArm(-1);
+  const rightArm = buildArm(1);
+
+  const heldItemAnchor = new THREE.Group();
+  heldItemAnchor.position.set(0, -0.54, -0.09);
+  rightArm.add(heldItemAnchor);
+
+  // --- LEGS (hip at y=0.72, length 0.72 down to y=0.0) ---
+  const buildLeg = (side: -1 | 1): THREE.Group => {
+    const leg = new THREE.Group();
+    leg.position.set(side * 0.115, 0.72, 0);
+    bodyPivot.add(leg);
+    box(leg, 0.19, 0.52, 0.20, 0, -0.26, 0, lib.playerPants); // Trousers
+    box(leg, 0.20, 0.20, 0.22, 0, -0.62, -0.01, lib.hoofDark); // Base explorer shoes
+    return leg;
+  };
+  const leftLeg = buildLeg(-1);
+  const rightLeg = buildLeg(1);
+
+  // --- MULTI-PART 3D ARMOR SETS ATTACHED TO BODY RIG ---
+  const makeTierMap = (
+    parent: THREE.Object3D,
+    builder: (tier: ArmorTier, tierMat: THREE.MeshStandardMaterial, trimMat: THREE.MeshStandardMaterial, g: THREE.Group) => void
+  ): ArmorTierMeshes => {
+    const buildOne = (tier: ArmorTier): THREE.Group => {
+      const g = new THREE.Group();
+      g.visible = false;
+      parent.add(g);
+      const tierMat =
+        tier === 'leaf'
+          ? lib.armorLeaf
+          : tier === 'stick'
+          ? lib.armorStick
+          : tier === 'leather'
+          ? lib.armorLeather
+          : lib.armorStone;
+      const trimMat =
+        tier === 'leaf'
+          ? lib.toolWood
+          : tier === 'stick'
+          ? lib.leather
+          : tier === 'leather'
+          ? lib.gold
+          : lib.toolMetal;
+      builder(tier, tierMat, trimMat, g);
+      return g;
+    };
+    return {
+      leaf: buildOne('leaf'),
+      stick: buildOne('stick'),
+      leather: buildOne('leather'),
+      stone: buildOne('stone'),
+    };
+  };
+
+  // 1. Helmets (distinct silhouettes!)
+  const helmet = makeTierMap(headPivot, (tier, mat, trim, g) => {
+    box(g, 0.45, 0.15, 0.45, 0, 0.37, 0, mat); // Crown cap
+    box(g, 0.46, 0.055, 0.46, 0, 0.29, 0, trim); // Brow band
+    box(g, 0.055, 0.22, 0.34, -0.21, 0.20, 0.04, mat); // Left cheek plate
+    box(g, 0.055, 0.22, 0.34, 0.21, 0.20, 0.04, mat); // Right cheek plate
+    box(g, 0.44, 0.22, 0.06, 0, 0.20, 0.20, mat); // Back neck guard
+    if (tier === 'leaf') {
+      box(g, 0.16, 0.14, 0.05, 0.12, 0.46, -0.05, mat, 0.15, 0.2, -0.42); // Forest leaf plume
+      box(g, 0.12, 0.09, 0.04, -0.10, 0.44, -0.08, mat, 0.1, -0.2, 0.35);
+    } else if (tier === 'stick') {
+      box(g, 0.08, 0.16, 0.08, -0.20, 0.42, -0.08, mat, 0, 0, 0.25); // Timber horn crest L
+      box(g, 0.08, 0.16, 0.08, 0.20, 0.42, -0.08, mat, 0, 0, -0.25); // Timber horn crest R
+      box(g, 0.46, 0.04, 0.14, 0, 0.28, -0.21, mat); // Front visor slat
+    } else if (tier === 'leather') {
+      box(g, 0.44, 0.04, 0.14, 0, 0.29, -0.24, mat); // Ranger cap brim
+      box(g, 0.08, 0.06, 0.03, 0, 0.29, -0.235, trim); // Brass buckle crest
+    } else {
+      // Stone visored knight helm
+      box(g, 0.07, 0.18, 0.05, 0, 0.21, -0.225, trim); // Center nasal guard
+      box(g, 0.12, 0.12, 0.38, 0, 0.45, 0.02, trim); // Carved stone ridge crest
+    }
+  });
+
+  // 2. Chestplates
+  const chestplate = makeTierMap(torso, (tier, mat, trim, g) => {
+    box(g, 0.47, 0.44, 0.275, 0, 0.37, 0, mat); // Main armored cuirass
+    box(g, 0.485, 0.09, 0.285, 0, 0.12, 0, trim); // Waist belt armor
+    box(g, 0.11, 0.10, 0.04, 0, 0.40, -0.145, trim); // Chest medallion/crest
+    if (tier === 'leaf') {
+      box(g, 0.42, 0.14, 0.05, 0, 0.50, -0.14, mat); // Leafy mantle collar
+      box(g, 0.44, 0.18, 0.05, 0, 0.52, 0.14, mat); // Back foliage capelet
+    } else if (tier === 'stick') {
+      for (const sx of [-0.14, 0, 0.14]) {
+        box(g, 0.085, 0.46, 0.29, sx, 0.37, 0, mat); // Raised vertical wood slats
+      }
+    } else if (tier === 'leather') {
+      box(g, 0.08, 0.52, 0.29, 0.04, 0.36, 0, trim, 0, 0, 0.46); // Diagonal brass-buckled bandolier
+    } else {
+      box(g, 0.36, 0.26, 0.30, 0, 0.43, 0, mat); // Extra heavy upper granite pectoral
+      box(g, 0.14, 0.12, 0.04, 0, 0.44, -0.155, trim); // Iron chest emblem
+    }
+  });
+
+  // 3. Shoulder Pauldrons & Bracers on Arms
+  const makePauldron = (armGroup: THREE.Group, side: -1 | 1) =>
+    makeTierMap(armGroup, (tier, mat, trim, g) => {
+      box(g, 0.21, 0.17, 0.22, side * 0.015, -0.06, 0, mat, 0, 0, side * -0.08); // Shoulder pauldron
+      box(g, 0.22, 0.045, 0.23, side * 0.015, -0.14, 0, trim); // Pauldron rim
+      box(g, 0.185, 0.16, 0.19, 0, -0.38, 0, mat); // Forearm bracer
+      if (tier === 'stone') {
+        box(g, 0.23, 0.09, 0.24, side * 0.025, -0.02, 0, trim); // Heavy stone shoulder ridge
+      }
+    });
+  const leftPauldron = makePauldron(leftArm, -1);
+  const rightPauldron = makePauldron(rightArm, 1);
+
+  // 4. Leggings on Thighs
+  const makeLegging = (legGroup: THREE.Group) =>
+    makeTierMap(legGroup, (_tier, mat, trim, g) => {
+      box(g, 0.22, 0.34, 0.23, 0, -0.22, 0, mat); // Thigh armor plate
+      box(g, 0.23, 0.08, 0.24, 0, -0.36, -0.01, trim); // Knee guard
+    });
+  const leftLegging = makeLegging(leftLeg);
+  const rightLegging = makeLegging(rightLeg);
+
+  // 5. Boots on Ankles/Feet
+  const makeBoot = (legGroup: THREE.Group) =>
+    makeTierMap(legGroup, (_tier, mat, trim, g) => {
+      box(g, 0.225, 0.20, 0.24, 0, -0.58, 0, mat); // Shin cuff
+      box(g, 0.23, 0.09, 0.29, 0, -0.68, -0.03, trim); // Reinforced sole & toe cap
+    });
+  const leftBoot = makeBoot(leftLeg);
+  const rightBoot = makeBoot(rightLeg);
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    leftArm,
+    rightArm,
+    leftLeg,
+    rightLeg,
+    heldItemAnchor,
+    armorGroups: {
+      helmet,
+      chestplate,
+      leftPauldron,
+      rightPauldron,
+      leftLegging,
+      rightLegging,
+      leftBoot,
+      rightBoot,
+    },
+    materials,
+  };
+}
+
+export function updatePlayerArmorVisuals(
+  rig: PlayerCharacterRig,
+  equipped: {
+    helmet: { itemId: string } | null;
+    chestplate: { itemId: string } | null;
+    leggings: { itemId: string } | null;
+    boots: { itemId: string } | null;
+  }
+): void {
+  const tiers: ArmorTier[] = ['leaf', 'stick', 'leather', 'stone'];
+  const getTier = (slot: { itemId: string } | null): ArmorTier | null => {
+    if (!slot) return null;
+    return ITEMS[slot.itemId]?.armorTier ?? null;
+  };
+
+  const hTier = getTier(equipped.helmet);
+  const cTier = getTier(equipped.chestplate);
+  const lTier = getTier(equipped.leggings);
+  const bTier = getTier(equipped.boots);
+
+  for (const t of tiers) {
+    rig.armorGroups.helmet[t].visible = hTier === t;
+    rig.armorGroups.chestplate[t].visible = cTier === t;
+    rig.armorGroups.leftPauldron[t].visible = cTier === t;
+    rig.armorGroups.rightPauldron[t].visible = cTier === t;
+    rig.armorGroups.leftLegging[t].visible = lTier === t;
+    rig.armorGroups.rightLegging[t].visible = lTier === t;
+    rig.armorGroups.leftBoot[t].visible = bTier === t;
+    rig.armorGroups.rightBoot[t].visible = bTier === t;
+  }
+}
+

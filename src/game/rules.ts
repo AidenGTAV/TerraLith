@@ -9,32 +9,74 @@ import {
   MAX_STACK,
   RECIPES,
   SMELTING_RECIPES,
+  WATER_LEVEL,
+  type ArmorSlot,
   type BlockId,
   type RecipeDef,
 } from './constants';
+import { getOceanBlend, getTerrainHeight, hash2D } from './noise';
+
+export interface TreasureTarget {
+  x: number;
+  z: number;
+}
 
 export interface InventorySlot {
   itemId: string;
   count: number;
   durability?: number;
+  treasureTarget?: TreasureTarget;
 }
 
 export type SlotArray = (InventorySlot | null)[];
+
+export interface ArmorSlots {
+  helmet: InventorySlot | null;
+  chestplate: InventorySlot | null;
+  leggings: InventorySlot | null;
+  boots: InventorySlot | null;
+}
+
+export const ARMOR_SLOT_ORDER: ArmorSlot[] = ['helmet', 'chestplate', 'leggings', 'boots'];
+
+export function createInitialArmorSlots(): ArmorSlots {
+  return { helmet: null, chestplate: null, leggings: null, boots: null };
+}
+
+export function cloneArmorSlots(armor: ArmorSlots): ArmorSlots {
+  return {
+    helmet: armor.helmet ? { ...armor.helmet } : null,
+    chestplate: armor.chestplate ? { ...armor.chestplate } : null,
+    leggings: armor.leggings ? { ...armor.leggings } : null,
+    boots: armor.boots ? { ...armor.boots } : null,
+  };
+}
 
 export function createInitialInventory(): SlotArray {
   return new Array(36).fill(null); // 0..8 = Hotbar, 9..35 = Main Inventory
 }
 
 export function cloneSlots(slots: SlotArray): SlotArray {
-  return slots.map((s) => (s ? { ...s } : null));
+  return slots.map((s) =>
+    s ? { ...s, ...(s.treasureTarget ? { treasureTarget: { ...s.treasureTarget } } : {}) } : null
+  );
 }
 
-export function createSlotItem(itemId: string, count: number, durability?: number): InventorySlot {
+export function createSlotItem(
+  itemId: string,
+  count: number,
+  durability?: number,
+  treasureTarget?: TreasureTarget
+): InventorySlot {
   const maxDur = ITEMS[itemId]?.maxDurability;
+  const out: InventorySlot = { itemId, count };
   if (maxDur !== undefined) {
-    return { itemId, count, durability: durability ?? maxDur };
+    out.durability = durability ?? maxDur;
   }
-  return { itemId, count };
+  if (treasureTarget) {
+    out.treasureTarget = { ...treasureTarget };
+  }
+  return out;
 }
 
 export function getDurabilityInfo(
@@ -72,7 +114,8 @@ export function addItemToInventory(
   slots: SlotArray,
   itemId: string,
   amount: number,
-  durability?: number
+  durability?: number,
+  treasureTarget?: TreasureTarget
 ): { slots: SlotArray; remaining: number } {
   const def = ITEMS[itemId];
   if (!def || amount <= 0) return { slots, remaining: amount };
@@ -94,7 +137,7 @@ export function addItemToInventory(
   for (let i = 0; i < next.length && rem > 0; i++) {
     if (!next[i]) {
       const add = Math.min(rem, maxStack);
-      next[i] = createSlotItem(itemId, add, durability);
+      next[i] = createSlotItem(itemId, add, durability, treasureTarget);
       rem -= add;
     }
   }
@@ -142,11 +185,12 @@ export function handleSlotInteraction(
     for (let i = start; i < end && rem > 0; i++) {
       if (!next[i]) {
         const add = Math.min(rem, maxStack);
-        next[i] = createSlotItem(target.itemId, add, target.durability);
+        next[i] = createSlotItem(target.itemId, add, target.durability, target.treasureTarget);
         rem -= add;
       }
     }
-    next[slotIndex] = rem > 0 ? createSlotItem(target.itemId, rem, target.durability) : null;
+    next[slotIndex] =
+      rem > 0 ? createSlotItem(target.itemId, rem, target.durability, target.treasureTarget) : null;
     return { slots: next, cursor };
   }
 
@@ -184,10 +228,13 @@ export function handleSlotInteraction(
       const take = Math.ceil(target.count / 2);
       const leave = target.count - take;
       next[slotIndex] = leave > 0 ? { ...target, count: leave } : null;
-      return { slots: next, cursor: createSlotItem(target.itemId, take, target.durability) };
+      return {
+        slots: next,
+        cursor: createSlotItem(target.itemId, take, target.durability, target.treasureTarget),
+      };
     }
     if (cursor && !target) {
-      next[slotIndex] = createSlotItem(cursor.itemId, 1, cursor.durability);
+      next[slotIndex] = createSlotItem(cursor.itemId, 1, cursor.durability, cursor.treasureTarget);
       const rem = cursor.count - 1;
       return { slots: next, cursor: rem > 0 ? { ...cursor, count: rem } : null };
     }
@@ -377,7 +424,10 @@ export function getBlockDrop(blockId: BlockId, heldItemId: string | null): strin
   return block.drop;
 }
 
-export function getMeleeDamage(heldItemId: string | null, targetKind: 'zombie' | 'animal'): number {
+export function getMeleeDamage(
+  heldItemId: string | null,
+  targetKind: 'zombie' | 'animal' | 'fish' | 'dolphin'
+): number {
   const item = heldItemId ? ITEMS[heldItemId] : null;
   if (!item || !item.attackDamage) return 1.5; // bare fist
   if (targetKind === 'zombie') {
@@ -418,6 +468,51 @@ export function stepSurvivalVitals(state: SurvivalTickInput): { health: number; 
 export function canSprintWithHunger(hunger: number, isCreative: boolean): boolean {
   if (isCreative) return true;
   return hunger >= 6; // 3 full points (= 6 half-drumsticks out of 20)
+}
+
+export interface DrowningTickInput {
+  air: number; // 0..10 (10 air bubbles)
+  drownTimer: number; // accumulates seconds while out of air underwater
+  health: number; // 0..20
+  eyesUnderwater: boolean;
+  isCreative: boolean;
+  dt: number;
+}
+
+export interface DrowningTickResult {
+  air: number;
+  drownTimer: number;
+  health: number;
+  drownedHit: boolean;
+}
+
+export const MAX_AIR = 10;
+
+export function stepDrowningVitals(state: DrowningTickInput): DrowningTickResult {
+  let { air, drownTimer, health } = state;
+  let drownedHit = false;
+
+  if (state.isCreative || !state.eyesUnderwater) {
+    // Rapidly catch breath when head surfaces (or in creative)
+    air = Math.min(MAX_AIR, air + 4.0 * state.dt);
+    drownTimer = 0;
+    return { air, drownTimer, health, drownedHit };
+  }
+
+  if (air > 0) {
+    // ~12 seconds of breath underwater (10 bubbles / 0.833 per sec)
+    air = Math.max(0, air - 0.8333333 * state.dt);
+    drownTimer = 0;
+  } else {
+    drownTimer += state.dt;
+    if (drownTimer >= 1.0) {
+      drownTimer -= 1.0;
+      health = Math.max(0, health - 2); // 1 full heart per second once out of breath
+      drownedHit = true;
+    }
+  }
+
+  return { air, drownTimer, health, drownedHit };
 }
 
 // ============================================================================
@@ -551,3 +646,483 @@ export function stepFurnace(
     smeltedCount,
   };
 }
+
+// ============================================================================
+// PADDLE-BOAT HYDRODYNAMICS & STEERING INERTIA
+// ============================================================================
+
+export interface BoatPhysicsState {
+  velX: number;
+  velZ: number;
+  yaw: number;
+  angularVel: number;
+  steerImpulse: number; // smoothed paddle catch in [-1, 1] for turn delay
+  driveImpulse: number; // smoothed paddle catch in [-1, 1] for thrust delay
+  rowPhase: number;
+  rollAngle: number;
+  pitchAngle: number;
+}
+
+export interface BoatPhysicsInput {
+  fwd: number; // -1..1 (W=+1, S=-1)
+  turn: number; // -1..1 (A=+1 CCW left, D=-1 CW right)
+  inWater: boolean;
+  simTime: number;
+  boatId: number;
+  dt: number;
+}
+
+export interface BoatPhysicsResult {
+  state: BoatPhysicsState;
+  yawDelta: number;
+  speed: number;
+  strokeTriggered: boolean;
+  leftOarActive: number;
+  rightOarActive: number;
+}
+
+export function createBoatPhysicsState(yaw = 0): BoatPhysicsState {
+  return {
+    velX: 0,
+    velZ: 0,
+    yaw,
+    angularVel: 0,
+    steerImpulse: 0,
+    driveImpulse: 0,
+    rowPhase: 0,
+    rollAngle: 0,
+    pitchAngle: 0,
+  };
+}
+
+export function stepBoatPhysics(state: BoatPhysicsState, input: BoatPhysicsInput): BoatPhysicsResult {
+  const dt = Math.max(0, Math.min(0.1, input.dt));
+  const inWater = input.inWater;
+  const fwd = Math.max(-1, Math.min(1, input.fwd));
+  const turn = Math.max(-1, Math.min(1, input.turn));
+
+  // 1. Paddle-catch delay: oar must dip & bite water before peak torque/thrust builds
+  const steerBlendRate = turn !== 0 ? (inWater ? 4.2 : 7.0) : inWater ? 7.5 : 10.0;
+  const steerImpulse =
+    state.steerImpulse + (turn - state.steerImpulse) * (1 - Math.exp(-steerBlendRate * dt));
+
+  const driveBlendRate = fwd !== 0 ? (inWater ? 4.4 : 6.0) : 6.5;
+  const driveImpulse =
+    state.driveImpulse + (fwd - state.driveImpulse) * (1 - Math.exp(-driveBlendRate * dt));
+
+  // 2. Stroke phase & water-dip detection
+  const paddleEffort = Math.min(1, Math.max(Math.abs(driveImpulse), Math.abs(steerImpulse) * 0.9));
+  const strokeRate = Math.abs(driveImpulse) > 0.15 ? 7.2 : 5.4;
+  const nextRowPhase =
+    paddleEffort > 0.08
+      ? state.rowPhase + dt * strokeRate * (0.55 + 0.45 * paddleEffort)
+      : state.rowPhase;
+  const strokeTriggered =
+    inWater &&
+    paddleEffort > 0.22 &&
+    Math.floor(state.rowPhase / Math.PI) !== Math.floor(nextRowPhase / Math.PI);
+
+  // 3. Rotational inertia & damped yaw coasting
+  const maxTurnRate = inWater ? 2.15 : 0.45;
+  const torquePulse = 0.8 + 0.34 * Math.max(0, Math.sin(nextRowPhase));
+  let angularVel = state.angularVel;
+  if (Math.abs(turn) > 0.01 || Math.abs(steerImpulse) > 0.08) {
+    const targetAngVel = steerImpulse * maxTurnRate * torquePulse;
+    const angAccelRate = inWater ? 4.8 : 6.0;
+    angularVel += (targetAngVel - angularVel) * (1 - Math.exp(-angAccelRate * dt));
+  } else {
+    angularVel *= Math.exp(-(inWater ? 3.2 : 6.5) * dt);
+    if (Math.abs(angularVel) < 0.002) angularVel = 0;
+  }
+
+  const yawDelta = angularVel * dt;
+  const yaw = state.yaw + yawDelta;
+
+  // 4. Anisotropic hull hydrodynamics: forward glide + lateral keel drift
+  const fx = -Math.sin(yaw);
+  const fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw);
+  const rz = -Math.sin(yaw);
+
+  let vForward = state.velX * fx + state.velZ * fz;
+  let vLateral = state.velX * rx + state.velZ * rz;
+
+  const maxSpeed = inWater ? 10.6 : 2.1;
+  const strokeSurge = 0.84 + 0.3 * Math.max(0, Math.sin(nextRowPhase));
+  if (Math.abs(driveImpulse) > 0.04) {
+    const speedMag = driveImpulse > 0 ? maxSpeed : maxSpeed * 0.48;
+    const targetForward = driveImpulse * speedMag * strokeSurge;
+    const forwardAccel = inWater ? 3.8 : 4.5;
+    vForward += (targetForward - vForward) * Math.min(1, dt * forwardAccel);
+  } else {
+    vForward *= Math.exp(-(inWater ? 1.05 : 4.2) * dt);
+  }
+
+  // Keel resistance dampens lateral slip smoothly while allowing carving drift in turns
+  vLateral *= Math.exp(-(inWater ? 3.8 : 7.5) * dt);
+
+  const velX = fx * vForward + rx * vLateral;
+  const velZ = fz * vForward + rz * vLateral;
+  const speed = Math.hypot(velX, velZ);
+
+  // 5. Differential left/right oar activity matching physical torque direction
+  let leftOarActive = driveImpulse;
+  let rightOarActive = driveImpulse;
+  const absSteer = Math.abs(steerImpulse);
+  if (absSteer > 0.1) {
+    if (steerImpulse > 0) {
+      // Turning Left (CCW): right oar drives forward, left oar feathers or counter-paddles
+      const rightDrive = Math.max(0.65, Math.min(1, Math.max(driveImpulse, absSteer)));
+      const leftFeather = driveImpulse > 0.25 ? 0.22 : -0.65 * absSteer;
+      rightOarActive = rightOarActive + (rightDrive - rightOarActive) * Math.min(1, absSteer * 1.2);
+      leftOarActive = leftOarActive + (leftFeather - leftOarActive) * Math.min(1, absSteer * 1.2);
+    } else {
+      // Turning Right (CW): left oar drives forward, right oar feathers or counter-paddles
+      const leftDrive = Math.max(0.65, Math.min(1, Math.max(driveImpulse, absSteer)));
+      const rightFeather = driveImpulse > 0.25 ? 0.22 : -0.65 * absSteer;
+      leftOarActive = leftOarActive + (leftDrive - leftOarActive) * Math.min(1, absSteer * 1.2);
+      rightOarActive = rightOarActive + (rightFeather - rightOarActive) * Math.min(1, absSteer * 1.2);
+    }
+  }
+
+  // 6. Hull heel & stroke pitch response
+  const waveRoll = inWater ? Math.sin(input.simTime * 1.9 + input.boatId) * 0.025 : 0;
+  const targetRoll = Math.max(
+    -0.18,
+    Math.min(0.18, angularVel * 0.055 + Math.max(-0.06, Math.min(0.06, vLateral * 0.02)) + waveRoll)
+  );
+  const rollAngle = state.rollAngle + (targetRoll - state.rollAngle) * Math.min(1, dt * 6.5);
+
+  const strokePitch = paddleEffort > 0.1 ? Math.sin(nextRowPhase) * 0.018 * paddleEffort : 0;
+  const targetPitch = Math.max(-0.04, Math.min(0.075, vForward * 0.0045 + strokePitch));
+  const pitchAngle = state.pitchAngle + (targetPitch - state.pitchAngle) * Math.min(1, dt * 6.0);
+
+  return {
+    state: {
+      velX,
+      velZ,
+      yaw,
+      angularVel,
+      steerImpulse,
+      driveImpulse,
+      rowPhase: nextRowPhase,
+      rollAngle,
+    pitchAngle,
+  },
+  yawDelta,
+  speed,
+  strokeTriggered,
+  leftOarActive,
+  rightOarActive,
+  };
+}
+
+// ============================================================================
+// ARMOR DEFENSE, WEAR & EQUIPMENT INTERACTION
+// ============================================================================
+
+export function computeArmorDefense(armor: ArmorSlots): number {
+  let total = 0;
+  for (const key of ARMOR_SLOT_ORDER) {
+    const slot = armor[key];
+    if (slot) {
+      total += ITEMS[slot.itemId]?.armorDefense ?? 0;
+    }
+  }
+  return Math.max(0, Math.min(20, total));
+}
+
+export function applyArmorDamageReduction(rawDamage: number, defensePoints: number): number {
+  if (rawDamage <= 0) return 0;
+  const clampedDef = Math.max(0, Math.min(20, defensePoints));
+  // 4% reduction per defense point up to 68% max (Leaf=20%, Stick=28%, Leather=40%, Stone=56%)
+  const reduction = Math.min(0.68, clampedDef * 0.04);
+  return Math.max(0.25, Number((rawDamage * (1 - reduction)).toFixed(2)));
+}
+
+export function damageEquippedArmor(
+  armor: ArmorSlots,
+  amount = 1
+): { armor: ArmorSlots; brokenItems: string[] } {
+  if (amount <= 0) return { armor, brokenItems: [] };
+  const next = cloneArmorSlots(armor);
+  const brokenItems: string[] = [];
+  for (const key of ARMOR_SLOT_ORDER) {
+    const piece = next[key];
+    if (!piece) continue;
+    const maxDur = ITEMS[piece.itemId]?.maxDurability;
+    if (!maxDur) continue;
+    const cur = piece.durability ?? maxDur;
+    const rem = cur - amount;
+    if (rem <= 0) {
+      brokenItems.push(piece.itemId);
+      next[key] = null;
+    } else {
+      next[key] = { ...piece, durability: rem };
+    }
+  }
+  return { armor: next, brokenItems };
+}
+
+export function handleArmorSlotClick(
+  armor: ArmorSlots,
+  armorKey: ArmorSlot,
+  cursor: InventorySlot | null
+): { armor: ArmorSlots; cursor: InventorySlot | null } {
+  const next = cloneArmorSlots(armor);
+  const equipped = next[armorKey];
+
+  if (cursor) {
+    const def = ITEMS[cursor.itemId];
+    if (def?.category !== 'armor' || def.armorSlot !== armorKey) {
+      return { armor, cursor };
+    }
+    next[armorKey] = { ...cursor, count: 1 };
+    if (cursor.count > 1) {
+      if (equipped) return { armor, cursor };
+      return { armor: next, cursor: { ...cursor, count: cursor.count - 1 } };
+    }
+    return { armor: next, cursor: equipped ? { ...equipped } : null };
+  }
+
+  if (equipped) {
+    next[armorKey] = null;
+    return { armor: next, cursor: { ...equipped } };
+  }
+  return { armor: next, cursor };
+}
+
+export function equipArmorFromSlot(
+  slots: SlotArray,
+  armor: ArmorSlots,
+  invIndex: number
+): { slots: SlotArray; armor: ArmorSlots; equipped: boolean } {
+  const src = slots[invIndex];
+  if (!src) return { slots, armor, equipped: false };
+  const def = ITEMS[src.itemId];
+  if (def?.category !== 'armor' || !def.armorSlot) {
+    return { slots, armor, equipped: false };
+  }
+  const nextSlots = cloneSlots(slots);
+  const nextArmor = cloneArmorSlots(armor);
+  const prevEquipped = nextArmor[def.armorSlot];
+
+  nextArmor[def.armorSlot] = { ...src, count: 1 };
+  if (src.count > 1) {
+    if (prevEquipped) {
+      const added = addItemToInventory(nextSlots, prevEquipped.itemId, 1, prevEquipped.durability);
+      if (added.remaining > 0) return { slots, armor, equipped: false };
+      nextSlots[invIndex] = { ...src, count: src.count - 1 };
+      return { slots: added.slots, armor: nextArmor, equipped: true };
+    }
+    nextSlots[invIndex] = { ...src, count: src.count - 1 };
+  } else {
+    nextSlots[invIndex] = prevEquipped ? { ...prevEquipped } : null;
+  }
+  return { slots: nextSlots, armor: nextArmor, equipped: true };
+}
+
+// ============================================================================
+// SUNKEN OCEAN RUIN & BURIED TREASURE DETERMINISTIC SYSTEM
+// ============================================================================
+
+export const SUNKEN_RUIN_REGION_SIZE = 160;
+
+export interface RuinSite {
+  rx: number;
+  rz: number;
+  x: number;
+  floorY: number;
+  z: number;
+  chestX: number;
+  chestY: number;
+  chestZ: number;
+  guaranteed: boolean;
+}
+
+export interface BuriedTreasureSite {
+  x: number;
+  y: number; // buried chest block Y
+  z: number;
+  surfaceY: number; // ground surface block Y above it
+}
+
+/**
+ * Deterministic Sunken Ocean Ruin per region.
+ * Region (0,0) always guarantees a picturesque ruin off the Western Ocean shore (~(-76, -6)).
+ */
+export function getRuinSiteForRegion(rx: number, rz: number, seed: number): RuinSite | null {
+  let wx: number;
+  let wz: number;
+  const guaranteed = rx === 0 && rz === 0;
+  if (guaranteed) {
+    wx = -76;
+    wz = -6;
+  } else {
+    const spawnRoll = hash2D(rx, rz, seed + 8191);
+    if (spawnRoll > 0.42) return null; // rare ocean structure (~42% of deep ocean regions)
+    wx = rx * SUNKEN_RUIN_REGION_SIZE + Math.floor((hash2D(rx, rz, seed + 8231) - 0.5) * 90);
+    wz = rz * SUNKEN_RUIN_REGION_SIZE + Math.floor((hash2D(rx, rz, seed + 8263) - 0.5) * 90);
+    // Avoid overlapping spawn or guaranteed west-bay ruin
+    if (Math.hypot(wx, wz) < 55 || Math.hypot(wx - -76, wz - -6) < 60) return null;
+  }
+
+  const ocean = getOceanBlend(wx, wz, seed);
+  const floorY = getTerrainHeight(wx, wz, seed);
+  if (!guaranteed && (ocean < 0.58 || floorY > WATER_LEVEL - 4)) {
+    return null;
+  }
+  const safeFloorY = Math.min(floorY, WATER_LEVEL - 4);
+  return {
+    rx,
+    rz,
+    x: wx,
+    floorY: safeFloorY,
+    z: wz,
+    chestX: wx,
+    chestY: safeFloorY + 1,
+    chestZ: wz,
+    guaranteed,
+  };
+}
+
+/**
+ * Finds a deterministic coastal / sandy shore buried treasure spot paired to a Sunken Ruin.
+ * Always buried 2 blocks beneath sandy ground so the player must dig it up (ausbuddeln).
+ */
+export function getBuriedTreasureSiteForRuin(ruinX: number, ruinZ: number, seed: number): BuriedTreasureSite {
+  const baseAngle = hash2D(ruinX, ruinZ, seed + 9011) * Math.PI * 2;
+  let best: BuriedTreasureSite | null = null;
+  let bestScore = Infinity;
+
+  for (let dist = 54; dist <= 136; dist += 10) {
+    for (let step = 0; step < 16; step++) {
+      const ang = baseAngle + (step / 16) * Math.PI * 2;
+      const cx = Math.round(ruinX + Math.cos(ang) * dist);
+      const cz = Math.round(ruinZ + Math.sin(ang) * dist);
+      // Avoid trees/spawn plateau directly at (0,0)
+      if (Math.hypot(cx, cz) < 18) continue;
+      const h = getTerrainHeight(cx, cz, seed);
+      const ocean = getOceanBlend(cx, cz, seed);
+      // Prefer sandy coast / shore heights right near sea level (+0..+3 above water)
+      if (h >= WATER_LEVEL + 1 && h <= WATER_LEVEL + 4) {
+        const coastBias = ocean > 0.12 && ocean < 0.58 ? 0 : 18;
+        const distScore = Math.abs(dist - 76) + coastBias + Math.abs(h - (WATER_LEVEL + 2)) * 4;
+        if (distScore < bestScore) {
+          bestScore = distScore;
+          best = {
+            x: cx,
+            y: Math.max(3, h - 2),
+            z: cz,
+            surfaceY: h,
+          };
+        }
+      }
+    }
+    if (best && bestScore < 14) break;
+  }
+
+  if (best) return best;
+
+  // Deterministic fallback along the sandy shoreline at x=-46
+  const fx = ruinX < 0 ? -46 : ruinX + 42;
+  const fz = ruinZ + 18;
+  const fh = Math.max(WATER_LEVEL + 2, getTerrainHeight(fx, fz, seed));
+  return {
+    x: fx,
+    y: fh - 2,
+    z: fz,
+    surfaceY: fh,
+  };
+}
+
+export function createEmptyChestSlots(): SlotArray {
+  return new Array(27).fill(null);
+}
+
+export function generateSunkenRuinChestLoot(ruinX: number, ruinZ: number, seed: number): SlotArray {
+  const slots = createEmptyChestSlots();
+  const target = getBuriedTreasureSiteForRuin(ruinX, ruinZ, seed);
+  // Central slot holds the Treasure Map pointing to the buried chest
+  slots[13] = createSlotItem('treasure_map', 1, undefined, { x: target.x, z: target.z });
+  slots[4] = createSlotItem('ocean_gem', 1);
+  slots[10] = createSlotItem('cooked_salmon', 2 + Math.floor(hash2D(ruinX, ruinZ, seed + 101) * 2));
+  slots[16] = createSlotItem('charcoal', 3 + Math.floor(hash2D(ruinX, ruinZ, seed + 202) * 3));
+  slots[22] = createSlotItem(hash2D(ruinX, ruinZ, seed + 303) > 0.5 ? 'leather' : 'planks', 3);
+  return slots;
+}
+
+export function generateBuriedTreasureChestLoot(tx: number, tz: number, seed: number): SlotArray {
+  const slots = createEmptyChestSlots();
+  const rollA = hash2D(tx, tz, seed + 401);
+  const rollB = hash2D(tx, tz, seed + 409);
+  const rollC = hash2D(tx, tz, seed + 419);
+
+  // Balanced, rewarding treasure (valuable relics + useful survival gear without breaking progression)
+  slots[13] = createSlotItem('golden_apple', 1);
+  slots[12] = createSlotItem('ocean_gem', 2 + Math.floor(rollA * 2));
+  slots[14] = createSlotItem('leather', 4 + Math.floor(rollB * 3));
+  slots[4] = createSlotItem(rollC > 0.5 ? 'sword' : 'pickaxe', 1);
+  slots[10] = createSlotItem('cooked_salmon', 3 + Math.floor(rollA * 3));
+  slots[16] = createSlotItem('charcoal', 4 + Math.floor(rollB * 4));
+  slots[21] = createSlotItem('stone', 8 + Math.floor(rollC * 5));
+  slots[23] = createSlotItem('planks', 8 + Math.floor(rollA * 6));
+  return slots;
+}
+
+// ============================================================================
+// SMOOTH MULTI-STAGE DAY-NIGHT ATMOSPHERE CURVES
+// ============================================================================
+
+export function smootherstep01(edge0: number, edge1: number, x: number): number {
+  if (edge0 === edge1) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+
+export interface DayNightAtmosphere {
+  dayFactor: number;        // 0 = deep midnight, 1 = full daylight (wide -0.28..0.34 smootherstep)
+  skyLuminance: number;     // ambient sky/hemi brightness bridge across dusk/dawn
+  goldenHourFactor: number; // warm amber peak while sun is low above horizon (+0.12)
+  twilightFactor: number;   // coral/indigo civil-nautical twilight peak around horizon (-0.02)
+  sunIntensity: number;     // direct directional sunlight (0..2.45)
+  moonIntensity: number;    // cool directional moonlight (0..0.46)
+  hemiIntensity: number;    // hemisphere ambient light (0.30..0.88)
+  envIntensity: number;     // PMREM IBL reflection multiplier (0.24..1.0)
+}
+
+/**
+ * Computes C2-continuous lighting & atmosphere weights from sun elevation sin(angle) in [-1, 1].
+ * Wide overlapping bands ensure Golden Hour -> Sunset -> Blue Hour -> Night fades gently with no sudden drops.
+ */
+export function computeDayNightAtmosphere(sunElev: number): DayNightAtmosphere {
+  const dayFactor = smootherstep01(-0.28, 0.34, sunElev);
+  const skyLuminance = smootherstep01(-0.34, 0.24, sunElev);
+  const goldenHourFactor = Math.exp(-Math.pow((sunElev - 0.12) / 0.18, 2));
+  const twilightFactor = Math.exp(-Math.pow((sunElev + 0.02) / 0.16, 2));
+
+  // Sunlight warms & dims softly across sunElev [+0.44 -> -0.09]
+  const sunStrength = smootherstep01(-0.09, 0.44, sunElev);
+  const sunIntensity = 2.45 * sunStrength;
+
+  // Moonlight rises smoothly through blue hour as sunlight wanes
+  const moonPresence = smootherstep01(0.16, -0.26, sunElev);
+  const moonIntensity = 0.46 * moonPresence;
+
+  // Ambient fill bridges dusk & dawn so terrain never snaps into darkness
+  const hemiIntensity = 0.30 + 0.58 * skyLuminance;
+  const envIntensity = 0.24 + 0.76 * dayFactor;
+
+  return {
+    dayFactor,
+    skyLuminance,
+    goldenHourFactor,
+    twilightFactor,
+    sunIntensity,
+    moonIntensity,
+    hemiIntensity,
+    envIntensity,
+  };
+}
+
+

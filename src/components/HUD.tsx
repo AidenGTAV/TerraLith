@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ITEMS } from '../game/constants';
+import { ITEMS, type Language } from '../game/constants';
 import { type EngineTelemetry } from '../game/engine';
+import { getItemDescription, getItemName, getQualityLabel, getUI } from '../game/i18n';
 import { getDurabilityInfo } from '../game/rules';
-import { DirectorSectorRadar, HeartIcon, HungerIcon } from './HudIcons';
+import { AirBubbleIcon, ArmorIcon, DirectorSectorRadar, HeartIcon, HungerIcon } from './HudIcons';
 
 interface HUDProps {
   telemetry: EngineTelemetry;
   icons: Record<string, string>;
+  language: Language;
   hudHidden: boolean;
   showF3: boolean;
   showF6: boolean;
@@ -25,6 +27,7 @@ function formatClock(timeOfDay: number): string {
 export const HUD: React.FC<HUDProps> = ({
   telemetry,
   icons,
+  language,
   hudHidden,
   showF3,
   showF6,
@@ -33,6 +36,7 @@ export const HUD: React.FC<HUDProps> = ({
   onOpenPause,
   onOpenInventory,
 }) => {
+  const ui = getUI(language);
   const [hoverSlot, setHoverSlot] = useState<number | null>(null);
   const [tooltipSlot, setTooltipSlot] = useState<number | null>(null);
 
@@ -51,16 +55,38 @@ export const HUD: React.FC<HUDProps> = ({
   const activeDef = activeItem ? ITEMS[activeItem.itemId] : null;
   const activeDur = getDurabilityInfo(activeItem);
   const ai = telemetry.aiDebug;
+  const treasure = telemetry.activeTreasureMap;
+
+  const cameraLabel =
+    telemetry.cameraMode === 0
+      ? null
+      : telemetry.cameraMode === 1
+      ? ui.cameraThirdBack
+      : ui.cameraThirdFront;
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none select-none">
+      {/* Subtle Underwater Aqua Vignette */}
+      {telemetry.eyesUnderwater && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 pointer-events-none transition-opacity duration-200"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 45%, rgba(14, 116, 144, 0.16) 0%, rgba(8, 51, 68, 0.42) 100%)',
+          }}
+        />
+      )}
+
       {/* Crosshair & Context Interaction Hint */}
-      <div className="absolute inset-0 flex items-center justify-center">
-        <div className="relative w-5 h-5 flex items-center justify-center">
-          <div className="w-4 h-[2px] bg-white/90 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
-          <div className="absolute h-4 w-[2px] bg-white/90 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
+      {telemetry.cameraMode !== 2 && (
+        <div className="absolute inset-0 flex items-center justify-center">
+          <div className="relative w-5 h-5 flex items-center justify-center">
+            <div className="w-4 h-[2px] bg-white/90 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
+            <div className="absolute h-4 w-[2px] bg-white/90 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
+          </div>
         </div>
-      </div>
+      )}
       {telemetry.targetInteractionHint && (
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 translate-y-6 pointer-events-none">
           <div className="glass-hud px-2.5 py-1 rounded text-[11px] font-medium text-amber-200 border border-amber-400/25 shadow-md">
@@ -69,8 +95,59 @@ export const HUD: React.FC<HUDProps> = ({
         </div>
       )}
 
+      {/* Active Treasure Map Compass HUD (shown when holding treasure_map) */}
+      {treasure && (
+        <aside
+          aria-label={ui.treasureCompassTitle}
+          className="glass-hud absolute top-16 left-3 rounded-xl px-3.5 py-2.5 border border-amber-400/40 bg-amber-950/55 text-amber-100 flex items-center gap-3 shadow-lg"
+        >
+          <div
+            className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 ${
+              treasure.nearTarget
+                ? 'border-rose-400 bg-rose-950/60 animate-pulse'
+                : 'border-amber-400/60 bg-slate-950/70'
+            }`}
+          >
+            {treasure.nearTarget ? (
+              <span className="text-sm font-black text-rose-400">✕</span>
+            ) : (
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                style={{ transform: `rotate(${treasure.relativeAngleDeg.toFixed(1)}deg)` }}
+                className="transition-transform duration-150"
+              >
+                <polygon points="12,2 17,20 12,16 7,20" fill="#fbbf24" stroke="#78350f" strokeWidth="1.2" />
+              </svg>
+            )}
+          </div>
+          <div className="text-xs leading-tight">
+            <div className="font-semibold text-amber-200 flex items-center gap-2">
+              <span>{ui.treasureCompassTitle}</span>
+              <span className="font-mono-tabular text-[10px] text-amber-300/80">
+                X:{treasure.x} Z:{treasure.z}
+              </span>
+            </div>
+            {treasure.nearTarget ? (
+              <div className="text-rose-300 font-semibold text-[11px] mt-0.5">{ui.treasureHere}</div>
+            ) : (
+              <div className="text-slate-200 font-mono-tabular text-[11px] mt-0.5">
+                {ui.treasureDistance}: {Math.round(treasure.distance)}m
+              </div>
+            )}
+            <div className="text-[10px] text-amber-200/70 mt-0.5">{ui.treasureDigHint}</div>
+          </div>
+        </aside>
+      )}
+
       {/* Subtle Top-Right Environment + Quick Menu Controls */}
       <div className="absolute top-3 right-3 flex items-center gap-2 pointer-events-auto">
+        {cameraLabel && (
+          <div className="glass-hud rounded-lg px-2.5 py-1.5 text-[11px] text-sky-200 border border-sky-400/30 font-mono-tabular">
+            F5 · {cameraLabel}
+          </div>
+        )}
         <div className="glass-hud rounded-lg px-3 py-1.5 text-xs flex items-center gap-2.5 text-slate-200 font-mono-tabular">
           <span className="text-amber-300 font-semibold">{formatClock(telemetry.timeOfDay)}</span>
           <span className="text-slate-400">·</span>
@@ -78,25 +155,25 @@ export const HUD: React.FC<HUDProps> = ({
           {telemetry.muted && (
             <>
               <span className="text-slate-400">·</span>
-              <span className="text-red-300">Stumm</span>
+              <span className="text-red-300">{language === 'en' ? 'Muted' : 'Stumm'}</span>
             </>
           )}
         </div>
         <button
           type="button"
           onClick={onOpenInventory}
-          aria-label="Inventar öffnen"
+          aria-label={ui.inventoryTitle}
           className="glass-hud game-btn px-2.5 py-1.5 text-xs"
         >
-          Inventar (E)
+          {language === 'en' ? 'Inventory (E)' : 'Inventar (E)'}
         </button>
         <button
           type="button"
           onClick={onOpenPause}
-          aria-label="Pause öffnen"
+          aria-label={ui.pauseTitle}
           className="glass-hud game-btn px-2.5 py-1.5 text-xs"
         >
-          Menü (Esc)
+          {language === 'en' ? 'Menu (Esc)' : 'Menü (Esc)'}
         </button>
       </div>
 
@@ -108,7 +185,9 @@ export const HUD: React.FC<HUDProps> = ({
             onClick={onRequestLock}
             className="glass-hud game-btn px-4 py-1.5 text-xs text-amber-200"
           >
-            Klicke in die Welt für Maus-Steuerung (WASD · LMB Abbau · RMB Platzieren)
+            {language === 'en'
+              ? 'Click into the world for mouse look (WASD · LMB Mine · RMB Place · F5 Camera)'
+              : 'Klicke in die Welt für Maus-Steuerung (WASD · LMB Abbau · RMB Platzieren · F5 Kamera)'}
           </button>
         </div>
       )}
@@ -121,25 +200,34 @@ export const HUD: React.FC<HUDProps> = ({
         >
           <div className="text-amber-300 font-semibold mb-1">TerraLith Debug (F3)</div>
           <div>
-            FPS: <span className="text-emerald-300">{telemetry.fps}</span> (1%-Low: {telemetry.low1Fps}) · RenderScale: {(telemetry.renderScale * 100).toFixed(0)}%
+            FPS: <span className="text-emerald-300">{telemetry.fps}</span> (1%-Low: {telemetry.low1Fps}) · Scale:{' '}
+            {(telemetry.renderScale * 100).toFixed(0)}%
           </div>
           <div>
-            Pos: {telemetry.pos[0].toFixed(1)}, {telemetry.pos[1].toFixed(1)}, {telemetry.pos[2].toFixed(1)} · Chunk: [{telemetry.chunk[0]}, {telemetry.chunk[1]}]
+            Pos: {telemetry.pos[0].toFixed(1)}, {telemetry.pos[1].toFixed(1)}, {telemetry.pos[2].toFixed(1)} · Chunk: [
+            {telemetry.chunk[0]}, {telemetry.chunk[1]}]
           </div>
           <div>
-            Biom: {telemetry.biome} · Wetter: {telemetry.weatherLabel} · Zeit: {formatClock(telemetry.timeOfDay)}
+            {language === 'en' ? 'Biome' : 'Biom'}: {telemetry.biome} ·{' '}
+            {language === 'en' ? 'Weather' : 'Wetter'}: {telemetry.weatherLabel} ·{' '}
+            {formatClock(telemetry.timeOfDay)}
           </div>
           <div>
-            Seed: {telemetry.seed} · Qualität: {telemetry.quality} {telemetry.isSoftwareGl ? '(Software-GL)' : ''}
+            Seed: {telemetry.seed} · {getQualityLabel(telemetry.quality, language)}{' '}
+            {telemetry.isSoftwareGl ? '(Software-GL)' : ''}
           </div>
           <div>
-            Draw Calls: {telemetry.drawCalls} · Dreiecke: {telemetry.triangles.toLocaleString('de-DE')} · VRAM ~{telemetry.vramEstMb} MB
+            Draw Calls: {telemetry.drawCalls} · {language === 'en' ? 'Triangles' : 'Dreiecke'}:{' '}
+            {telemetry.triangles.toLocaleString(language === 'en' ? 'en-US' : 'de-DE')} · VRAM ~{telemetry.vramEstMb} MB
           </div>
           <div className="border-t border-white/10 mt-1.5 pt-1.5 text-sky-200">
-            KI: {ai.animalCount} Tiere ({ai.topAnimalAction}) · {ai.zombieCount} Zombies ({ai.huntingCount} Jagd / {ai.siegingCount} Siege)
+            AI: {ai.animalCount} {language === 'en' ? 'Animals' : 'Tiere'} ({ai.topAnimalAction}) · {ai.zombieCount}{' '}
+            Zombies ({ai.huntingCount} {language === 'en' ? 'Hunt' : 'Jagd'} / {ai.siegingCount}{' '}
+            {language === 'en' ? 'Siege' : 'Belag.'})
           </div>
           <div className="text-slate-300">
-            KI-Zeit: Perc {ai.perceptionMs.toFixed(2)}ms · Util {ai.utilityMs.toFixed(2)}ms · HTN {ai.htnMs.toFixed(2)}ms · Path {ai.pathMs.toFixed(2)}ms ({ai.pathRequestsPerSec}/s)
+            Perc {ai.perceptionMs.toFixed(2)}ms · Util {ai.utilityMs.toFixed(2)}ms · HTN {ai.htnMs.toFixed(2)}ms · Path{' '}
+            {ai.pathMs.toFixed(2)}ms ({ai.pathRequestsPerSec}/s)
           </div>
         </aside>
       )}
@@ -147,34 +235,39 @@ export const HUD: React.FC<HUDProps> = ({
       {/* F6 Adaptive AI Inspector Overlay */}
       {showF6 && (
         <aside
-          aria-label="F6 KI-Inspektor"
+          aria-label="F6 AI Inspector"
           className="glass-hud absolute top-16 right-3 rounded-lg p-3 text-[11px] font-mono-tabular text-slate-100 w-80"
         >
           <div className="flex items-center justify-between mb-2">
-            <span className="text-amber-300 font-semibold">KI-Inspektor (F6)</span>
+            <span className="text-amber-300 font-semibold">
+              {language === 'en' ? 'AI Inspector (F6)' : 'KI-Inspektor (F6)'}
+            </span>
             <span className="text-sky-300">Aggression: {(ai.directorAggression * 100).toFixed(0)}%</span>
           </div>
 
           <div className="flex items-center gap-3 mb-2">
             <DirectorSectorRadar heat={ai.directorSectorHeat} />
             <div className="text-[10px] leading-snug text-slate-300 space-y-1">
-              <div className="text-slate-100 font-semibold">Director 8-Sektoren</div>
-              <div>Aktive SoundNodes: {ai.recentSoundNodes.length}</div>
-              <div>Pfad-Anfragen: {ai.pathRequestsPerSec}/s</div>
-              <div>Tiere: {ai.animalCount} · Zombies: {ai.zombieCount}</div>
+              <div className="text-slate-100 font-semibold">Director 8-Sectors</div>
+              <div>SoundNodes: {ai.recentSoundNodes.length}</div>
+              <div>Path/s: {ai.pathRequestsPerSec}</div>
+              <div>
+                {language === 'en' ? 'Animals' : 'Tiere'}: {ai.animalCount} · Zombies: {ai.zombieCount}
+              </div>
             </div>
           </div>
 
           {ai.closestAgentDump ? (
             <div className="border-t border-white/10 pt-2 space-y-1">
               <div className="text-amber-200 font-semibold">
-                Nächster Agent #{ai.closestAgentDump.id}: {ai.closestAgentDump.label}
+                #{ai.closestAgentDump.id}: {ai.closestAgentDump.label}
               </div>
               <div>
-                Ziel: {ai.closestAgentDump.goal} · Aktion: {ai.closestAgentDump.action}
+                Goal: {ai.closestAgentDump.goal} · Action: {ai.closestAgentDump.action}
               </div>
               <div>
-                Rolle: {ai.closestAgentDump.role} · Sicht: {(ai.closestAgentDump.detection * 100).toFixed(0)}% · LP: {ai.closestAgentDump.hp.toFixed(1)}
+                Role: {ai.closestAgentDump.role} · Det: {(ai.closestAgentDump.detection * 100).toFixed(0)}% · HP:{' '}
+                {ai.closestAgentDump.hp.toFixed(1)}
               </div>
               {ai.closestAgentDump.htnTasks.length > 0 && (
                 <div className="text-emerald-300 truncate">
@@ -191,16 +284,18 @@ export const HUD: React.FC<HUDProps> = ({
               </div>
             </div>
           ) : (
-            <div className="text-slate-400 text-[10px]">Keine aktiven Agenten in Reichweite.</div>
+            <div className="text-slate-400 text-[10px]">
+              {language === 'en' ? 'No active agents in range.' : 'Keine aktiven Agenten in Reichweite.'}
+            </div>
           )}
         </aside>
       )}
 
-      {/* Bottom HUD: Vitals (Survival) + Active Item Name + 9-Slot Hotbar */}
+      {/* Bottom HUD: Vitals (Armor, Air, Health, Hunger) + Active Item Name + 9-Slot Hotbar */}
       <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 pointer-events-auto">
         {activeDef && (
           <div className="text-xs font-medium text-amber-100 bg-slate-950/75 px-2.5 py-0.5 rounded border border-white/10 flex items-center gap-2">
-            <span>{activeDef.name}</span>
+            <span>{getItemName(activeDef.id, language)}</span>
             {activeDur && (
               <span className="text-[10px] font-mono-tabular text-slate-300">
                 {activeDur.current}/{activeDur.max}
@@ -210,22 +305,60 @@ export const HUD: React.FC<HUDProps> = ({
         )}
 
         {telemetry.mode === 'survival' && (
-          <div className="w-full flex items-center justify-between px-1">
-            {/* 10 Hearts */}
-            <div className="flex items-center gap-0.5" aria-label={`Leben ${Math.ceil(telemetry.health)} von 20`}>
-              {Array.from({ length: 10 }, (_, i) => {
-                const hp = telemetry.health - i * 2;
-                const state = hp >= 2 ? 'full' : hp >= 1 ? 'half' : 'empty';
-                return <HeartIcon key={i} state={state} />;
-              })}
-            </div>
-            {/* 10 Hunger Drumsticks */}
-            <div className="flex items-center gap-0.5" aria-label={`Hunger ${Math.ceil(telemetry.hunger)} von 20`}>
-              {Array.from({ length: 10 }, (_, i) => {
-                const hg = telemetry.hunger - (9 - i) * 2;
-                const state = hg >= 2 ? 'full' : hg >= 1 ? 'half' : 'empty';
-                return <HungerIcon key={i} state={state} />;
-              })}
+          <div className="w-full flex flex-col gap-1 px-1">
+            {(telemetry.armorDefense > 0 || telemetry.eyesUnderwater || telemetry.air < 9.99) && (
+              <div className="w-full flex items-center justify-between gap-2">
+                {/* 10 Armor Icons (Left, above hearts) */}
+                {telemetry.armorDefense > 0 ? (
+                  <div
+                    className="flex items-center gap-0.5"
+                    aria-label={`${ui.armorLabel} ${telemetry.armorDefense} / 20`}
+                  >
+                    {Array.from({ length: 10 }, (_, i) => {
+                      const ap = telemetry.armorDefense - i * 2;
+                      const state = ap >= 2 ? 'full' : ap >= 1 ? 'half' : 'empty';
+                      return <ArmorIcon key={i} state={state} />;
+                    })}
+                  </div>
+                ) : (
+                  <div />
+                )}
+
+                {/* 10 Oxygen Bubbles (Right, above hunger) */}
+                {(telemetry.eyesUnderwater || telemetry.air < 9.99) && (
+                  <div
+                    className={`flex items-center justify-end gap-0.5 ${
+                      telemetry.air <= 3 ? 'animate-pulse drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]' : ''
+                    }`}
+                    aria-label={`O2 ${Math.ceil(telemetry.air)} / 10`}
+                  >
+                    {Array.from({ length: 10 }, (_, i) => {
+                      const val = telemetry.air - (9 - i);
+                      const state = val >= 0.85 ? 'full' : val > 0.15 ? 'popping' : 'empty';
+                      return <AirBubbleIcon key={i} state={state} />;
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="w-full flex items-center justify-between">
+              {/* 10 Hearts */}
+              <div className="flex items-center gap-0.5" aria-label={`HP ${Math.ceil(telemetry.health)} / 20`}>
+                {Array.from({ length: 10 }, (_, i) => {
+                  const hp = telemetry.health - i * 2;
+                  const state = hp >= 2 ? 'full' : hp >= 1 ? 'half' : 'empty';
+                  return <HeartIcon key={i} state={state} />;
+                })}
+              </div>
+              {/* 10 Hunger Drumsticks */}
+              <div className="flex items-center gap-0.5" aria-label={`Hunger ${Math.ceil(telemetry.hunger)} / 20`}>
+                {Array.from({ length: 10 }, (_, i) => {
+                  const hg = telemetry.hunger - (9 - i) * 2;
+                  const state = hg >= 2 ? 'full' : hg >= 1 ? 'half' : 'empty';
+                  return <HungerIcon key={i} state={state} />;
+                })}
+              </div>
             </div>
           </div>
         )}
@@ -238,6 +371,8 @@ export const HUD: React.FC<HUDProps> = ({
             const dur = getDurabilityInfo(slot);
             const selected = telemetry.hotbarIndex === i;
             const iconUrl = slot ? icons[slot.itemId] : undefined;
+            const itemName = slot ? getItemName(slot.itemId, language) : '';
+            const itemDesc = slot ? getItemDescription(slot.itemId, language) : '';
             const durColor = dur
               ? dur.ratio > 0.55
                 ? 'bg-emerald-400'
@@ -253,7 +388,7 @@ export const HUD: React.FC<HUDProps> = ({
                   onClick={() => onSelectHotbar(i)}
                   onMouseEnter={() => setHoverSlot(i)}
                   onMouseLeave={() => setHoverSlot(null)}
-                  aria-label={`Hotbar-Slot ${i + 1}${def ? `: ${def.name}` : ' (leer)'}`}
+                  aria-label={`Hotbar ${i + 1}${def ? `: ${itemName}` : ''}`}
                   className={`w-12 h-12 rounded-md flex items-center justify-center relative transition-transform ${
                     selected
                       ? 'bg-amber-500/25 border-2 border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.45)] -translate-y-0.5'
@@ -266,7 +401,7 @@ export const HUD: React.FC<HUDProps> = ({
                   {iconUrl && (
                     <img
                       src={iconUrl}
-                      alt={def?.name ?? slot?.itemId}
+                      alt={itemName}
                       className={`w-9 h-9 object-contain pointer-events-none ${dur ? 'mb-0.5' : ''}`}
                     />
                   )}
@@ -276,10 +411,7 @@ export const HUD: React.FC<HUDProps> = ({
                     </span>
                   )}
                   {dur && (
-                    <div
-                      className="absolute bottom-1 left-1.5 right-1.5 h-[3px] rounded-full bg-black/85 overflow-hidden border border-white/10 pointer-events-none"
-                      aria-label={`Haltbarkeit ${dur.current} von ${dur.max}`}
-                    >
+                    <div className="absolute bottom-1 left-1.5 right-1.5 h-[3px] rounded-full bg-black/85 overflow-hidden border border-white/10 pointer-events-none">
                       <div
                         className={`h-full transition-all duration-150 ${durColor}`}
                         style={{ width: `${Math.max(4, dur.ratio * 100)}%` }}
@@ -290,11 +422,11 @@ export const HUD: React.FC<HUDProps> = ({
 
                 {tooltipSlot === i && def && (
                   <div className="tooltip-fade glass-panel absolute bottom-14 left-1/2 -translate-x-1/2 w-52 rounded-md p-2 text-left pointer-events-none z-50">
-                    <div className="text-xs font-semibold text-amber-200">{def.name}</div>
-                    <div className="text-[10px] text-slate-300 leading-snug mt-0.5">{def.description}</div>
+                    <div className="text-xs font-semibold text-amber-200">{itemName}</div>
+                    <div className="text-[10px] text-slate-300 leading-snug mt-0.5">{itemDesc}</div>
                     {dur && (
                       <div className="text-[10px] font-mono-tabular text-emerald-300 mt-1">
-                        Haltbarkeit: {dur.current} / {dur.max}
+                        {language === 'en' ? 'Durability' : 'Haltbarkeit'}: {dur.current} / {dur.max}
                       </div>
                     )}
                   </div>

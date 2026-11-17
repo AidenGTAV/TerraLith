@@ -17,8 +17,9 @@ export const MAX_STACK = 64;
 export const SAVE_STORAGE_KEY = 'terralith_save_v1';
 
 export type GameMode = 'survival' | 'creative';
+export type Language = 'de' | 'en';
 export type QualityPresetName = 'Niedrig' | 'Mittel' | 'Hoch' | 'Ultra';
-export type MaterialClass = 'grass' | 'dirt' | 'sand' | 'stone' | 'wood' | 'leaf' | 'plant';
+export type MaterialClass = 'grass' | 'dirt' | 'sand' | 'stone' | 'wood' | 'leaf' | 'plant' | 'water';
 
 export const BLOCK_IDS = {
   AIR: 0,
@@ -34,6 +35,14 @@ export const BLOCK_IDS = {
   BEDROCK: 10, // Internal indestructible floor at y=0
   CRAFTING_TABLE: 11,
   FURNACE: 12,
+  WATER: 13,
+  SEAGRASS: 14,
+  CORAL_RED: 15,
+  CORAL_BLUE: 16,
+  CORAL_GOLD: 17,
+  RUIN_BRICK: 18,
+  RUIN_LANTERN: 19,
+  TREASURE_CHEST: 20,
 } as const;
 
 export type BlockId = (typeof BLOCK_IDS)[keyof typeof BLOCK_IDS];
@@ -61,7 +70,7 @@ export interface BlockDef {
   sss?: boolean;
 }
 
-// Tile indices in the 5x5 PBR atlas (4px edge-clamp padding each)
+// Tile indices in the 6x6 PBR atlas (4px edge-clamp padding each)
 export const TILE_INDEX = {
   GRASS_TOP: 0,
   GRASS_SIDE: 1,
@@ -82,6 +91,15 @@ export const TILE_INDEX = {
   FURNACE_SIDE: 16,
   FURNACE_FRONT: 17,
   FURNACE_FRONT_LIT: 18,
+  SEAGRASS: 19,
+  CORAL_RED: 20,
+  CORAL_BLUE: 21,
+  CORAL_GOLD: 22,
+  RUIN_BRICK: 23,
+  RUIN_LANTERN: 24,
+  CHEST_TOP: 25,
+  CHEST_SIDE: 26,
+  CHEST_FRONT: 27,
 } as const;
 
 export const BLOCKS: Record<number, BlockDef> = {
@@ -183,7 +201,7 @@ export const BLOCKS: Record<number, BlockDef> = {
     description: 'Lichtdurchlässiges Laubwerk. Zerfällt ohne Stammnähe.',
     hardness: 0.3,
     requiredTool: 'none',
-    drop: null,
+    drop: 'leaves',
     transparent: true,
     crossBillboard: false,
     solid: true,
@@ -308,6 +326,155 @@ export const BLOCKS: Record<number, BlockDef> = {
     tileFrontLit: TILE_INDEX.FURNACE_FRONT_LIT,
     tileBottom: TILE_INDEX.FURNACE_TOP,
   },
+  [BLOCK_IDS.WATER]: {
+    id: BLOCK_IDS.WATER,
+    key: 'water',
+    name: 'Wasser',
+    description: 'Klares, bewegtes Wasser mit Wellen, Spiegelung und Kaustik.',
+    hardness: Infinity,
+    requiredTool: 'none',
+    drop: null,
+    transparent: true,
+    crossBillboard: false,
+    solid: false,
+    gravity: false,
+    materialClass: 'water',
+    placeable: false,
+    tileTop: TILE_INDEX.SAND,
+    tileSide: TILE_INDEX.SAND,
+    tileBottom: TILE_INDEX.SAND,
+  },
+  [BLOCK_IDS.SEAGRASS]: {
+    id: BLOCK_IDS.SEAGRASS,
+    key: 'seagrass',
+    name: 'Seegras',
+    description: 'Wiegedes Unterwasser-Seegras auf sandigen Seeböden.',
+    hardness: 0.05,
+    requiredTool: 'none',
+    drop: 'seagrass',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.SEAGRASS,
+    tileSide: TILE_INDEX.SEAGRASS,
+    tileBottom: TILE_INDEX.SEAGRASS,
+    sss: true,
+  },
+  [BLOCK_IDS.CORAL_RED]: {
+    id: BLOCK_IDS.CORAL_RED,
+    key: 'coral_red',
+    name: 'Feuerkoralle',
+    description: 'Verzweigte purpurrote Koralle aus klaren Gewässern.',
+    hardness: 0.08,
+    requiredTool: 'none',
+    drop: 'coral_red',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.CORAL_RED,
+    tileSide: TILE_INDEX.CORAL_RED,
+    tileBottom: TILE_INDEX.CORAL_RED,
+    sss: true,
+  },
+  [BLOCK_IDS.CORAL_BLUE]: {
+    id: BLOCK_IDS.CORAL_BLUE,
+    key: 'coral_blue',
+    name: 'Röhrenkoralle',
+    description: 'Leuchtend blaue Röhrenkoralle für Riffe und Teiche.',
+    hardness: 0.08,
+    requiredTool: 'none',
+    drop: 'coral_blue',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.CORAL_BLUE,
+    tileSide: TILE_INDEX.CORAL_BLUE,
+    tileBottom: TILE_INDEX.CORAL_BLUE,
+    sss: true,
+  },
+  [BLOCK_IDS.CORAL_GOLD]: {
+    id: BLOCK_IDS.CORAL_GOLD,
+    key: 'coral_gold',
+    name: 'Geweihkoralle',
+    description: 'Goldgelbe Fächerkoralle auf felsigen und sandigen Gründen.',
+    hardness: 0.08,
+    requiredTool: 'none',
+    drop: 'coral_gold',
+    transparent: true,
+    crossBillboard: true,
+    solid: false,
+    gravity: false,
+    materialClass: 'plant',
+    placeable: true,
+    tileTop: TILE_INDEX.CORAL_GOLD,
+    tileSide: TILE_INDEX.CORAL_GOLD,
+    tileBottom: TILE_INDEX.CORAL_GOLD,
+    sss: true,
+  },
+  [BLOCK_IDS.RUIN_BRICK]: {
+    id: BLOCK_IDS.RUIN_BRICK,
+    key: 'ruin_brick',
+    name: 'Ruinenstein',
+    description: 'Verwitterte, bemooste Quader versunkener Meeresruinen.',
+    hardness: 2.6,
+    requiredTool: 'pickaxe',
+    drop: 'ruin_brick',
+    transparent: false,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'stone',
+    placeable: true,
+    tileTop: TILE_INDEX.RUIN_BRICK,
+    tileSide: TILE_INDEX.RUIN_BRICK,
+    tileBottom: TILE_INDEX.RUIN_BRICK,
+  },
+  [BLOCK_IDS.RUIN_LANTERN]: {
+    id: BLOCK_IDS.RUIN_LANTERN,
+    key: 'ruin_lantern',
+    name: 'Meereslaterne',
+    description: 'Schimmernder Tiefsee-Kristallblock aus versunkenen Tempeln.',
+    hardness: 1.6,
+    requiredTool: 'none',
+    drop: 'ruin_lantern',
+    transparent: false,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'stone',
+    placeable: true,
+    tileTop: TILE_INDEX.RUIN_LANTERN,
+    tileSide: TILE_INDEX.RUIN_LANTERN,
+    tileBottom: TILE_INDEX.RUIN_LANTERN,
+  },
+  [BLOCK_IDS.TREASURE_CHEST]: {
+    id: BLOCK_IDS.TREASURE_CHEST,
+    key: 'treasure_chest',
+    name: 'Schatztruhe',
+    description: 'Beschlagene Eichenholztruhe voller Schätze oder Karten (Rechtsklick).',
+    hardness: 1.8,
+    requiredTool: 'none',
+    drop: 'treasure_chest',
+    transparent: false,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'wood',
+    placeable: true,
+    tileTop: TILE_INDEX.CHEST_TOP,
+    tileSide: TILE_INDEX.CHEST_SIDE,
+    tileFront: TILE_INDEX.CHEST_FRONT,
+    tileBottom: TILE_INDEX.CHEST_TOP,
+  },
 };
 
 // Exact 9 user-facing blocks
@@ -323,8 +490,10 @@ export const PLACEABLE_BLOCK_IDS: BlockId[] = [
   BLOCK_IDS.GRAVEL,
 ];
 
-export type ItemCategory = 'block' | 'material' | 'tool' | 'food';
+export type ItemCategory = 'block' | 'material' | 'tool' | 'armor' | 'food' | 'vehicle';
 export type ToolKind = 'pickaxe' | 'axe' | 'sword' | 'shovel';
+export type ArmorSlot = 'helmet' | 'chestplate' | 'leggings' | 'boots';
+export type ArmorTier = 'leaf' | 'stick' | 'leather' | 'stone';
 
 export interface ItemDef {
   id: string;
@@ -333,8 +502,12 @@ export interface ItemDef {
   category: ItemCategory;
   blockId?: BlockId;
   toolKind?: ToolKind;
+  armorSlot?: ArmorSlot;
+  armorTier?: ArmorTier;
+  armorDefense?: number;
   maxStack: number;
   hungerRestore?: number;
+  healRestore?: number;
   attackDamage?: number;
   miningMultiplier?: number;
   maxDurability?: number;
@@ -641,6 +814,339 @@ export const ITEMS: Record<string, ItemDef> = {
     maxStack: 16,
     hungerRestore: 2,
   },
+  seagrass: {
+    id: 'seagrass',
+    name: 'Seegras',
+    description: 'Grüne Wasserpflanze vom Seegrund.',
+    category: 'block',
+    blockId: BLOCK_IDS.SEAGRASS,
+    maxStack: 64,
+  },
+  coral_red: {
+    id: 'coral_red',
+    name: 'Feuerkoralle',
+    description: 'Rote Koralle für lebendige Unterwasserbecken.',
+    category: 'block',
+    blockId: BLOCK_IDS.CORAL_RED,
+    maxStack: 64,
+  },
+  coral_blue: {
+    id: 'coral_blue',
+    name: 'Röhrenkoralle',
+    description: 'Azurne Röhrenkoralle aus tiefem Wasser.',
+    category: 'block',
+    blockId: BLOCK_IDS.CORAL_BLUE,
+    maxStack: 64,
+  },
+  coral_gold: {
+    id: 'coral_gold',
+    name: 'Geweihkoralle',
+    description: 'Goldgelbe Riffkoralle.',
+    category: 'block',
+    blockId: BLOCK_IDS.CORAL_GOLD,
+    maxStack: 64,
+  },
+  raw_cod: {
+    id: 'raw_cod',
+    name: 'Roher Kabeljau',
+    description: 'Frisch gefangener Kabeljau (+2 Hunger, im Ofen bratbar).',
+    category: 'food',
+    maxStack: 64,
+    hungerRestore: 2,
+  },
+  cooked_cod: {
+    id: 'cooked_cod',
+    name: 'Gebratener Kabeljau',
+    description: 'Zartes Kabeljaufilet aus dem Ofen (+6 Hunger & Heilung).',
+    category: 'food',
+    maxStack: 64,
+    hungerRestore: 6,
+    rareGlow: true,
+  },
+  raw_salmon: {
+    id: 'raw_salmon',
+    name: 'Roher Lachs',
+    description: 'Kräftiger Lachs (+2 Hunger, im Ofen bratbar).',
+    category: 'food',
+    maxStack: 64,
+    hungerRestore: 2,
+  },
+  cooked_salmon: {
+    id: 'cooked_salmon',
+    name: 'Gebratener Lachs',
+    description: 'Goldbraun gegrillter Lachs (+7 Hunger & Heilung).',
+    category: 'food',
+    maxStack: 64,
+    hungerRestore: 7,
+    rareGlow: true,
+  },
+  clownfish: {
+    id: 'clownfish',
+    name: 'Clownfisch',
+    description: 'Farbenfroher Riffbewohner (+2 Hunger).',
+    category: 'food',
+    maxStack: 64,
+    hungerRestore: 2,
+  },
+  pufferfish: {
+    id: 'pufferfish',
+    name: 'Kugelfisch',
+    description: 'Stacheliger Kugelfisch (+1 Hunger).',
+    category: 'food',
+    maxStack: 64,
+    hungerRestore: 1,
+  },
+  boat: {
+    id: 'boat',
+    name: 'Holzboot',
+    description: 'Ruderboot aus Eichenholz. Rechtsklick auf Wasser zum Einsetzen.',
+    category: 'vehicle',
+    maxStack: 1,
+  },
+  ruin_brick: {
+    id: 'ruin_brick',
+    name: 'Ruinenstein',
+    description: 'Bemooster Quader aus versunkenen Unterwasser-Ruinen.',
+    category: 'block',
+    blockId: BLOCK_IDS.RUIN_BRICK,
+    maxStack: 64,
+  },
+  ruin_lantern: {
+    id: 'ruin_lantern',
+    name: 'Meereslaterne',
+    description: 'Leuchtender Ozeanblock aus versunkenen Tempeln.',
+    category: 'block',
+    blockId: BLOCK_IDS.RUIN_LANTERN,
+    maxStack: 64,
+    rareGlow: true,
+  },
+  treasure_chest: {
+    id: 'treasure_chest',
+    name: 'Schatztruhe',
+    description: 'Stabile Holztruhe zum Lagern oder Entdecken von Schätzen (Rechtsklick).',
+    category: 'block',
+    blockId: BLOCK_IDS.TREASURE_CHEST,
+    maxStack: 16,
+    rareGlow: true,
+  },
+  treasure_map: {
+    id: 'treasure_map',
+    name: 'Schatzkarte',
+    description: 'Verwitterte Seekarte; führt in der Hand zu einem vergrabenen Küstenschatz.',
+    category: 'material',
+    maxStack: 1,
+    rareGlow: true,
+  },
+  ocean_gem: {
+    id: 'ocean_gem',
+    name: 'Meeresjuwel',
+    description: 'Kostbares Aquamarin-Relikt aus tiefen Küstenverstecken.',
+    category: 'material',
+    maxStack: 64,
+    rareGlow: true,
+  },
+  golden_apple: {
+    id: 'golden_apple',
+    name: 'Goldener Apfel',
+    description: 'Wertvolle Schatzfrucht: füllt Hunger vollständig (+10) und heilt +10 Leben.',
+    category: 'food',
+    maxStack: 16,
+    hungerRestore: 10,
+    healRestore: 10,
+    rareGlow: true,
+  },
+
+  // --- LAUB-RÜSTUNG (Leaf Armor, +5 Schutz) ---
+  leaf_helmet: {
+    id: 'leaf_helmet',
+    name: 'Laubhelm',
+    description: 'Leichte Blätterkapuze mit Rankenband (+1 Schutz).',
+    category: 'armor',
+    armorSlot: 'helmet',
+    armorTier: 'leaf',
+    armorDefense: 1,
+    maxStack: 1,
+    maxDurability: 65,
+  },
+  leaf_chestplate: {
+    id: 'leaf_chestplate',
+    name: 'Laubbrustpanzer',
+    description: 'Dicht geflochtener Blättermantel für bewegliche Waldläufer (+2 Schutz).',
+    category: 'armor',
+    armorSlot: 'chestplate',
+    armorTier: 'leaf',
+    armorDefense: 2,
+    maxStack: 1,
+    maxDurability: 65,
+  },
+  leaf_leggings: {
+    id: 'leaf_leggings',
+    name: 'Laubbeinschutz',
+    description: 'Geschichtete Laub-Beinschienen mit Moosbindung (+1 Schutz).',
+    category: 'armor',
+    armorSlot: 'leggings',
+    armorTier: 'leaf',
+    armorDefense: 1,
+    maxStack: 1,
+    maxDurability: 65,
+  },
+  leaf_boots: {
+    id: 'leaf_boots',
+    name: 'Laubstiefel',
+    description: 'Weich gepolsterte Moos- und Blattstiefel (+1 Schutz).',
+    category: 'armor',
+    armorSlot: 'boots',
+    armorTier: 'leaf',
+    armorDefense: 1,
+    maxStack: 1,
+    maxDurability: 65,
+  },
+
+  // --- STOCK-RÜSTUNG (Stick Armor, +7 Schutz) ---
+  stick_helmet: {
+    id: 'stick_helmet',
+    name: 'Stockhelm',
+    description: 'Geflochtener Holzlamellen-Helm mit Stirnschild (+1 Schutz).',
+    category: 'armor',
+    armorSlot: 'helmet',
+    armorTier: 'stick',
+    armorDefense: 1,
+    maxStack: 1,
+    maxDurability: 85,
+  },
+  stick_chestplate: {
+    id: 'stick_chestplate',
+    name: 'Stockbrustpanzer',
+    description: 'Verschnürter Harnisch aus gehärteten Holzstäben (+3 Schutz).',
+    category: 'armor',
+    armorSlot: 'chestplate',
+    armorTier: 'stick',
+    armorDefense: 3,
+    maxStack: 1,
+    maxDurability: 85,
+  },
+  stick_leggings: {
+    id: 'stick_leggings',
+    name: 'Stockbeinschutz',
+    description: 'Gereihte Holzschienen zum Schutz der Beine (+2 Schutz).',
+    category: 'armor',
+    armorSlot: 'leggings',
+    armorTier: 'stick',
+    armorDefense: 2,
+    maxStack: 1,
+    maxDurability: 85,
+  },
+  stick_boots: {
+    id: 'stick_boots',
+    name: 'Stockstiefel',
+    description: 'Verstärkte Holzsohlen-Stiefel mit Knöchelschutz (+1 Schutz).',
+    category: 'armor',
+    armorSlot: 'boots',
+    armorTier: 'stick',
+    armorDefense: 1,
+    maxStack: 1,
+    maxDurability: 85,
+  },
+
+  // --- LEDER-RÜSTUNG (Leather Armor, +10 Schutz) ---
+  leather_helmet: {
+    id: 'leather_helmet',
+    name: 'Lederhelm',
+    description: 'Genähte Abenteurer-Kappe aus gegerbtem Leder (+2 Schutz).',
+    category: 'armor',
+    armorSlot: 'helmet',
+    armorTier: 'leather',
+    armorDefense: 2,
+    maxStack: 1,
+    maxDurability: 120,
+    rareGlow: true,
+  },
+  leather_chestplate: {
+    id: 'leather_chestplate',
+    name: 'Lederbrustpanzer',
+    description: 'Verstärkte Leder-Tunika mit Messingschnallen und Schulterpolstern (+4 Schutz).',
+    category: 'armor',
+    armorSlot: 'chestplate',
+    armorTier: 'leather',
+    armorDefense: 4,
+    maxStack: 1,
+    maxDurability: 120,
+    rareGlow: true,
+  },
+  leather_leggings: {
+    id: 'leather_leggings',
+    name: 'Lederbeinschutz',
+    description: 'Geschmeidige, doppelt vernähte Lederhose (+3 Schutz).',
+    category: 'armor',
+    armorSlot: 'leggings',
+    armorTier: 'leather',
+    armorDefense: 3,
+    maxStack: 1,
+    maxDurability: 120,
+    rareGlow: true,
+  },
+  leather_boots: {
+    id: 'leather_boots',
+    name: 'Lederstiefel',
+    description: 'Wetterfeste Wanderstiefel mit Umschlag (+1 Schutz).',
+    category: 'armor',
+    armorSlot: 'boots',
+    armorTier: 'leather',
+    armorDefense: 1,
+    maxStack: 1,
+    maxDurability: 120,
+    rareGlow: true,
+  },
+
+  // --- STEIN-RÜSTUNG (Stone Armor, +14 Schutz) ---
+  stone_helmet: {
+    id: 'stone_helmet',
+    name: 'Steinhelm',
+    description: 'Massiver Visierhelm aus gemeißeltem Granit (+3 Schutz).',
+    category: 'armor',
+    armorSlot: 'helmet',
+    armorTier: 'stone',
+    armorDefense: 3,
+    maxStack: 1,
+    maxDurability: 175,
+    rareGlow: true,
+  },
+  stone_chestplate: {
+    id: 'stone_chestplate',
+    name: 'Steinbrustpanzer',
+    description: 'Schwerer Plattenharnisch aus geschliffenem Fels mit Schulterplatten (+5 Schutz).',
+    category: 'armor',
+    armorSlot: 'chestplate',
+    armorTier: 'stone',
+    armorDefense: 5,
+    maxStack: 1,
+    maxDurability: 175,
+    rareGlow: true,
+  },
+  stone_leggings: {
+    id: 'stone_leggings',
+    name: 'Steinbeinschutz',
+    description: 'Schwere Granit-Beinschienen gegen harte Treffer (+4 Schutz).',
+    category: 'armor',
+    armorSlot: 'leggings',
+    armorTier: 'stone',
+    armorDefense: 4,
+    maxStack: 1,
+    maxDurability: 175,
+    rareGlow: true,
+  },
+  stone_boots: {
+    id: 'stone_boots',
+    name: 'Steinstiefel',
+    description: 'Gepanzerte Fels-Sabatons für unerschütterlichen Stand (+2 Schutz).',
+    category: 'armor',
+    armorSlot: 'boots',
+    armorTier: 'stone',
+    armorDefense: 2,
+    maxStack: 1,
+    maxDurability: 175,
+    rareGlow: true,
+  },
 };
 
 export interface RecipeDef {
@@ -685,6 +1191,20 @@ export const RECIPES: RecipeDef[] = [
     shapeless: false,
     ingredients: { planks: 4 },
     output: { itemId: 'crafting_table', count: 1 },
+  },
+  {
+    id: 'craft_boat',
+    name: 'Holzboot',
+    patternCols: 3,
+    patternRows: 2,
+    pattern: [
+      'planks', null, 'planks',
+      'planks', 'planks', 'planks',
+    ],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { planks: 5 },
+    output: { itemId: 'boat', count: 1 },
   },
   {
     id: 'craft_furnace',
@@ -805,6 +1325,61 @@ export const RECIPES: RecipeDef[] = [
     ingredients: { stone: 2, sticks: 1 },
     output: { itemId: 'sword', count: 1 },
   },
+
+  // --- ARMOR RECIPES (3x3 Werkbank) ---
+  ...(
+    [
+      ['leaf', 'leaves', 'Laub'],
+      ['stick', 'sticks', 'Stock'],
+      ['leather', 'leather', 'Leder'],
+      ['stone', 'stone', 'Stein'],
+    ] as const
+  ).flatMap(([tier, mat, dePrefix]): RecipeDef[] => [
+    {
+      id: `craft_${tier}_helmet`,
+      name: `${dePrefix}helm`,
+      patternCols: 3,
+      patternRows: 2,
+      pattern: [mat, mat, mat, mat, null, mat],
+      shapeless: false,
+      requiresTable: true,
+      ingredients: { [mat]: 5 },
+      output: { itemId: `${tier}_helmet`, count: 1 },
+    },
+    {
+      id: `craft_${tier}_chestplate`,
+      name: `${dePrefix}brustpanzer`,
+      patternCols: 3,
+      patternRows: 3,
+      pattern: [mat, null, mat, mat, mat, mat, mat, mat, mat],
+      shapeless: false,
+      requiresTable: true,
+      ingredients: { [mat]: 8 },
+      output: { itemId: `${tier}_chestplate`, count: 1 },
+    },
+    {
+      id: `craft_${tier}_leggings`,
+      name: `${dePrefix}beinschutz`,
+      patternCols: 3,
+      patternRows: 3,
+      pattern: [mat, mat, mat, mat, null, mat, mat, null, mat],
+      shapeless: false,
+      requiresTable: true,
+      ingredients: { [mat]: 7 },
+      output: { itemId: `${tier}_leggings`, count: 1 },
+    },
+    {
+      id: `craft_${tier}_boots`,
+      name: `${dePrefix}stiefel`,
+      patternCols: 3,
+      patternRows: 2,
+      pattern: [mat, null, mat, mat, null, mat],
+      shapeless: false,
+      requiresTable: true,
+      ingredients: { [mat]: 4 },
+      output: { itemId: `${tier}_boots`, count: 1 },
+    },
+  ]),
 ];
 
 export interface SmeltingRecipe {
@@ -819,6 +1394,8 @@ export const SMELTING_RECIPES: Record<string, SmeltingRecipe> = {
   raw_beef: { inputItemId: 'raw_beef', outputItemId: 'cooked_beef', cookTimeSec: 4.0, category: 'food' },
   raw_mutton: { inputItemId: 'raw_mutton', outputItemId: 'cooked_mutton', cookTimeSec: 4.0, category: 'food' },
   raw_chicken: { inputItemId: 'raw_chicken', outputItemId: 'cooked_chicken', cookTimeSec: 4.0, category: 'food' },
+  raw_cod: { inputItemId: 'raw_cod', outputItemId: 'cooked_cod', cookTimeSec: 4.0, category: 'food' },
+  raw_salmon: { inputItemId: 'raw_salmon', outputItemId: 'cooked_salmon', cookTimeSec: 4.0, category: 'food' },
   wood: { inputItemId: 'wood', outputItemId: 'charcoal', cookTimeSec: 4.0, category: 'charcoal' },
 };
 
@@ -1052,6 +1629,7 @@ export const WEATHER_DEFS: Record<WeatherId, WeatherParams> = {
 };
 
 export interface GameSettings {
+  language: Language;
   renderDistance: number; // 2..8
   fov: number; // 60..100
   dayLengthSeconds: number; // default 600 (10 min)
@@ -1065,6 +1643,7 @@ export interface GameSettings {
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
+  language: 'de',
   renderDistance: 5,
   fov: 75,
   dayLengthSeconds: 600,
@@ -1084,6 +1663,8 @@ export const AI_CONFIG = {
   // Hard Performance Caps (§10.10)
   maxZombies: 24,
   maxAnimals: 28,
+  maxFish: 14,
+  maxDolphins: 8,
   maxPathCalcsPerFrame: 4,
   maxPerceptionRaycastsPerFrame: 64,
   pathServerBudgetMs: 1.5,

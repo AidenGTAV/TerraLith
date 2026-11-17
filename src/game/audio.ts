@@ -22,10 +22,15 @@ export class ProceduralAudioEngine {
   private rainBodyGain: GainNode | null = null;
   private rainPatterFilter: BiquadFilterNode | null = null;
   private rainPatterGain: GainNode | null = null;
+  private waterSubFilter: BiquadFilterNode | null = null;
+  private waterSubGain: GainNode | null = null;
+  private waterFlowFilter: BiquadFilterNode | null = null;
+  private waterFlowGain: GainNode | null = null;
 
   private noiseBuffer: AudioBuffer | null = null;
   private pinkNoiseBuffer: AudioBuffer | null = null;
   private brownNoiseBuffer: AudioBuffer | null = null;
+  private swimParity = 0;
 
   public muted = false;
   public masterVolume = 0.65;
@@ -94,7 +99,12 @@ export class ProceduralAudioEngine {
     this.listenerRight.set(Math.cos(yaw), 0, -Math.sin(yaw));
   }
 
-  public updateWeatherAmbience(windSpeed: number, rainIntensity: number, hailIntensity: number): void {
+  public updateWeatherAmbience(
+    windSpeed: number,
+    rainIntensity: number,
+    hailIntensity: number,
+    eyesUnderwater = false
+  ): void {
     if (
       !this.ctx ||
       !this.windLowGain ||
@@ -111,19 +121,55 @@ export class ProceduralAudioEngine {
     const now = this.ctx.currentTime;
     const wNorm = THREE.MathUtils.clamp((windSpeed - 0.5) / 4.2, 0, 1);
     const gustWave = 0.75 + 0.25 * Math.sin(now * 0.45);
+    const muffle = eyesUnderwater ? 0.12 : 1.0;
 
-    this.windLowGain.gain.setTargetAtTime((0.02 + wNorm * 0.18) * gustWave, now, 0.3);
-    this.windLowFilter.frequency.setTargetAtTime(160 + wNorm * 340 * gustWave, now, 0.3);
+    this.windLowGain.gain.setTargetAtTime((0.02 + wNorm * 0.18) * gustWave * muffle, now, 0.25);
+    this.windLowFilter.frequency.setTargetAtTime((160 + wNorm * 340 * gustWave) * (eyesUnderwater ? 0.45 : 1.0), now, 0.25);
 
-    this.windWhistleGain.gain.setTargetAtTime(Math.max(0, wNorm - 0.22) * 0.08 * gustWave, now, 0.35);
-    this.windWhistleFilter.frequency.setTargetAtTime(520 + wNorm * 720 * gustWave, now, 0.35);
+    this.windWhistleGain.gain.setTargetAtTime(Math.max(0, wNorm - 0.22) * 0.08 * gustWave * muffle, now, 0.25);
+    this.windWhistleFilter.frequency.setTargetAtTime(520 + wNorm * 720 * gustWave, now, 0.3);
 
     const precip = Math.max(rainIntensity, hailIntensity);
-    this.rainBodyGain.gain.setTargetAtTime(rainIntensity * 0.16 + hailIntensity * 0.09, now, 0.25);
-    this.rainBodyFilter.frequency.setTargetAtTime(hailIntensity > 0.2 ? 1200 : 780, now, 0.25);
+    this.rainBodyGain.gain.setTargetAtTime((rainIntensity * 0.16 + hailIntensity * 0.09) * (eyesUnderwater ? 0.22 : 1.0), now, 0.2);
+    this.rainBodyFilter.frequency.setTargetAtTime(eyesUnderwater ? 280 : hailIntensity > 0.2 ? 1200 : 780, now, 0.2);
 
-    this.rainPatterGain.gain.setTargetAtTime(precip * 0.11, now, 0.25);
-    this.rainPatterFilter.frequency.setTargetAtTime(hailIntensity > 0.2 ? 3800 : 2500, now, 0.25);
+    this.rainPatterGain.gain.setTargetAtTime(precip * 0.11 * (eyesUnderwater ? 0.06 : 1.0), now, 0.2);
+    this.rainPatterFilter.frequency.setTargetAtTime(hailIntensity > 0.2 ? 3800 : 2500, now, 0.2);
+  }
+
+  public updateWaterAmbience(eyesUnderwater: boolean, inWater: boolean, swimSpeedRatio: number): void {
+    if (
+      !this.ctx ||
+      !this.waterSubGain ||
+      !this.waterSubFilter ||
+      !this.waterFlowGain ||
+      !this.waterFlowFilter
+    ) {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const speedClamped = THREE.MathUtils.clamp(swimSpeedRatio, 0, 1.4);
+
+    if (eyesUnderwater) {
+      // Deep immersive underwater hydrophone pressure hum + current rush
+      const pulse = 0.88 + 0.12 * Math.sin(now * 1.9);
+      this.waterSubGain.gain.setTargetAtTime((0.14 + speedClamped * 0.06) * pulse, now, 0.14);
+      this.waterSubFilter.frequency.setTargetAtTime(145 + speedClamped * 55, now, 0.14);
+
+      this.waterFlowGain.gain.setTargetAtTime(0.055 + speedClamped * 0.085, now, 0.12);
+      this.waterFlowFilter.frequency.setTargetAtTime(240 + speedClamped * 190 * pulse, now, 0.12);
+    } else if (inWater) {
+      // Subtle surface water lapping around chest/waist
+      const lap = 0.72 + 0.28 * Math.sin(now * 2.6);
+      this.waterSubGain.gain.setTargetAtTime(0.028 * lap, now, 0.2);
+      this.waterSubFilter.frequency.setTargetAtTime(190, now, 0.2);
+
+      this.waterFlowGain.gain.setTargetAtTime((0.015 + speedClamped * 0.045) * lap, now, 0.18);
+      this.waterFlowFilter.frequency.setTargetAtTime(520 + speedClamped * 320, now, 0.18);
+    } else {
+      this.waterSubGain.gain.setTargetAtTime(0.0, now, 0.18);
+      this.waterFlowGain.gain.setTargetAtTime(0.0, now, 0.18);
+    }
   }
 
   private buildNoiseBuffers(): void {
@@ -236,6 +282,14 @@ export class ProceduralAudioEngine {
     const rainPatter = makeLoop(this.noiseBuffer, 'bandpass', 2600, 0.9, 0.0);
     this.rainPatterFilter = rainPatter.filter;
     this.rainPatterGain = rainPatter.gain;
+
+    const waterSub = makeLoop(this.brownNoiseBuffer, 'lowpass', 150, 0.9, 0.0);
+    this.waterSubFilter = waterSub.filter;
+    this.waterSubGain = waterSub.gain;
+
+    const waterFlow = makeLoop(this.pinkNoiseBuffer, 'bandpass', 320, 1.35, 0.0);
+    this.waterFlowFilter = waterFlow.filter;
+    this.waterFlowGain = waterFlow.gain;
   }
 
   private getSpatialParams(pos?: THREE.Vector3, maxDist = 28): { gain: number; pan: number } {
@@ -344,8 +398,236 @@ export class ProceduralAudioEngine {
     src.stop(now + 0.16);
   }
 
+  public playWaterSplash(intensity = 0.7, pos?: THREE.Vector3, isExit = false): void {
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || !this.brownNoiseBuffer || this.muted) return;
+    const sp = this.getSpatialParams(pos, 28);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+    const amp = THREE.MathUtils.clamp(intensity, 0.2, 1.35) * sp.gain;
+
+    // Layer 1: Low displaced-water kerplunk body
+    const kerplunk = this.ctx.createOscillator();
+    const kg = this.ctx.createGain();
+    kerplunk.type = 'sine';
+    const baseK = isExit ? 145 : 110 + amp * 25;
+    kerplunk.frequency.setValueAtTime(baseK, now);
+    kerplunk.frequency.exponentialRampToValueAtTime(38, now + 0.16);
+    kg.gain.setValueAtTime(0.001, now);
+    kg.gain.linearRampToValueAtTime((isExit ? 0.11 : 0.2) * amp, now + 0.015);
+    kg.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    kerplunk.connect(kg);
+    this.routeSpatial(kg, 1.0, sp.pan, 0.2);
+    kerplunk.start(now);
+    kerplunk.stop(now + 0.2);
+
+    // Layer 2: Wide splashing water wash (swept white + pink blend)
+    const splash = this.ctx.createBufferSource();
+    splash.buffer = this.noiseBuffer;
+    const sf = this.ctx.createBiquadFilter();
+    sf.type = 'bandpass';
+    sf.frequency.setValueAtTime((isExit ? 1750 : 1480) + Math.random() * 280, now);
+    sf.frequency.exponentialRampToValueAtTime(360, now + 0.34);
+    sf.Q.value = 0.95;
+    const sg = this.ctx.createGain();
+    sg.gain.setValueAtTime(0.001, now);
+    sg.gain.linearRampToValueAtTime(0.24 * amp, now + 0.022);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    splash.connect(sf);
+    sf.connect(sg);
+    this.routeSpatial(sg, 1.0, sp.pan, 0.32);
+    splash.start(now);
+    splash.stop(now + 0.4);
+
+    // Layer 3: Mid foam fizz tail
+    const fizz = this.ctx.createBufferSource();
+    fizz.buffer = this.pinkNoiseBuffer;
+    const ff = this.ctx.createBiquadFilter();
+    ff.type = 'highpass';
+    ff.frequency.setValueAtTime(1250, now + 0.04);
+    const fg = this.ctx.createGain();
+    fg.gain.setValueAtTime(0.001, now + 0.04);
+    fg.gain.linearRampToValueAtTime(0.095 * amp, now + 0.08);
+    fg.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+    fizz.connect(ff);
+    ff.connect(fg);
+    this.routeSpatial(fg, 1.0, sp.pan, 0.28);
+    fizz.start(now + 0.04);
+    fizz.stop(now + 0.48);
+
+    // Layer 4: Scattered crystalline water droplets + upward bubble pops
+    const dropCount = isExit ? 2 : 4;
+    for (let i = 0; i < dropCount; i++) {
+      const t = now + 0.035 + i * (0.042 + Math.random() * 0.03);
+      const drop = this.ctx.createOscillator();
+      const dg = this.ctx.createGain();
+      drop.type = 'sine';
+      const df = (i % 2 === 0 ? 310 : 620) + Math.random() * 440;
+      drop.frequency.setValueAtTime(df, t);
+      drop.frequency.exponentialRampToValueAtTime(df * (2.1 + Math.random() * 0.5), t + 0.075);
+      dg.gain.setValueAtTime(0.001, t);
+      dg.gain.linearRampToValueAtTime(0.075 * amp, t + 0.012);
+      dg.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+      drop.connect(dg);
+      this.routeSpatial(dg, 1.0, THREE.MathUtils.clamp(sp.pan + (Math.random() - 0.5) * 0.45, -0.9, 0.9), 0.26);
+      drop.start(t);
+      drop.stop(t + 0.095);
+    }
+  }
+
+  public playSwimStroke(eyesUnderwater: boolean, speedRatio = 1.0): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    this.swimParity = 1 - this.swimParity;
+    const pan = this.swimParity === 0 ? -0.32 : 0.32;
+    const amp = THREE.MathUtils.clamp(0.45 + speedRatio * 0.55, 0.45, 1.15);
+    const jitter = 0.92 + Math.random() * 0.16;
+
+    // Layer 1: Hydrodynamic paddle pull (swept pink noise curl)
+    const pull = this.ctx.createBufferSource();
+    pull.buffer = this.pinkNoiseBuffer;
+    const pf = this.ctx.createBiquadFilter();
+    pf.type = 'bandpass';
+    if (eyesUnderwater) {
+      pf.frequency.setValueAtTime(160 * jitter, now);
+      pf.frequency.exponentialRampToValueAtTime(420 * jitter, now + 0.11);
+      pf.frequency.exponentialRampToValueAtTime(185, now + 0.3);
+      pf.Q.value = 1.65;
+    } else {
+      pf.frequency.setValueAtTime(340 * jitter, now);
+      pf.frequency.exponentialRampToValueAtTime(1180 * jitter, now + 0.1);
+      pf.frequency.exponentialRampToValueAtTime(460, now + 0.29);
+      pf.Q.value = 1.15;
+    }
+    const pg = this.ctx.createGain();
+    pg.gain.setValueAtTime(0.001, now);
+    pg.gain.linearRampToValueAtTime((eyesUnderwater ? 0.18 : 0.16) * amp, now + 0.045);
+    pg.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+    pull.connect(pf);
+    pf.connect(pg);
+    this.routeSpatial(pg, 1.0, pan, eyesUnderwater ? 0.12 : 0.24);
+    pull.start(now);
+    pull.stop(now + 0.34);
+
+    // Layer 2: Surface froth splash when swimming at top of water
+    if (!eyesUnderwater) {
+      const froth = this.ctx.createBufferSource();
+      froth.buffer = this.noiseBuffer;
+      const ff = this.ctx.createBiquadFilter();
+      ff.type = 'bandpass';
+      ff.frequency.setValueAtTime(1650 * jitter, now + 0.02);
+      ff.frequency.exponentialRampToValueAtTime(680, now + 0.24);
+      ff.Q.value = 1.3;
+      const fg = this.ctx.createGain();
+      fg.gain.setValueAtTime(0.001, now + 0.02);
+      fg.gain.linearRampToValueAtTime(0.085 * amp, now + 0.055);
+      fg.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      froth.connect(ff);
+      ff.connect(fg);
+      this.routeSpatial(fg, 1.0, pan * 1.15, 0.22);
+      froth.start(now + 0.02);
+      froth.stop(now + 0.28);
+    }
+
+    // Layer 3: Trailing underwater bubble cluster (2-3 gentle pops)
+    const bubbles = eyesUnderwater ? 3 : 2;
+    for (let i = 0; i < bubbles; i++) {
+      const bt = now + 0.05 + i * (0.055 + Math.random() * 0.035);
+      const bOsc = this.ctx.createOscillator();
+      const bg = this.ctx.createGain();
+      bOsc.type = 'sine';
+      const bf = (eyesUnderwater ? 195 : 270) + Math.random() * 190;
+      bOsc.frequency.setValueAtTime(bf, bt);
+      bOsc.frequency.exponentialRampToValueAtTime(bf * 2.35, bt + 0.068);
+      bg.gain.setValueAtTime(0.001, bt);
+      bg.gain.linearRampToValueAtTime((eyesUnderwater ? 0.055 : 0.042) * amp, bt + 0.01);
+      bg.gain.exponentialRampToValueAtTime(0.001, bt + 0.075);
+      bOsc.connect(bg);
+      this.routeSpatial(bg, 1.0, THREE.MathUtils.clamp(pan + (Math.random() - 0.5) * 0.25, -0.8, 0.8), 0.14);
+      bOsc.start(bt);
+      bOsc.stop(bt + 0.085);
+    }
+  }
+
+  public playUnderwaterBubble(): void {
+    if (!this.ctx || !this.dryBus || this.muted) return;
+    const now = this.ctx.currentTime;
+    const pan = (Math.random() - 0.5) * 0.6;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    const base = 240 + Math.random() * 260;
+    osc.frequency.setValueAtTime(base, now);
+    osc.frequency.exponentialRampToValueAtTime(base * (2.1 + Math.random() * 0.6), now + 0.075);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.065, now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+    osc.connect(g);
+    this.routeSpatial(g, 1.0, pan, 0.15);
+    osc.start(now);
+    osc.stop(now + 0.095);
+  }
+
+  public playDrownTick(): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+
+    // Low chest thump / pressure pulse
+    const thud = this.ctx.createOscillator();
+    const tg = this.ctx.createGain();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(125, now);
+    thud.frequency.exponentialRampToValueAtTime(42, now + 0.22);
+    tg.gain.setValueAtTime(0.001, now);
+    tg.gain.linearRampToValueAtTime(0.32, now + 0.018);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    thud.connect(tg);
+    this.routeSpatial(tg, 1.0, 0, 0.14);
+    thud.start(now);
+    thud.stop(now + 0.26);
+
+    // Muffled underwater gasp / choking noise
+    const gasp = this.ctx.createBufferSource();
+    gasp.buffer = this.pinkNoiseBuffer;
+    const gf = this.ctx.createBiquadFilter();
+    gf.type = 'bandpass';
+    gf.frequency.setValueAtTime(520, now);
+    gf.frequency.exponentialRampToValueAtTime(220, now + 0.26);
+    gf.Q.value = 2.4;
+    const gg = this.ctx.createGain();
+    gg.gain.setValueAtTime(0.001, now);
+    gg.gain.linearRampToValueAtTime(0.24, now + 0.025);
+    gg.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    gasp.connect(gf);
+    gf.connect(gg);
+    this.routeSpatial(gg, 1.0, 0, 0.18);
+    gasp.start(now);
+    gasp.stop(now + 0.3);
+
+    // Rapid escaping air bubbles
+    for (let i = 0; i < 4; i++) {
+      const bt = now + 0.03 + i * 0.045;
+      const bOsc = this.ctx.createOscillator();
+      const bg = this.ctx.createGain();
+      bOsc.type = 'sine';
+      const bf = 290 + Math.random() * 210;
+      bOsc.frequency.setValueAtTime(bf, bt);
+      bOsc.frequency.exponentialRampToValueAtTime(bf * 2.4, bt + 0.065);
+      bg.gain.setValueAtTime(0.001, bt);
+      bg.gain.linearRampToValueAtTime(0.075, bt + 0.01);
+      bg.gain.exponentialRampToValueAtTime(0.001, bt + 0.072);
+      bOsc.connect(bg);
+      this.routeSpatial(bg, 1.0, (Math.random() - 0.5) * 0.5, 0.12);
+      bOsc.start(bt);
+      bOsc.stop(bt + 0.08);
+    }
+  }
+
   public playBlockHit(matClass: MaterialClass, progress: number, pos?: THREE.Vector3): void {
     if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || this.muted) return;
+    if (matClass === 'water') {
+      this.playWaterSplash(progress >= 0.99 ? 0.7 : 0.45, pos);
+      return;
+    }
     const sp = this.getSpatialParams(pos, 26);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -446,6 +728,42 @@ export class ProceduralAudioEngine {
 
   public playFootstep(matClass: MaterialClass, wetness: number): void {
     if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.dryBus || this.muted) return;
+    if (matClass === 'water') {
+      // Crisp ankle-deep wading slosh + alternating droplet scatter
+      const now = this.ctx.currentTime;
+      this.stepParity = 1 - this.stepParity;
+      const pan = this.stepParity === 0 ? -0.18 : 0.18;
+      const slosh = this.ctx.createBufferSource();
+      slosh.buffer = this.noiseBuffer;
+      const sf = this.ctx.createBiquadFilter();
+      sf.type = 'bandpass';
+      sf.frequency.setValueAtTime(920 + Math.random() * 240, now);
+      sf.frequency.exponentialRampToValueAtTime(420, now + 0.14);
+      sf.Q.value = 1.25;
+      const sg = this.ctx.createGain();
+      sg.gain.setValueAtTime(0.001, now);
+      sg.gain.linearRampToValueAtTime(0.12 + wetness * 0.05, now + 0.014);
+      sg.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      slosh.connect(sf);
+      sf.connect(sg);
+      this.routeSpatial(sg, 1.0, pan, 0.2);
+      slosh.start(now);
+      slosh.stop(now + 0.17);
+
+      const drop = this.ctx.createOscillator();
+      const dg = this.ctx.createGain();
+      drop.type = 'sine';
+      const df = 360 + Math.random() * 220;
+      drop.frequency.setValueAtTime(df, now + 0.015);
+      drop.frequency.exponentialRampToValueAtTime(df * 2.2, now + 0.07);
+      dg.gain.setValueAtTime(0.045, now + 0.015);
+      dg.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+      drop.connect(dg);
+      this.routeSpatial(dg, 1.0, pan, 0.18);
+      drop.start(now + 0.015);
+      drop.stop(now + 0.085);
+      return;
+    }
     const now = this.ctx.currentTime;
     this.stepParity = 1 - this.stepParity;
     const stereoPan = this.stepParity === 0 ? -0.14 : 0.14;
@@ -817,6 +1135,51 @@ export class ProceduralAudioEngine {
     this.routeSpatial(tg, 1.0, 0.1, 0.18);
     thud.start(now);
     thud.stop(now + 0.2);
+  }
+
+  public playDolphinCall(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.dryBus || this.muted) return;
+    const sp = this.getSpatialParams(pos, 38);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    // Signature joyful dolphin dual-chirp whistle + click burst
+    const chirps = [
+      { delay: 0, f0: 1120, f1: 2240, f2: 1680, dur: 0.18 },
+      { delay: 0.14, f0: 1480, f1: 2680, f2: 1920, dur: 0.16 },
+    ];
+    for (const c of chirps) {
+      const t = now + c.delay;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(c.f0, t);
+      osc.frequency.exponentialRampToValueAtTime(c.f1, t + c.dur * 0.55);
+      osc.frequency.exponentialRampToValueAtTime(c.f2, t + c.dur);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.11 * sp.gain, t + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.001, t + c.dur);
+      osc.connect(g);
+      this.routeSpatial(g, 1.0, sp.pan, 0.28);
+      osc.start(t);
+      osc.stop(t + c.dur + 0.02);
+    }
+
+    // Fast echolocation click train
+    for (let i = 0; i < 4; i++) {
+      const ct = now + 0.03 + i * 0.028;
+      const click = this.ctx.createOscillator();
+      const cg = this.ctx.createGain();
+      click.type = 'triangle';
+      click.frequency.setValueAtTime(2900 + i * 240, ct);
+      click.frequency.exponentialRampToValueAtTime(900, ct + 0.014);
+      cg.gain.setValueAtTime(0.045 * sp.gain, ct);
+      cg.gain.exponentialRampToValueAtTime(0.001, ct + 0.015);
+      click.connect(cg);
+      this.routeSpatial(cg, 1.0, sp.pan, 0.18);
+      click.start(ct);
+      click.stop(ct + 0.02);
+    }
   }
 
   public dispose(): void {

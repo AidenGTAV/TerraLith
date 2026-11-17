@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import { compile as compileTailwind, optimize as optimizeCss } from '@tailwindcss/node';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -16,24 +17,73 @@ const ignoreCssPlugin = {
   },
 };
 
-async function run() {
-  const result = await build({
-    entryPoints: ['src/main.tsx'],
-    bundle: true,
-    format: 'esm',
-    minify: true,
-    write: false,
-    external: ['three', 'three/*'],
-    plugins: [ignoreCssPlugin],
-    define: {
-      'process.env.NODE_ENV': '"production"',
-    },
+function collectSourceFiles(dir, exts, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectSourceFiles(full, exts, out);
+    } else if (exts.some((ext) => entry.name.endsWith(ext))) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function extractTailwindCandidates(files) {
+  const candidates = new Set();
+  const tokenRe = /[^\s"'`<>(){}]+/g;
+  for (const f of files) {
+    const content = fs.readFileSync(f, 'utf8');
+    let match;
+    while ((match = tokenRe.exec(content)) !== null) {
+      candidates.add(match[0]);
+    }
+  }
+  return Array.from(candidates);
+}
+
+async function compileFullCss() {
+  const cssPath = path.resolve('src/index.css');
+  const cssInput = fs.existsSync(cssPath) ? fs.readFileSync(cssPath, 'utf8') : '';
+  if (!cssInput) return '';
+
+  const compiler = await compileTailwind(cssInput, {
+    base: process.cwd(),
+    onDependency: () => {},
   });
 
-  const jsBundle = result.outputFiles.map((f) => f.text).join('\n');
-  const cssRaw = fs.existsSync('src/index.css')
-    ? fs.readFileSync('src/index.css', 'utf8').replace('@import "tailwindcss";', '')
-    : '';
+  const scanFiles = [
+    ...(fs.existsSync('index.html') ? ['index.html'] : []),
+    ...collectSourceFiles('src', ['.ts', '.tsx', '.js', '.jsx']),
+  ];
+  const candidates = extractTailwindCandidates(scanFiles);
+  const builtCss = compiler.build(candidates);
+  const optimized = optimizeCss(builtCss, { minify: true });
+  return optimized.code;
+}
+
+async function run() {
+  const [bundleResult, compiledCss] = await Promise.all([
+    build({
+      entryPoints: ['src/main.tsx'],
+      bundle: true,
+      format: 'iife',
+      minify: true,
+      write: false,
+      plugins: [ignoreCssPlugin],
+      define: {
+        'process.env.NODE_ENV': '"production"',
+      },
+    }),
+    compileFullCss(),
+  ]);
+
+  // Escape closing script tags safely inside bundled JS
+  const jsBundle = bundleResult.outputFiles
+    .map((f) => f.text)
+    .join('\n')
+    .replace(/<\/(script)/gi, '<\\/$1');
 
   const html = `<!doctype html>
 <html lang="de">
@@ -41,26 +91,18 @@ async function run() {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TerraLith — Standalone</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script type="importmap">
-  {
-    "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
-    }
-  }
-  </script>
-  <style>${cssRaw}</style>
+  <style>${compiledCss}</style>
 </head>
 <body data-state="title">
   <div id="root"></div>
-  <script type="module">${jsBundle}</script>
+  <!--TERRALITH_SAVE_HOOK-->
+  <script id="terralith-bundle">${jsBundle}</script>
 </body>
 </html>`;
 
   fs.mkdirSync('public', { recursive: true });
   fs.writeFileSync(path.join('public', 'TerraVox.html'), html, 'utf8');
-  console.log(`Generated public/TerraVox.html (${(html.length / 1024).toFixed(1)} KB)`);
+  console.log(`Generated self-contained public/TerraVox.html (${(html.length / 1024).toFixed(1)} KB)`);
 }
 
 run().catch((err) => {

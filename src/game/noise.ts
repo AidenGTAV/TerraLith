@@ -230,7 +230,29 @@ export function getBiomeBlend(wx: number, wz: number, seed: number): number {
   return baseBlend * desertAllowance;
 }
 
-export function getBiomeName(blend: number): 'Plains' | 'Übergangszone' | 'Wüste' {
+/**
+ * Returns continuous ocean blend factor in [0, 1].
+ * 0 = inland terrain, 0.24..0.62 = sandy coast, >0.62 = deep ocean.
+ */
+export function getOceanBlend(wx: number, wz: number, seed: number): number {
+  const warpX = fbm2D(wx * 0.006, wz * 0.006, 2, 2.0, 0.5, seed + 607) * 20;
+  const warpZ = fbm2D(wx * 0.006 + 31, wz * 0.006 + 23, 2, 2.0, 0.5, seed + 619) * 20;
+  const procRaw = fbm2D((wx + warpX) * 0.0042, (wz + warpZ) * 0.0042, 3, 2.0, 0.5, seed + 641);
+  const procOcean = smoothstep(0.50, 0.68, procRaw);
+
+  // Guaranteed scenic Western Ocean bay reachable ~50 blocks west of (0,0) on every seed
+  const westBay = smoothstep(-44, -64, wx) * (1.0 - smoothstep(46, 86, Math.abs(wz)));
+  // Keep initial spawn & Spawn Lake (21,15) completely untouched
+  const spawnSafe = smoothstep(34, 52, Math.hypot(wx, wz));
+  return clamp(Math.max(procOcean, westBay) * spawnSafe, 0, 1);
+}
+
+export function getBiomeName(
+  blend: number,
+  oceanBlend = 0
+): 'Plains' | 'Übergangszone' | 'Wüste' | 'Küste' | 'Ozean' {
+  if (oceanBlend > 0.62) return 'Ozean';
+  if (oceanBlend > 0.24) return 'Küste';
   if (blend < 0.3) return 'Plains';
   if (blend > 0.7) return 'Wüste';
   return 'Übergangszone';
@@ -238,21 +260,52 @@ export function getBiomeName(blend: number): 'Plains' | 'Übergangszone' | 'Wüs
 
 export function getTerrainHeight(wx: number, wz: number, seed: number): number {
   const biome = getBiomeBlend(wx, wz, seed);
+  const ocean = getOceanBlend(wx, wz, seed);
 
-  // Rolling Plains with hills & occasional ridges
+  // Rolling Plains with hills, valleys & occasional ridges
   const cont = fbm2D(wx * 0.006, wz * 0.006, 4, 2.05, 0.5, seed + 11);
   const detail = fbm2D(wx * 0.025, wz * 0.025, 3, 2.1, 0.48, seed + 73);
   const hills = ridgedNoise2D(wx * 0.011, wz * 0.011, 3, seed + 139);
-  const plainsH = 26 + (cont - 0.45) * 18 + (detail - 0.5) * 5 + Math.max(0, hills - 0.58) * 22;
+  const plainsH = 25.5 + (cont - 0.46) * 20 + (detail - 0.5) * 5 + Math.max(0, hills - 0.58) * 22;
 
-  // Sweeping Desert dunes
+  // Sweeping Desert dunes (with rare oasis basins)
   const duneWave = Math.sin(wx * 0.085 + fbm2D(wx * 0.02, wz * 0.02, 2, 2, 0.5, seed + 211) * 3.5) * 2.2;
-  const desertH = 25 + (cont - 0.45) * 12 + duneWave + (detail - 0.5) * 3.5;
+  const desertH = 25 + (cont - 0.45) * 13 + duneWave + (detail - 0.5) * 3.5;
 
-  // Smooth spawn plateau near (0,0) so player always spawns in open scenic terrain
+  let rawH = lerp(plainsH, desertH, biome);
+
+  // Organic lake basins & meandering river channels dipping reliably below WATER_LEVEL (22)
+  const lakeNoise = fbm2D(wx * 0.009, wz * 0.009, 3, 2.0, 0.5, seed + 613);
+  const lakeCarve = (1.0 - smoothstep(0.24, 0.42, lakeNoise)) * (1.0 - biome * 0.65);
+
+  const riverWarp = fbm2D(wx * 0.012, wz * 0.012, 2, 2.0, 0.5, seed + 733) * 0.14;
+  const riverVal = Math.abs(fbm2D(wx * 0.0065, wz * 0.0065, 3, 2.0, 0.5, seed + 827) + riverWarp - 0.52);
+  const riverCarve = (1.0 - smoothstep(0.02, 0.085, riverVal)) * (1.0 - biome * 0.72);
+
+  // Guaranteed scenic lake cove ~14..30 blocks from spawn so water is immediately discoverable on every seed
+  const lakeDist = Math.hypot(wx - 21, wz - 15);
+  const spawnLake = 1.0 - smoothstep(6.0, 15.5, lakeDist);
+
+  const waterStrength = Math.max(lakeCarve, riverCarve * 0.92, spawnLake);
+  if (waterStrength > 0.001) {
+    const bedDepth = 17.5 + (detail - 0.5) * 2.2;
+    const lowered = rawH - waterStrength * 8.5;
+    const carved = lerp(lowered, bedDepth, smoothstep(0.32, 0.92, waterStrength));
+    rawH = Math.min(rawH, carved);
+  }
+
+  // Deep Ocean Biome carving & gentle sandy coastal shelf
+  if (ocean > 0.001) {
+    const oceanTrench = fbm2D(wx * 0.018, wz * 0.018, 3, 2.0, 0.5, seed + 701);
+    const coastalShelf = 23.0 - smoothstep(0.06, 0.40, ocean) * 4.2;
+    const deepSeafloor = 12.2 + (oceanTrench - 0.5) * 4.8 + (detail - 0.5) * 2.2;
+    const oceanTarget = lerp(coastalShelf, deepSeafloor, smoothstep(0.30, 0.85, ocean));
+    rawH = lerp(rawH, Math.min(rawH, oceanTarget), smoothstep(0.02, 0.52, ocean));
+  }
+
+  // Smooth dry spawn plateau right around (0,0) (radius ~9m)
   const spawnDist = Math.hypot(wx, wz);
-  const spawnFlat = smoothstep(4, 22, spawnDist);
-  const rawH = lerp(plainsH, desertH, biome);
-  const finalH = lerp(28, rawH, spawnFlat);
+  const spawnFlat = smoothstep(5, 14, spawnDist);
+  const finalH = lerp(27, rawH, spawnFlat);
   return Math.max(4, Math.min(96, Math.round(finalH)));
 }

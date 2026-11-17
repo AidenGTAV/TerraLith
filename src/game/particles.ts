@@ -121,11 +121,14 @@ export class ParticleSystem {
   public update(dt: number, camera: THREE.Camera, world: VoxelWorld): void {
     const camQuat = camera.quaternion;
     let colorDirty = false;
+    let anyUpdated = false;
+    let activeCount = 0;
 
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const p = this.pool[i];
       if (!p.active) continue;
 
+      anyUpdated = true;
       p.life += dt;
       if (p.life >= p.maxLife) {
         p.active = false;
@@ -136,6 +139,7 @@ export class ParticleSystem {
         continue;
       }
 
+      activeCount++;
       p.vy -= 14.0 * p.gravityScale * dt;
       const nx = p.x + p.vx * dt;
       const ny = p.y + p.vy * dt;
@@ -165,7 +169,10 @@ export class ParticleSystem {
       colorDirty = true;
     }
 
-    this.mesh.instanceMatrix.needsUpdate = true;
+    this.mesh.visible = activeCount > 0;
+    if (anyUpdated) {
+      this.mesh.instanceMatrix.needsUpdate = true;
+    }
     if (colorDirty && this.mesh.instanceColor) {
       this.mesh.instanceColor.needsUpdate = true;
     }
