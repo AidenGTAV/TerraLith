@@ -3,14 +3,8 @@
 // ============================================================================
 
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
-import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import type { PostComposerHandle } from './postProcessing';
 import {
   BLOCK_IDS,
   BLOCKS,
@@ -74,9 +68,11 @@ import {
   getMeleeDamage,
   getMiningDuration,
   getSnowLayerHeight,
+  hasSneakGroundSupport,
   isEdibleNow,
   isTorchSupportedOn,
   pickWeatherIntensity,
+  resolveSneakAxisMove,
   stepBoatPhysics,
   stepBowDraw,
   stepDrowningVitals,
@@ -97,12 +93,20 @@ import {
   getWeatherLabel,
 } from './i18n';
 import {
+  buildTreasureMapBaseCanvas,
+  renderTreasureMapFrame,
+  TREASURE_MAP_RES,
+  type TreasureMapBounds,
+} from './treasureMap';
+import {
   createDefaultDirectorStats,
   createDefaultProfile,
   type DirectorSavedStats,
   type PlayerProfileStats,
+  type SavedBoat,
   type SaveGameData,
 } from './storage';
+import { WATER_LEVEL_SOURCE, isWaterReplaceable } from './water';
 import {
   generateCloudTexture,
   generateColorLUT3D,
@@ -115,13 +119,13 @@ import {
 import {
   createAtmosphericSkyMaterial,
   createCloudLayerMaterial,
-  createCinematicPostMaterial,
   createTerrainMaterials,
   createWaterMaterial,
   type SkyUniforms,
   type TerrainShaderUniforms,
   type WaterShaderUniforms,
 } from './shaders';
+import { ChunkWorkerPool } from './chunkWorkerClient';
 import { isWaterLoggedPlant, VoxelWorld, type RaycastHit } from './world';
 import {
   getSharedMaterialLib,
@@ -138,6 +142,7 @@ import {
   type PlayerPreviewRenderOpts,
 } from './models';
 import { ProceduralAudioEngine } from './audio';
+import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './audioMix';
 import {
   computeAmbienceMix,
   computeEffectiveOceanBlend,
@@ -204,6 +209,8 @@ export interface TreasureMapTelemetry {
   distance: number;
   relativeAngleDeg: number;
   nearTarget: boolean;
+  playerYaw: number;
+  inspectOpen: boolean;
 }
 
 export interface EngineTelemetry {
@@ -302,14 +309,9 @@ export class TerraLithEngine {
   private lastEnvBakeSunY = -99;
   private envBakeTimer = 0;
 
-  // Post Processing
-  private composer: EffectComposer | null = null;
-  private renderPass: RenderPass | null = null;
-  private gtaoPass: GTAOPass | null = null;
-  private bloomPass: UnrealBloomPass | null = null;
-  private cinemaPass: ShaderPass | null = null;
-  private smaaPass: SMAAPass | null = null;
-  private outputPass: OutputPass | null = null;
+  // Post Processing (lazy-loaded on demand)
+  private composer: PostComposerHandle | null = null;
+  private composerBuildGen = 0;
   private cinemaUniforms: Record<string, THREE.IUniform> | null = null;
   private lutDay: THREE.Data3DTexture;
   private lutNight: THREE.Data3DTexture;
@@ -319,8 +321,6 @@ export class TerraLithEngine {
   private sunLight: THREE.DirectionalLight;
   private moonLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
-  private furnaceLight: THREE.PointLight;
-  private torchLights: THREE.PointLight[] = [];
   private heldTorchLight: THREE.PointLight;
   private torchParticleTimer = 0;
   private fog: THREE.FogExp2;
@@ -348,6 +348,7 @@ export class TerraLithEngine {
   private currentWorldName: string | undefined = undefined;
   private currentSeedInput: string | undefined = undefined;
   private world!: VoxelWorld;
+  private chunkWorkerPool: ChunkWorkerPool | null = null;
   public audio: ProceduralAudioEngine;
   private particles: ParticleSystem;
   private weather: WeatherSystem;
@@ -387,6 +388,17 @@ export class TerraLithEngine {
   private damagePulse = 0;
   private sneakBlend = 0;
   private swimTiltBlend = 0;
+
+  // Live 3D Held Cartographic Treasure Map State
+  private treasureMapInspect = false;
+  private treasureMapInspectBlend = 0;
+  private heldMapCanvas: HTMLCanvasElement | null = null;
+  private heldMapCtx: CanvasRenderingContext2D | null = null;
+  private heldMapTexture: THREE.CanvasTexture | null = null;
+  private heldMapBaseCanvas: HTMLCanvasElement | null = null;
+  private heldMapBounds: TreasureMapBounds | null = null;
+  private heldMapBaseKey = '';
+  private heldMapLastDrawTime = -999;
 
   // AI Debug 3D Visualizers (F6)
   private showAiDebug = false;
@@ -535,18 +547,10 @@ export class TerraLithEngine {
     this.skyBakeScene = new THREE.Scene();
     this.skyBakeScene.add(new THREE.Mesh(new THREE.SphereGeometry(50, 16, 12), skyBake.material));
 
-    // 4. Lighting
+    // 4. Lighting (World block lighting is handled per-voxel via chunk flood-fill; held torch keeps a handheld PointLight)
     this.hemiLight = new THREE.HemisphereLight(0xaad2ff, 0x5c4f3d, 0.72);
     this.scene.add(this.hemiLight);
 
-    this.furnaceLight = new THREE.PointLight(0xff8c38, 0, 14, 1.8);
-    this.scene.add(this.furnaceLight);
-
-    for (let i = 0; i < 6; i++) {
-      const tl = new THREE.PointLight(0xffa64d, 0, 17, 1.65);
-      this.torchLights.push(tl);
-      this.scene.add(tl);
-    }
     this.heldTorchLight = new THREE.PointLight(0xffae58, 0, 14, 1.65);
     this.scene.add(this.heldTorchLight);
 
@@ -597,8 +601,10 @@ export class TerraLithEngine {
     // 7. Audio, Particles, Weather, World, AI
     this.audio = new ProceduralAudioEngine();
     this.audio.setMasterVolume(this.settings.masterVolume);
+    this.audio.setCategoryVolumes(this.settings.audioVolumes);
     this.particles = new ParticleSystem(this.scene, this.spriteTex);
     this.weather = new WeatherSystem(this.scene);
+    this.chunkWorkerPool = new ChunkWorkerPool(undefined, this.isSoftwareGl ? 1 : 2);
 
     this.initWorldAndAI(this.seed);
 
@@ -743,7 +749,13 @@ export class TerraLithEngine {
     seed: number,
     diffs?: Array<[string, Array<[number, number]>]>,
     snowLayers?: Array<[string, number]>,
-    torchFacings?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>
+    torchFacings?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>,
+    opts?: {
+      skipInitialWildlife?: boolean;
+      syncCenterX?: number;
+      syncCenterZ?: number;
+      waterLevels?: Array<[string, number]>;
+    }
   ): void {
     this.seed = seed;
     this.clearBoats();
@@ -752,7 +764,14 @@ export class TerraLithEngine {
     if (this.aiManager) this.aiManager.dispose();
     this.projectiles = new ProjectileManager(this.scene);
 
-    this.world = new VoxelWorld(this.seed, this.atlas, this.opaqueMat, this.cutoutMat, this.waterMat);
+    this.world = new VoxelWorld(
+      this.seed,
+      this.atlas,
+      this.opaqueMat,
+      this.cutoutMat,
+      this.waterMat,
+      this.chunkWorkerPool
+    );
     if (diffs && diffs.length > 0) {
       this.world.loadDiffs(diffs);
     }
@@ -762,11 +781,16 @@ export class TerraLithEngine {
     if (torchFacings && torchFacings.length > 0) {
       this.world.loadTorchFacings(torchFacings);
     }
+    if (opts?.waterLevels && opts.waterLevels.length > 0) {
+      this.world.loadWaterLevels(opts.waterLevels);
+    }
     this.scene.add(this.world.sceneGroup);
 
-    // Synchronously generate spawn area (radius 2 in software WebGL, 3 in hardware) so vista & ground are ready immediately
+    // Synchronously generate spawn/saved area so vista & ground are ready immediately
     const syncRad = this.isSoftwareGl ? 2 : 3;
-    this.world.ensureAreaSync(0, 0, syncRad);
+    const syncX = opts?.syncCenterX ?? 0;
+    const syncZ = opts?.syncCenterZ ?? 0;
+    this.world.ensureAreaSync(syncX, syncZ, syncRad);
 
     this.aiManager = new AIManager(
       this.scene,
@@ -783,7 +807,9 @@ export class TerraLithEngine {
     this.yaw = this.pickOpenVistaYaw(0.5, spawnY, 0.5);
     this.pitch = -0.08;
     this.syncGeneratedChests();
-    this.aiManager.spawnInitialWildlife(this.playerPos);
+    if (!opts?.skipInitialWildlife) {
+      this.aiManager.spawnInitialWildlife(this.playerPos);
+    }
   }
 
   private syncGeneratedChests(): void {
@@ -829,16 +855,11 @@ export class TerraLithEngine {
   }
 
   private rebuildComposer(): void {
+    const buildGen = ++this.composerBuildGen;
     if (this.composer) {
       this.composer.dispose();
       this.composer = null;
     }
-    this.renderPass = null;
-    this.gtaoPass = null;
-    this.bloomPass = null;
-    this.cinemaPass = null;
-    this.smaaPass = null;
-    this.outputPass = null;
     this.cinemaUniforms = null;
 
     if (this.isSoftwareGl || !this.settings.postProcessing) {
@@ -846,50 +867,31 @@ export class TerraLithEngine {
     }
 
     const preset = QUALITY_PRESETS[this.settings.quality];
-    const w = Math.max(1, Math.floor((this.container.clientWidth || window.innerWidth) * this.renderScale));
-    const h = Math.max(1, Math.floor((this.container.clientHeight || window.innerHeight) * this.renderScale));
-
-    const composer = new EffectComposer(this.renderer);
-    composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    composer.setSize(w, h);
-
-    const renderPass = new RenderPass(this.scene, this.camera);
-    composer.addPass(renderPass);
-    this.renderPass = renderPass;
-
-    if (preset.gtao) {
-      const gtaoPass = new GTAOPass(this.scene, this.camera, w, h);
-      gtaoPass.output = GTAOPass.OUTPUT.Default;
-      gtaoPass.blendIntensity = 0.68;
-      composer.addPass(gtaoPass);
-      this.gtaoPass = gtaoPass;
-    }
-
-    if (preset.bloom) {
-      const bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.24, 0.42, 0.88);
-      composer.addPass(bloomPass);
-      this.bloomPass = bloomPass;
-    }
-
-    const cinemaMat = createCinematicPostMaterial();
-    cinemaMat.uniforms.tLUTDay.value = this.lutDay;
-    cinemaMat.uniforms.tLUTNight.value = this.lutNight;
-    cinemaMat.uniforms.tLUTStorm.value = this.lutStorm;
-    cinemaMat.uniforms.uResolution.value.set(w, h);
-    const cinemaPass = new ShaderPass(cinemaMat);
-    composer.addPass(cinemaPass);
-    this.cinemaPass = cinemaPass;
-    this.cinemaUniforms = cinemaMat.uniforms;
-
-    const smaaPass = new SMAAPass();
-    composer.addPass(smaaPass);
-    this.smaaPass = smaaPass;
-
-    const outputPass = new OutputPass();
-    composer.addPass(outputPass);
-    this.outputPass = outputPass;
-
-    this.composer = composer;
+    void import('./postProcessing')
+      .then(({ buildPostComposer }) => {
+        if (this.disposed || buildGen !== this.composerBuildGen || !this.settings.postProcessing) {
+          return;
+        }
+        const w = Math.max(1, Math.floor((this.container.clientWidth || window.innerWidth) * this.renderScale));
+        const h = Math.max(1, Math.floor((this.container.clientHeight || window.innerHeight) * this.renderScale));
+        const built = buildPostComposer({
+          renderer: this.renderer,
+          scene: this.scene,
+          camera: this.camera,
+          width: w,
+          height: h,
+          gtao: preset.gtao,
+          bloom: preset.bloom,
+          lutDay: this.lutDay,
+          lutNight: this.lutNight,
+          lutStorm: this.lutStorm,
+        });
+        this.composer = built.composer;
+        this.cinemaUniforms = built.cinemaUniforms;
+      })
+      .catch(() => {
+        // Fallback to direct renderer if post-processing chunk fails to load
+      });
   }
 
   private bakeSkyEnvironment(): void {
@@ -1076,8 +1078,6 @@ export class TerraLithEngine {
     this.activeFurnaceKey = null;
     this.chests.clear();
     this.activeChestKey = null;
-    this.furnaceLight.intensity = 0;
-    for (const tl of this.torchLights) tl.intensity = 0;
     this.heldTorchLight.intensity = 0;
     this.syncGeneratedChests();
     if (mode === 'creative') {
@@ -1137,12 +1137,24 @@ export class TerraLithEngine {
     this.currentWorldId = save.worldId;
     this.currentWorldName = save.worldName;
     this.currentSeedInput = save.seedInput ?? String(save.seed);
-    this.settings = { ...DEFAULT_SETTINGS, ...save.settings };
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...save.settings,
+      masterVolume: clampVolume(save.settings?.masterVolume, DEFAULT_MASTER_VOLUME),
+      audioVolumes: normalizeAudioVolumes(save.settings?.audioVolumes),
+      keyBindings: normalizeKeyBindings(save.settings?.keyBindings),
+    };
     this.playerProfile = { ...createDefaultProfile(), ...save.playerProfile };
     this.directorStats = { ...createDefaultDirectorStats(), ...save.directorStats };
     this.applySettingsSideEffects();
 
-    this.initWorldAndAI(save.seed, save.chunkDiffs, save.snowLayers, save.torchFacings);
+    const hasSavedMobs = Array.isArray(save.mobs);
+    this.initWorldAndAI(save.seed, save.chunkDiffs, save.snowLayers, save.torchFacings, {
+      skipInitialWildlife: hasSavedMobs,
+      syncCenterX: save.player.x,
+      syncCenterZ: save.player.z,
+      waterLevels: save.waterLevels,
+    });
     this.furnaces.clear();
     this.activeFurnaceKey = null;
     if (save.furnaces) {
@@ -1165,6 +1177,30 @@ export class TerraLithEngine {
       }
     }
     this.syncGeneratedChests();
+
+    // Restore placed wooden boats
+    if (Array.isArray(save.boats) && save.boats.length > 0) {
+      for (const b of save.boats) {
+        if (!Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.z)) continue;
+        const rig = createBoatRig();
+        const boat: BoatEntity = {
+          id: this.nextBoatId++,
+          pos: new THREE.Vector3(b.x, clamp(b.y, 1, CHUNK_HEIGHT - 2), b.z),
+          physics: createBoatPhysicsState(Number.isFinite(b.yaw) ? b.yaw : 0),
+          wakeDist: 0,
+          rig,
+        };
+        rig.root.position.copy(boat.pos);
+        rig.root.rotation.y = boat.physics.yaw;
+        this.scene.add(rig.root);
+        this.boats.push(boat);
+      }
+    }
+
+    // Restore nearby animals, hostiles, aquatic creatures & birds
+    if (hasSavedMobs && save.mobs) {
+      this.aiManager.loadSavedMobs(save.mobs);
+    }
 
     this.playerPos.set(save.player.x, save.player.y, save.player.z);
     this.fallPeakY = save.player.y;
@@ -1231,6 +1267,14 @@ export class TerraLithEngine {
     for (const [k, v] of this.chests.entries()) {
       chestsRecord[k] = cloneSlots(v);
     }
+    const savedBoats: SavedBoat[] = this.boats.map((b) => ({
+      x: Math.round(b.pos.x * 100) / 100,
+      y: Math.round(b.pos.y * 100) / 100,
+      z: Math.round(b.pos.z * 100) / 100,
+      yaw: Math.round(b.physics.yaw * 1000) / 1000,
+    }));
+    const savedMobs = this.aiManager.exportMobs(this.playerPos);
+
     return {
       version: 1,
       worldId: this.currentWorldId,
@@ -1266,8 +1310,11 @@ export class TerraLithEngine {
       chunkDiffs: this.world.exportDiffs(),
       snowLayers: this.world.exportSnowLayers(),
       torchFacings: this.world.exportTorchFacings(),
+      waterLevels: this.world.exportWaterLevels(),
       furnaces: furnacesRecord,
       chests: chestsRecord,
+      boats: savedBoats,
+      mobs: savedMobs,
       playerProfile: this.playerProfile,
       directorStats: this.directorStats,
     };
@@ -1360,6 +1407,13 @@ export class TerraLithEngine {
         active: false,
       })
     );
+    this.audio.updateBackgroundMusic(0, {
+      active: false,
+      sunElev: 0,
+      biomeBlend: 0,
+      oceanBlend: 0,
+      eyesUnderwater: false,
+    });
   }
 
   public respawnPlayer(): void {
@@ -1405,9 +1459,19 @@ export class TerraLithEngine {
     this.pushTelemetryNow();
   }
 
-  public seedSnowLayers(layers: number, radius = 28): number {
+  public setWeatherForTest(weatherId: WeatherId, intensity?: number): void {
+    this.weather.setState(
+      weatherId,
+      weatherId === 'rain' || weatherId === 'thunderstorm' ? 0.85 : undefined,
+      weatherId === 'snow' ? 0.85 : undefined,
+      intensity
+    );
+    this.pushTelemetryNow();
+  }
+
+  public seedSnowLayers(layers: number): number {
     if (!this.world) return 0;
-    const placed = this.world.seedSnowAround(this.playerPos.x, this.playerPos.z, layers, radius);
+    const placed = this.world.seedSnowAllLoaded(layers);
     const surfY = this.world.getSurfaceY(this.playerPos.x, this.playerPos.z);
     if (this.playerPos.y < surfY) {
       this.playerPos.y = surfY;
@@ -1463,6 +1527,8 @@ export class TerraLithEngine {
     const shadowChanged = next.shadowQuality !== this.settings.shadowQuality;
     this.settings = {
       ...next,
+      masterVolume: clampVolume(next.masterVolume, DEFAULT_MASTER_VOLUME),
+      audioVolumes: normalizeAudioVolumes(next.audioVolumes),
       keyBindings: normalizeKeyBindings(next.keyBindings),
     };
     this.applySettingsSideEffects(qualityChanged, postChanged, shadowChanged);
@@ -1474,6 +1540,7 @@ export class TerraLithEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.toneMappingExposure = this.settings.exposure;
     this.audio.setMasterVolume(this.settings.masterVolume);
+    this.audio.setCategoryVolumes(this.settings.audioVolumes);
 
     if (qualityChanged) {
       this.buildTerrainAtlasAndMaterials();
@@ -1540,6 +1607,43 @@ export class TerraLithEngine {
     return this.renderer.domElement.toDataURL('image/png');
   }
 
+  public captureThumbnailDataUrl(width = 320, height = 180): string | null {
+    try {
+      if (this.composer) {
+        this.composer.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+      const src = this.renderer.domElement;
+      if (!src || src.width <= 0 || src.height <= 0) return null;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+
+      const srcAspect = src.width / src.height;
+      const dstAspect = width / height;
+      let sx = 0;
+      let sy = 0;
+      let sw = src.width;
+      let sh = src.height;
+      if (srcAspect > dstAspect) {
+        sw = src.height * dstAspect;
+        sx = (src.width - sw) * 0.5;
+      } else {
+        sh = src.width / dstAspect;
+        sy = (src.height - sh) * 0.5;
+      }
+      ctx.drawImage(src, sx, sy, sw, sh, 0, 0, width, height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      return dataUrl.startsWith('data:image/') ? dataUrl : null;
+    } catch {
+      return null;
+    }
+  }
+
   public requestPointerLock(): void {
     if (this.playState !== 'playing') return;
     try {
@@ -1565,39 +1669,57 @@ export class TerraLithEngine {
 
     if (key !== this.heldItemKey) {
       this.heldItemKey = key;
+      if (key !== 'treasure_map') {
+        this.treasureMapInspect = false;
+      }
 
       while (this.heldItemHolder.children.length > 0) {
         const c = this.heldItemHolder.children[0];
         this.heldItemHolder.remove(c);
         c.traverse((obj) => {
           if ((obj as THREE.Mesh).isMesh) {
-            (obj as THREE.Mesh).geometry.dispose();
+            const m = obj as THREE.Mesh;
+            m.geometry.dispose();
+            if (m.userData.disposeMaterial && m.material) {
+              if (Array.isArray(m.material)) m.material.forEach((mat) => mat.dispose());
+              else m.material.dispose();
+            }
           }
         });
       }
 
       if (slot) {
-        const model = createItemModel(slot.itemId, this.atlas);
-        const def = ITEMS[slot.itemId];
-        if (def?.toolKind === 'bow') {
-          model.scale.setScalar(0.82);
-          this.heldItemHolder.position.set(-0.08, 0.02, -0.10);
-          this.heldItemHolder.rotation.set(-0.05, -0.44, 0.24);
-        } else if (slot.itemId === 'torch') {
-          model.scale.setScalar(0.76);
-          this.heldItemHolder.position.set(-0.04, 0.06, -0.08);
-          this.heldItemHolder.rotation.set(0.10, 0.12, 0.06);
-        } else if (def?.category === 'tool') {
-          model.scale.setScalar(0.68);
-          this.heldItemHolder.position.set(-0.02, 0.06, -0.08);
-          this.heldItemHolder.rotation.set(-0.22, 0.14, 0.08);
+        if (slot.itemId === 'treasure_map') {
+          const scrollGroup = this.createHeldTreasureMapMesh();
+          this.heldItemHolder.position.set(0, 0, 0);
+          this.heldItemHolder.rotation.set(0, 0, 0);
+          this.heldItemHolder.add(scrollGroup);
+          this.handArmGroup.visible = false;
+          this.heldMapLastDrawTime = -999;
+          this.updateHeldTreasureMapTexture(true);
         } else {
-          model.scale.setScalar(0.56);
-          this.heldItemHolder.position.set(-0.04, 0.05, -0.04);
-          this.heldItemHolder.rotation.set(0.12, -0.38, 0.08);
+          const model = createItemModel(slot.itemId, this.atlas);
+          const def = ITEMS[slot.itemId];
+          if (def?.toolKind === 'bow') {
+            model.scale.setScalar(0.82);
+            this.heldItemHolder.position.set(-0.08, 0.02, -0.10);
+            this.heldItemHolder.rotation.set(-0.05, -0.44, 0.24);
+          } else if (slot.itemId === 'torch') {
+            model.scale.setScalar(0.76);
+            this.heldItemHolder.position.set(-0.04, 0.06, -0.08);
+            this.heldItemHolder.rotation.set(0.10, 0.12, 0.06);
+          } else if (def?.category === 'tool') {
+            model.scale.setScalar(0.68);
+            this.heldItemHolder.position.set(-0.02, 0.06, -0.08);
+            this.heldItemHolder.rotation.set(-0.22, 0.14, 0.08);
+          } else {
+            model.scale.setScalar(0.56);
+            this.heldItemHolder.position.set(-0.04, 0.05, -0.04);
+            this.heldItemHolder.rotation.set(0.12, -0.38, 0.08);
+          }
+          this.heldItemHolder.add(model);
+          this.handArmGroup.visible = false;
         }
-        this.heldItemHolder.add(model);
-        this.handArmGroup.visible = false;
       } else {
         this.handArmGroup.visible = true;
       }
@@ -2056,6 +2178,13 @@ export class TerraLithEngine {
       active: true,
     });
     this.audio.updateBiomeAmbience(dt, ambienceMix);
+    this.audio.updateBackgroundMusic(dt, {
+      active: true,
+      sunElev,
+      biomeBlend,
+      oceanBlend,
+      eyesUnderwater: this.eyesUnderwater,
+    });
 
     // 4. Particles, AI & Projectiles
     this.particles.update(dt, this.camera, this.world);
@@ -2115,10 +2244,13 @@ export class TerraLithEngine {
     // 6. Raycast Target, Mining, Placing, Eating & Held Hand Animation
     this.stepInteractionAndHand(dt, _lookDir);
 
-    // 6b. Furnaces (Background smelting, lighting, embers & active UI sync)
+    // 6a. Popped Blocks (e.g. torches whose support block was mined or washed away by water)
+    this.processPoppedBlocks();
+
+    // 6b. Furnaces (Background smelting, voxel block-light sync, embers & active UI sync)
     this.stepFurnaces(dt);
 
-    // 6c. Torches (Dynamic pooled warm point lights, held torch glow & flame embers)
+    // 6c. Torches (Handheld torch glow & placed torch ember/smoke particles; world lighting uses voxel flood-fill)
     this.stepTorches(dt);
 
     // 7. Survival Vitals (Hunger drain, HP regen/starvation, Cactus contact & Underwater Drowning)
@@ -2383,42 +2515,87 @@ export class TerraLithEngine {
       this.playerVel.y -= GRAVITY * dt;
     }
 
-    // Axis-separated AABB vs Voxel solid collision (with smooth fractional auto-step up to 0.54m for snow layers)
+    // Axis-separated AABB vs Voxel solid collision (with smooth fractional auto-step up to 0.54m for snow layers
+    // and automatic edge-guard while sneaking so players never walk off ledges/bridges).
     const canStep = this.onGround && !this.flying && !inWater;
+    const sneakEdgeGuard = sneaking && canStep;
+    const sampleTop = (bx: number, by: number, bz: number) => this.world.sampleSolidTopY(bx, by, bz);
     const stepOffsets = [0.14, 0.28, 0.42, 0.54];
 
-    const nx = this.playerPos.x + this.playerVel.x * dt;
+    const nxRaw = this.playerPos.x + this.playerVel.x * dt;
+    let nx = nxRaw;
+    let edgeBlockedX = false;
+    if (sneakEdgeGuard && nxRaw !== this.playerPos.x) {
+      const guarded = resolveSneakAxisMove({
+        curX: this.playerPos.x,
+        curY: this.playerPos.y,
+        curZ: this.playerPos.z,
+        targetX: nxRaw,
+        targetZ: this.playerPos.z,
+        radius: PLAYER_RADIUS,
+        sampleSolidTopY: sampleTop,
+      });
+      nx = guarded.x;
+      edgeBlockedX = guarded.blocked;
+    }
+
     if (!this.collidesAt(nx, this.playerPos.y, this.playerPos.z)) {
       this.playerPos.x = nx;
+      if (edgeBlockedX) this.playerVel.x = 0;
     } else if (canStep) {
       let stepped = false;
       for (const s of stepOffsets) {
-        if (!this.collidesAt(nx, this.playerPos.y + s, this.playerPos.z)) {
+        if (
+          !this.collidesAt(nx, this.playerPos.y + s, this.playerPos.z) &&
+          (!sneakEdgeGuard ||
+            hasSneakGroundSupport(nx, this.playerPos.y + s, this.playerPos.z, PLAYER_RADIUS, sampleTop))
+        ) {
           this.playerPos.x = nx;
           this.playerPos.y += s;
           stepped = true;
           break;
         }
       }
-      if (!stepped) this.playerVel.x = 0;
+      if (!stepped || edgeBlockedX) this.playerVel.x = 0;
     } else {
       this.playerVel.x = 0;
     }
 
-    const nz = this.playerPos.z + this.playerVel.z * dt;
+    const nzRaw = this.playerPos.z + this.playerVel.z * dt;
+    let nz = nzRaw;
+    let edgeBlockedZ = false;
+    if (sneakEdgeGuard && nzRaw !== this.playerPos.z) {
+      const guarded = resolveSneakAxisMove({
+        curX: this.playerPos.x,
+        curY: this.playerPos.y,
+        curZ: this.playerPos.z,
+        targetX: this.playerPos.x,
+        targetZ: nzRaw,
+        radius: PLAYER_RADIUS,
+        sampleSolidTopY: sampleTop,
+      });
+      nz = guarded.z;
+      edgeBlockedZ = guarded.blocked;
+    }
+
     if (!this.collidesAt(this.playerPos.x, this.playerPos.y, nz)) {
       this.playerPos.z = nz;
+      if (edgeBlockedZ) this.playerVel.z = 0;
     } else if (canStep) {
       let stepped = false;
       for (const s of stepOffsets) {
-        if (!this.collidesAt(this.playerPos.x, this.playerPos.y + s, nz)) {
+        if (
+          !this.collidesAt(this.playerPos.x, this.playerPos.y + s, nz) &&
+          (!sneakEdgeGuard ||
+            hasSneakGroundSupport(this.playerPos.x, this.playerPos.y + s, nz, PLAYER_RADIUS, sampleTop))
+        ) {
           this.playerPos.z = nz;
           this.playerPos.y += s;
           stepped = true;
           break;
         }
       }
-      if (!stepped) this.playerVel.z = 0;
+      if (!stepped || edgeBlockedZ) this.playerVel.z = 0;
     } else {
       this.playerVel.z = 0;
     }
@@ -3167,6 +3344,27 @@ export class TerraLithEngine {
     this.activeFurnaceKey = null;
   }
 
+  private processPoppedBlocks(): void {
+    const popped = this.world.consumePoppedBlocks();
+    if (popped.length === 0) return;
+    for (const ev of popped) {
+      const bDef = BLOCKS[ev.blockId];
+      if (!bDef) continue;
+      const pos = new THREE.Vector3(ev.wx + 0.5, ev.wy + 0.42, ev.wz + 0.5);
+      const tileAvg = this.atlas.tileAvgColors[bDef.tileSide] ?? _colTileDefault;
+      this.particles.spawnBurst(pos.x, pos.y, pos.z, tileAvg, 6, 1.8, 0.085);
+      this.audio.playBlockHit(bDef.materialClass, 0.85, pos);
+      if (this.gameMode === 'survival') {
+        const dropItem = getBlockDrop(ev.blockId, null);
+        if (dropItem) {
+          const dropMesh = createItemModel(dropItem, this.atlas);
+          dropMesh.scale.setScalar(0.55);
+          this.aiManager.spawnDroppedItem(dropItem, 1, pos, dropMesh, ITEMS[dropItem]?.rareGlow);
+        }
+      }
+    }
+  }
+
   private stepFurnaces(dt: number): void {
     this.furnaceParticleTimer += dt;
     this.furnaceUiSyncTimer += dt;
@@ -3174,13 +3372,6 @@ export class TerraLithEngine {
     if (emitParticles) this.furnaceParticleTimer = 0;
     const syncUi = this.furnaceUiSyncTimer >= 0.1;
     if (syncUi) this.furnaceUiSyncTimer = 0;
-
-    let nearestLitDistSq = 24 * 24;
-    let hasNearestLit = false;
-    let nearestLitX = 0;
-    let nearestLitY = 0;
-    let nearestLitZ = 0;
-    let nearestLitFacing: FurnaceFacing = 'S';
 
     for (const [posKey, state] of this.furnaces.entries()) {
       const [fx, fy, fz] = posKey.split(',').map(Number);
@@ -3206,35 +3397,18 @@ export class TerraLithEngine {
         this.onStateSignal({ type: 'furnaceUpdated', posKey, state: stepped.state });
       }
 
-      if (stepped.isLit) {
+      if (stepped.isLit && emitParticles) {
         const dx = fx + 0.5 - this.playerPos.x;
         const dy = fy + 0.5 - this.playerPos.y;
         const dz = fz + 0.5 - this.playerPos.z;
         const dSq = dx * dx + dy * dy + dz * dz;
-        if (dSq < nearestLitDistSq) {
-          nearestLitDistSq = dSq;
-          hasNearestLit = true;
-          nearestLitX = fx + 0.5;
-          nearestLitY = fy + 0.5;
-          nearestLitZ = fz + 0.5;
-          nearestLitFacing = stepped.state.facing;
-        }
-        if (emitParticles && dSq < 20 * 20) {
+        if (dSq < 20 * 20) {
           const ox = stepped.state.facing === 'E' ? 0.56 : stepped.state.facing === 'W' ? -0.56 : 0;
           const oz = stepped.state.facing === 'S' ? 0.56 : stepped.state.facing === 'N' ? -0.56 : 0;
           this.particles.spawnBurst(fx + 0.5 + ox, fy + 0.45, fz + 0.5 + oz, _colEmber, 1, 0.85, 0.06, 0.55);
           this.particles.spawnBurst(fx + 0.5 + ox * 0.7, fy + 0.92, fz + 0.5 + oz * 0.7, _colSmoke, 1, 0.55, 0.08, 0.85);
         }
       }
-    }
-
-    if (hasNearestLit) {
-      const lx = nearestLitFacing === 'E' ? 0.72 : nearestLitFacing === 'W' ? -0.72 : 0;
-      const lz = nearestLitFacing === 'S' ? 0.72 : nearestLitFacing === 'N' ? -0.72 : 0;
-      this.furnaceLight.position.set(nearestLitX + lx, nearestLitY + 0.15, nearestLitZ + lz);
-      this.furnaceLight.intensity = 2.6 + Math.sin(this.simTime * 15.0) * 0.35 + Math.cos(this.simTime * 23.0) * 0.2;
-    } else {
-      this.furnaceLight.intensity = 0;
     }
   }
 
@@ -3258,11 +3432,11 @@ export class TerraLithEngine {
       this.heldTorchLight.intensity = 0;
     }
 
-    // Select closest placed torches within 36m for pooled warm dynamic point lights
-    const nearest: Array<{ dSq: number; x: number; y: number; z: number; seed: number }> = [];
+    if (!emitParticles) return;
+
+    // Emit gentle rising flame embers & smoke wisps on nearby placed torches (lighting is per-voxel flood-fill)
     let particlesEmitted = 0;
-    const maxDistSq = 36 * 36;
-    const particleDistSq = 22 * 22;
+    const particleDistSq = 24 * 24;
 
     for (const posKey of this.world.torchPositions) {
       const [tx, ty, tz] = posKey.split(',').map(Number);
@@ -3271,56 +3445,38 @@ export class TerraLithEngine {
       const dy = ty + 0.5 - this.playerPos.y;
       const dz = tz + 0.5 - this.playerPos.z;
       const dSq = dx * dx + dy * dy + dz * dz;
-      if (dSq > maxDistSq) continue;
+      if (dSq >= particleDistSq) continue;
       if (this.world.getBlock(tx, ty, tz) !== BLOCK_IDS.TORCH) continue;
 
       const [tipX, tipY, tipZ] = this.world.getTorchTipPosition(tx, ty, tz);
-      nearest.push({ dSq, x: tipX, y: tipY, z: tipZ, seed: tx * 13.7 + ty * 7.3 + tz * 19.1 });
-
-      if (emitParticles && dSq < particleDistSq && particlesEmitted < 12) {
-        particlesEmitted++;
+      particlesEmitted++;
+      this.particles.spawn(
+        tipX + (Math.random() - 0.5) * 0.06,
+        tipY + 0.02,
+        tipZ + (Math.random() - 0.5) * 0.06,
+        (Math.random() - 0.5) * 0.18,
+        0.45 + Math.random() * 0.35,
+        (Math.random() - 0.5) * 0.18,
+        _colEmber,
+        0.055,
+        0.42 + Math.random() * 0.18,
+        -0.25
+      );
+      if (Math.random() < 0.45) {
         this.particles.spawn(
-          tipX + (Math.random() - 0.5) * 0.06,
-          tipY + 0.02,
-          tipZ + (Math.random() - 0.5) * 0.06,
-          (Math.random() - 0.5) * 0.18,
-          0.45 + Math.random() * 0.35,
-          (Math.random() - 0.5) * 0.18,
-          _colEmber,
-          0.055,
-          0.42 + Math.random() * 0.18,
-          -0.25
+          tipX + (Math.random() - 0.5) * 0.05,
+          tipY + 0.07,
+          tipZ + (Math.random() - 0.5) * 0.05,
+          (Math.random() - 0.5) * 0.14,
+          0.55 + Math.random() * 0.25,
+          (Math.random() - 0.5) * 0.14,
+          _colSmoke,
+          0.075,
+          0.65 + Math.random() * 0.25,
+          -0.3
         );
-        if (Math.random() < 0.45) {
-          this.particles.spawn(
-            tipX + (Math.random() - 0.5) * 0.05,
-            tipY + 0.07,
-            tipZ + (Math.random() - 0.5) * 0.05,
-            (Math.random() - 0.5) * 0.14,
-            0.55 + Math.random() * 0.25,
-            (Math.random() - 0.5) * 0.14,
-            _colSmoke,
-            0.075,
-            0.65 + Math.random() * 0.25,
-            -0.3
-          );
-        }
       }
-    }
-
-    nearest.sort((a, b) => a.dSq - b.dSq);
-    for (let i = 0; i < this.torchLights.length; i++) {
-      const light = this.torchLights[i];
-      const entry = nearest[i];
-      if (entry) {
-        light.position.set(entry.x, entry.y + 0.08, entry.z);
-        light.intensity =
-          2.9 +
-          Math.sin(this.simTime * 13.2 + entry.seed) * 0.26 +
-          Math.cos(this.simTime * 21.7 + entry.seed * 0.7) * 0.16;
-      } else {
-        light.intensity = 0;
-      }
+      if (particlesEmitted >= 16) break;
     }
   }
 
@@ -3390,6 +3546,15 @@ export class TerraLithEngine {
     const def = ITEMS[slot.itemId];
     if (!def) return;
 
+    // Treasure Map: right-click toggles raising the parchment scroll closer for reading
+    if (slot.itemId === 'treasure_map') {
+      this.mouseRightDown = false;
+      this.treasureMapInspect = !this.treasureMapInspect;
+      this.audio.playUIClick(this.treasureMapInspect ? 1.05 : 0.9);
+      this.pushTelemetryNow();
+      return;
+    }
+
     // Place Wooden Boat on water surface (or shore)
     if (slot.itemId === 'boat') {
       this.getAimOriginAndDir(_tmpVecA, _lookDir);
@@ -3432,6 +3597,72 @@ export class TerraLithEngine {
           this.slots = consumeItemFromSlot(this.slots, this.hotbarIndex, 1);
           this.syncHeldItemModel();
           this.emitInventorySignal();
+        }
+      }
+      return;
+    }
+
+    // Empty Iron Bucket: scoop a water source block into a Water Bucket
+    if (slot.itemId === 'bucket') {
+      this.getAimOriginAndDir(_tmpVecA, _lookDir);
+      const waterHit = this.world.raycast(_tmpVecA, _lookDir, 5.2, true);
+      if (
+        waterHit &&
+        waterHit.blockId === BLOCK_IDS.WATER &&
+        this.world.getWaterLevel(waterHit.wx, waterHit.wy, waterHit.wz) === WATER_LEVEL_SOURCE
+      ) {
+        if (this.world.scoopWaterSource(waterHit.wx, waterHit.wy, waterHit.wz, true)) {
+          this.swingTimer = 0.22;
+          const pos = new THREE.Vector3(waterHit.wx + 0.5, waterHit.wy + 0.65, waterHit.wz + 0.5);
+          this.audio.playWaterSplash(0.62, pos, true);
+          this.particles.spawnBurst(pos.x, pos.y, pos.z, _colSplash, 10, 2.1, 0.09, 0.65);
+          if (this.gameMode === 'survival') {
+            if (slot.count <= 1) {
+              const next = cloneSlots(this.slots);
+              next[this.hotbarIndex] = { itemId: 'water_bucket', count: 1 };
+              this.slots = next;
+            } else {
+              const afterConsume = consumeItemFromSlot(this.slots, this.hotbarIndex, 1);
+              const added = addItemToInventory(afterConsume, 'water_bucket', 1);
+              this.slots = added.slots;
+              if (added.remaining > 0) {
+                const dropMesh = createItemModel('water_bucket', this.atlas);
+                dropMesh.scale.setScalar(0.55);
+                this.aiManager.spawnDroppedItem('water_bucket', 1, pos, dropMesh, true);
+              }
+            }
+            this.syncHeldItemModel();
+            this.emitInventorySignal();
+          }
+        }
+      }
+      return;
+    }
+
+    // Water Bucket: pour a flowing water source block
+    if (slot.itemId === 'water_bucket') {
+      if (this.lastTargetHit) {
+        const h = this.lastTargetHit;
+        const replaceTarget = isWaterReplaceable(h.blockId);
+        const px = replaceTarget ? h.wx : h.wx + h.nx;
+        const py = replaceTarget ? h.wy : h.wy + h.ny;
+        const pz = replaceTarget ? h.wz : h.wz + h.nz;
+        if (py >= 1 && py < CHUNK_HEIGHT - 1) {
+          const prev = this.world.getBlock(px, py, pz);
+          if (prev === BLOCK_IDS.WATER || isWaterReplaceable(prev)) {
+            this.world.placeWaterSource(px, py, pz, true);
+            this.swingTimer = 0.22;
+            const pos = new THREE.Vector3(px + 0.5, py + 0.55, pz + 0.5);
+            this.audio.playWaterSplash(0.78, pos, false);
+            this.particles.spawnBurst(pos.x, pos.y, pos.z, _colSplash, 12, 2.4, 0.1, 0.72);
+            if (this.gameMode === 'survival') {
+              const next = cloneSlots(this.slots);
+              next[this.hotbarIndex] = { itemId: 'bucket', count: 1 };
+              this.slots = next;
+              this.syncHeldItemModel();
+              this.emitInventorySignal();
+            }
+          }
         }
       }
       return;
@@ -3651,13 +3882,34 @@ export class TerraLithEngine {
       } else if (hit.blockId === BLOCK_IDS.TREASURE_CHEST) {
         this.targetInteractionHint = ui.hintChest;
       } else {
-        this.targetInteractionHint = null;
+        const heldId = this.slots[this.hotbarIndex]?.itemId;
+        if (heldId === 'water_bucket') {
+          this.targetInteractionHint = ui.hintBucketPlace;
+        } else if (heldId === 'bucket') {
+          const wHit = this.world.raycast(_tmpVecA, _lookDir, 5.2, true);
+          this.targetInteractionHint =
+            wHit &&
+            wHit.blockId === BLOCK_IDS.WATER &&
+            this.world.getWaterLevel(wHit.wx, wHit.wy, wHit.wz) === WATER_LEVEL_SOURCE
+              ? ui.hintBucketScoop
+              : null;
+        } else {
+          this.targetInteractionHint = null;
+        }
       }
     } else {
       this.highlightMesh.visible = false;
       const heldId = this.slots[this.hotbarIndex]?.itemId;
       if (heldId === 'boat' && this.raycastWaterSurface(_tmpVecA, _lookDir, 8.0)) {
         this.targetInteractionHint = ui.hintBoatWater;
+      } else if (heldId === 'bucket') {
+        const wHit = this.world.raycast(_tmpVecA, _lookDir, 5.2, true);
+        this.targetInteractionHint =
+          wHit &&
+          wHit.blockId === BLOCK_IDS.WATER &&
+          this.world.getWaterLevel(wHit.wx, wHit.wy, wHit.wz) === WATER_LEVEL_SOURCE
+            ? ui.hintBucketScoop
+            : null;
       } else {
         this.targetInteractionHint = null;
       }
@@ -3857,6 +4109,30 @@ export class TerraLithEngine {
     }
 
     const isEmpty = !this.slots[this.hotbarIndex];
+    const holdingMap = this.slots[this.hotbarIndex]?.itemId === 'treasure_map';
+
+    if (holdingMap) {
+      this.updateHeldTreasureMapTexture(false);
+      const targetInspect = this.treasureMapInspect ? 1 : 0;
+      this.treasureMapInspectBlend = THREE.MathUtils.lerp(
+        this.treasureMapInspectBlend,
+        targetInspect,
+        Math.min(1, dt * 10)
+      );
+      const ib = this.treasureMapInspectBlend;
+      // Lower-right readable carry pose -> raised center inspection pose on right-click
+      const mapX = THREE.MathUtils.lerp(0.25, 0.0, ib) + swayX * (1 - ib * 0.65);
+      const mapY = THREE.MathUtils.lerp(-0.15, -0.02, ib) + (swayY + idleY) * (1 - ib * 0.65);
+      const mapZ = THREE.MathUtils.lerp(-0.56, -0.44, ib);
+      this.handRoot.position.set(mapX, mapY, mapZ);
+      this.handRoot.rotation.set(
+        THREE.MathUtils.lerp(-0.14, -0.02, ib),
+        THREE.MathUtils.lerp(-0.24, 0.0, ib),
+        THREE.MathUtils.lerp(0.04, 0.0, ib)
+      );
+      return;
+    }
+
     const baseX = isEmpty ? 0.46 : 0.39;
     const baseY = isEmpty ? -0.34 : -0.33;
     const baseZ = isEmpty ? -0.44 : -0.54;
@@ -3871,6 +4147,126 @@ export class TerraLithEngine {
       activeSwing * 0.34 + mineTwist * 0.15 + drawAmt * 0.08,
       activeSwing * 0.24 + mineTwist * 0.12 + drawAmt * 0.05
     );
+  }
+
+  private getActiveTreasureTarget(): { x: number; z: number } | null {
+    const heldSlot = this.slots[this.hotbarIndex];
+    if (!heldSlot || heldSlot.itemId !== 'treasure_map') return null;
+    if (heldSlot.treasureTarget) return heldSlot.treasureTarget;
+    const site = getBuriedTreasureSiteForRuin(-76, -6, this.seed);
+    return { x: site.x, z: site.z };
+  }
+
+  private createHeldTreasureMapMesh(): THREE.Group {
+    if (!this.heldMapCanvas) {
+      this.heldMapCanvas = document.createElement('canvas');
+      this.heldMapCanvas.width = TREASURE_MAP_RES;
+      this.heldMapCanvas.height = TREASURE_MAP_RES;
+      this.heldMapCtx = this.heldMapCanvas.getContext('2d');
+      this.heldMapTexture = new THREE.CanvasTexture(this.heldMapCanvas);
+      this.heldMapTexture.colorSpace = THREE.SRGBColorSpace;
+      this.heldMapTexture.minFilter = THREE.LinearFilter;
+      this.heldMapTexture.magFilter = THREE.LinearFilter;
+      this.heldMapTexture.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    }
+
+    const group = new THREE.Group();
+    const mapSize = 0.34;
+
+    // Front live cartographic chart face (MeshBasicMaterial keeps parchment crisp & readable in any lighting)
+    const frontMat = new THREE.MeshBasicMaterial({
+      map: this.heldMapTexture,
+      toneMapped: false,
+    });
+    const frontPlane = new THREE.Mesh(new THREE.PlaneGeometry(mapSize, mapSize), frontMat);
+    frontPlane.position.set(0, 0, 0.004);
+    frontPlane.userData.disposeMaterial = true;
+    group.add(frontPlane);
+
+    // Warm parchment backing sheet for thickness
+    const backMat = new THREE.MeshStandardMaterial({
+      color: 0xcab07e,
+      roughness: 0.9,
+      metalness: 0.02,
+    });
+    const backSheet = new THREE.Mesh(new THREE.BoxGeometry(mapSize + 0.014, mapSize + 0.012, 0.006), backMat);
+    backSheet.userData.disposeMaterial = true;
+    group.add(backSheet);
+
+    // Carved wooden scroll dowels (top & bottom) with brass endcaps
+    const dowelMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.78, metalness: 0.05 });
+    const knobMat = new THREE.MeshStandardMaterial({ color: 0xd4a446, roughness: 0.35, metalness: 0.65 });
+    const dowelLen = mapSize + 0.064;
+    for (const sy of [-1, 1]) {
+      const dowel = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, dowelLen, 10), dowelMat);
+      dowel.rotation.z = Math.PI * 0.5;
+      dowel.position.set(0, sy * (mapSize * 0.5 + 0.008), 0.002);
+      dowel.userData.disposeMaterial = true;
+      group.add(dowel);
+
+      for (const sx of [-1, 1]) {
+        const knob = new THREE.Mesh(new THREE.SphereGeometry(0.016, 8, 6), knobMat);
+        knob.position.set(sx * (dowelLen * 0.5 + 0.004), sy * (mapSize * 0.5 + 0.008), 0.002);
+        knob.userData.disposeMaterial = true;
+        group.add(knob);
+      }
+    }
+
+    // Subtle right-hand thumb/forearm gripping the right edge of the scroll
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9a780, roughness: 0.85, metalness: 0.02 });
+    const sleeveMat = new THREE.MeshStandardMaterial({ color: 0x3b6e8c, roughness: 0.88, metalness: 0.02 });
+    const handThumb = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.075, 0.036), skinMat);
+    handThumb.position.set(mapSize * 0.5 + 0.008, -0.055, 0.004);
+    handThumb.rotation.z = 0.12;
+    handThumb.userData.disposeMaterial = true;
+    group.add(handThumb);
+
+    const wrist = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.14, 0.064), sleeveMat);
+    wrist.position.set(mapSize * 0.5 + 0.032, -0.155, -0.006);
+    wrist.rotation.z = -0.18;
+    wrist.userData.disposeMaterial = true;
+    group.add(wrist);
+
+    return group;
+  }
+
+  private updateHeldTreasureMapTexture(force: boolean): void {
+    const target = this.getActiveTreasureTarget();
+    if (!target || !this.heldMapCtx || !this.heldMapTexture) return;
+    if (!force && this.simTime - this.heldMapLastDrawTime < 0.08) return;
+    this.heldMapLastDrawTime = this.simTime;
+
+    const baseKey = `${this.seed}:${target.x},${target.z}:${this.settings.language}`;
+    if (baseKey !== this.heldMapBaseKey || !this.heldMapBaseCanvas || !this.heldMapBounds) {
+      this.heldMapBaseKey = baseKey;
+      const built = buildTreasureMapBaseCanvas(
+        this.seed,
+        target.x,
+        target.z,
+        this.settings.language,
+        TREASURE_MAP_RES
+      );
+      this.heldMapBaseCanvas = built.canvas;
+      this.heldMapBounds = built.bounds;
+    }
+
+    const dx = target.x + 0.5 - this.playerPos.x;
+    const dz = target.z + 0.5 - this.playerPos.z;
+    const nearTarget = Math.hypot(dx, dz) <= 4.5;
+
+    renderTreasureMapFrame(
+      this.heldMapCtx,
+      this.heldMapBaseCanvas,
+      this.heldMapBounds,
+      this.playerPos.x,
+      this.playerPos.z,
+      this.yaw,
+      target.x,
+      target.z,
+      nearTarget,
+      this.simTime
+    );
+    this.heldMapTexture.needsUpdate = true;
   }
 
   private updateCrackOverlay(hit: RaycastHit, stage: number): void {
@@ -3914,15 +4310,17 @@ export class TerraLithEngine {
       }
     }
 
-    const hasWaterNeighbor =
+    const adjacentWaterSources =
+      (this.world.getWaterLevel(hit.wx + 1, hit.wy, hit.wz) === WATER_LEVEL_SOURCE ? 1 : 0) +
+      (this.world.getWaterLevel(hit.wx - 1, hit.wy, hit.wz) === WATER_LEVEL_SOURCE ? 1 : 0) +
+      (this.world.getWaterLevel(hit.wx, hit.wy, hit.wz + 1) === WATER_LEVEL_SOURCE ? 1 : 0) +
+      (this.world.getWaterLevel(hit.wx, hit.wy, hit.wz - 1) === WATER_LEVEL_SOURCE ? 1 : 0);
+    const underwaterSourceFill =
       hit.wy <= WATER_LEVEL &&
-      (this.world.isWater(hit.wx + 1, hit.wy, hit.wz) ||
-        this.world.isWater(hit.wx - 1, hit.wy, hit.wz) ||
-        this.world.isWater(hit.wx, hit.wy, hit.wz + 1) ||
-        this.world.isWater(hit.wx, hit.wy, hit.wz - 1) ||
-        this.world.isWater(hit.wx, hit.wy + 1, hit.wz));
+      (adjacentWaterSources >= 2 ||
+        (this.world.isWater(hit.wx, hit.wy + 1, hit.wz) && adjacentWaterSources >= 1));
     const replacementBlock =
-      isWaterLoggedPlant(hit.blockId) || hasWaterNeighbor ? BLOCK_IDS.WATER : BLOCK_IDS.AIR;
+      isWaterLoggedPlant(hit.blockId) || underwaterSourceFill ? BLOCK_IDS.WATER : BLOCK_IDS.AIR;
     this.world.setBlock(hit.wx, hit.wy, hit.wz, replacementBlock, true, true);
     const pos = new THREE.Vector3(hit.wx + 0.5, hit.wy + 0.5, hit.wz + 0.5);
     this.audio.playBlockHit(bDef.materialClass, 1.0, pos);
@@ -4244,6 +4642,8 @@ export class TerraLithEngine {
         distance,
         relativeAngleDeg: relDeg,
         nearTarget: distance <= 4.5,
+        playerYaw: this.yaw,
+        inspectOpen: this.treasureMapInspect,
       };
     }
 
@@ -4302,6 +4702,11 @@ export class TerraLithEngine {
     this.exitPointerLock();
 
     this.clearBoats();
+    this.heldMapTexture?.dispose();
+    this.heldMapTexture = null;
+    this.heldMapCanvas = null;
+    this.heldMapCtx = null;
+    this.heldMapBaseCanvas = null;
     this.playerPreviewRenderer?.dispose();
     this.playerPreviewRenderer = null;
     this.playerRig.root.traverse((o) => {
@@ -4310,6 +4715,8 @@ export class TerraLithEngine {
       }
     });
     this.world.dispose();
+    this.chunkWorkerPool?.dispose();
+    this.chunkWorkerPool = null;
     this.aiManager.dispose();
     this.projectiles?.dispose();
     this.particles.dispose();

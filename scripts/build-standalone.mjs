@@ -17,6 +17,57 @@ const ignoreCssPlugin = {
   },
 };
 
+const inlineWorkerPlugin = {
+  name: 'inline-worker',
+  setup(b) {
+    b.onResolve({ filter: /\?worker$/ }, (args) => {
+      const cleanPath = args.path.replace(/\?worker$/, '');
+      const baseDir = args.resolveDir || process.cwd();
+      const candidates = [
+        path.resolve(baseDir, cleanPath),
+        path.resolve(baseDir, `${cleanPath}.ts`),
+        path.resolve(baseDir, `${cleanPath}.js`),
+      ];
+      const resolved = candidates.find((p) => fs.existsSync(p)) ?? candidates[0];
+      return {
+        path: resolved,
+        namespace: 'inline-worker',
+      };
+    });
+    b.onLoad({ filter: /.*/, namespace: 'inline-worker' }, async (args) => {
+      const workerResult = await build({
+        entryPoints: [args.path],
+        bundle: true,
+        format: 'iife',
+        minify: true,
+        write: false,
+        define: {
+          'process.env.NODE_ENV': '"production"',
+        },
+      });
+      const workerCode = workerResult.outputFiles.map((f) => f.text).join('\n');
+      const contents = `
+const __workerSource = ${JSON.stringify(workerCode)};
+export default function InlineWorker() {
+  const blob = new Blob([__workerSource], { type: 'application/javascript' });
+  const url = URL.createObjectURL(blob);
+  const w = new Worker(url);
+  const origTerminate = w.terminate.bind(w);
+  w.terminate = () => {
+    URL.revokeObjectURL(url);
+    origTerminate();
+  };
+  return w;
+}
+`;
+      return {
+        contents,
+        loader: 'js',
+      };
+    });
+  },
+};
+
 function collectSourceFiles(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -71,7 +122,7 @@ async function run() {
       format: 'iife',
       minify: true,
       write: false,
-      plugins: [ignoreCssPlugin],
+      plugins: [ignoreCssPlugin, inlineWorkerPlugin],
       define: {
         'process.env.NODE_ENV': '"production"',
       },

@@ -5,7 +5,7 @@
 
 import * as THREE from 'three';
 import { WATER_LEVEL, WEATHER_DEFS, type WeatherId, type WeatherParams } from './constants';
-import { fbm2D } from './noise';
+import { fbm2D, hash2D } from './noise';
 import { type ParticleSystem } from './particles';
 import {
   clampWeatherIntensity,
@@ -17,11 +17,96 @@ import { generateRainStreakTexture, generateSnowflakeTexture } from './textures'
 import { type VoxelWorld } from './world';
 import { type ProceduralAudioEngine } from './audio';
 
-const RAIN_COUNT = 2400;
-const SNOW_COUNT = 2400;
-const HAIL_COUNT = 1000;
+const RAIN_COUNT = 3400;
+const SNOW_COUNT = 3600;
+const HAIL_COUNT = 1500;
 const HAIL_BOUNCE_COUNT = 200;
 const RIPPLE_COUNT = 200;
+
+const RAIN_RADII = [10, 22, 42, 74] as const;
+const SNOW_RADII = [10, 22, 44, 76] as const;
+const HAIL_RADII = [12, 24, 44, 72] as const;
+const CURTAIN_RADII = [42, 72, 108] as const;
+
+function createPrecipCurtainTexture(mode: 'rain' | 'snow' | 'hail'): THREE.CanvasTexture {
+  const w = 256;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, w, h);
+    if (mode === 'rain') {
+      for (let i = 0; i < 240; i++) {
+        const x = hash2D(i, 1, 9101) * w;
+        const y = hash2D(i, 2, 9101) * h;
+        const len = 14 + hash2D(i, 3, 9101) * 18;
+        const alpha = 0.16 + hash2D(i, 4, 9101) * 0.28;
+        for (const oy of [-h, 0, h]) {
+          const yy = y + oy;
+          if (yy + len < 0 || yy > h) continue;
+          const grad = ctx.createLinearGradient(x, yy, x + 1.4, yy + len);
+          grad.addColorStop(0, 'rgba(220,238,255,0)');
+          grad.addColorStop(0.55, `rgba(226,242,255,${alpha.toFixed(2)})`);
+          grad.addColorStop(1, 'rgba(220,238,255,0)');
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(x, yy);
+          ctx.lineTo(x + 1.4, yy + len);
+          ctx.stroke();
+        }
+      }
+    } else if (mode === 'snow') {
+      for (let i = 0; i < 360; i++) {
+        const x = hash2D(i, 1, 4219) * w;
+        const y = hash2D(i, 2, 4219) * h;
+        const r = 1.2 + hash2D(i, 3, 4219) * 2.5;
+        const alpha = 0.24 + hash2D(i, 4, 4219) * 0.42;
+        for (const ox of [-w, 0, w]) {
+          const xx = x + ox;
+          if (xx + r < 0 || xx - r > w) continue;
+          for (const oy of [-h, 0, h]) {
+            const yy = y + oy;
+            if (yy + r < 0 || yy - r > h) continue;
+            const grad = ctx.createRadialGradient(xx, yy, 0, xx, yy, r);
+            grad.addColorStop(0, `rgba(248,252,255,${alpha.toFixed(2)})`);
+            grad.addColorStop(0.65, `rgba(232,245,255,${(alpha * 0.5).toFixed(2)})`);
+            grad.addColorStop(1, 'rgba(232,245,255,0)');
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(xx, yy, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < 200; i++) {
+        const x = hash2D(i, 1, 7331) * w;
+        const y = hash2D(i, 2, 7331) * h;
+        const len = 6 + hash2D(i, 3, 7331) * 7;
+        const alpha = 0.24 + hash2D(i, 4, 7331) * 0.28;
+        ctx.strokeStyle = `rgba(225,244,255,${alpha.toFixed(2)})`;
+        ctx.lineWidth = 1.7;
+        for (const oy of [-h, 0, h]) {
+          const yy = y + oy;
+          if (yy + len < 0 || yy > h) continue;
+          ctx.beginPath();
+          ctx.moveTo(x, yy);
+          ctx.lineTo(x + 1.0, yy + len);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
 
 const _dummy = new THREE.Object3D();
 const _col = new THREE.Color();
@@ -107,11 +192,16 @@ export class WeatherSystem {
 
   private rainStreakTex: THREE.CanvasTexture;
   private snowflakeTex: THREE.CanvasTexture;
+  private rainCurtainTex: THREE.CanvasTexture;
+  private snowCurtainTex: THREE.CanvasTexture;
+  private hailCurtainTex: THREE.CanvasTexture;
 
   private rainMesh: THREE.InstancedMesh;
   private snowMesh: THREE.InstancedMesh;
   private hailMesh: THREE.InstancedMesh;
   private rippleMesh: THREE.InstancedMesh;
+  private curtainMeshes: THREE.Mesh[] = [];
+  private curtainMats: THREE.MeshBasicMaterial[] = [];
 
   private snowTileAttr: THREE.InstancedBufferAttribute;
   private snowFadeAttr: THREE.InstancedBufferAttribute;
@@ -145,8 +235,11 @@ export class WeatherSystem {
 
     this.rainStreakTex = generateRainStreakTexture();
     this.snowflakeTex = generateSnowflakeTexture();
+    this.rainCurtainTex = createPrecipCurtainTexture('rain');
+    this.snowCurtainTex = createPrecipCurtainTexture('snow');
+    this.hailCurtainTex = createPrecipCurtainTexture('hail');
 
-    // 1. Tapered Camera-Aligned Rain Streaks
+    // 1. Tapered Camera-Aligned Rain Streaks (4 wide shells reaching out to 74m)
     const rainGeo = new THREE.PlaneGeometry(1, 1);
     const rainMat = new THREE.MeshBasicMaterial({
       map: this.rainStreakTex,
@@ -161,11 +254,12 @@ export class WeatherSystem {
     this.rainMesh.visible = false;
 
     for (let i = 0; i < RAIN_COUNT; i++) {
-      const layer = i % 5 < 2 ? 0 : i % 5 < 4 ? 1 : 2;
-      const radius = layer === 0 ? 7.5 : layer === 1 ? 15 : 27;
+      const m = i % 10;
+      const layer = m < 2 ? 0 : m < 5 ? 1 : m < 8 ? 2 : 3;
+      const radius = RAIN_RADII[layer];
       this.rainData.push({
         x: (Math.random() - 0.5) * radius * 2,
-        y: Math.random() * 24,
+        y: Math.random() * 28,
         z: (Math.random() - 0.5) * radius * 2,
         depthLayer: layer,
         phase: Math.random() * Math.PI * 2,
@@ -254,15 +348,16 @@ export class WeatherSystem {
     this.snowMesh.visible = false;
 
     for (let i = 0; i < SNOW_COUNT; i++) {
-      const layer = i % 5 < 2 ? 0 : i % 5 < 4 ? 1 : 2;
-      const radius = layer === 0 ? 7.5 : layer === 1 ? 16 : 27;
+      const m = i % 10;
+      const layer = m < 2 ? 0 : m < 5 ? 1 : m < 8 ? 2 : 3;
+      const radius = SNOW_RADII[layer];
       const roll = Math.random();
       const tile = roll < 0.34 ? 0 : roll < 0.6 ? 1 : roll < 0.84 ? 2 : 3;
       snowTiles[i] = tile;
       snowFades[i] = 1.0;
       this.snowData.push({
         x: (Math.random() - 0.5) * radius * 2,
-        y: Math.random() * 22,
+        y: Math.random() * 26,
         z: (Math.random() - 0.5) * radius * 2,
         depthLayer: layer,
         phase: Math.random() * Math.PI * 2,
@@ -298,11 +393,12 @@ export class WeatherSystem {
     this.hailMesh.visible = false;
 
     for (let i = 0; i < HAIL_COUNT; i++) {
-      const layer = i % 3;
-      const radius = layer === 0 ? 10 : layer === 1 ? 20 : 32;
+      const m = i % 10;
+      const layer = m < 2 ? 0 : m < 5 ? 1 : m < 8 ? 2 : 3;
+      const radius = HAIL_RADII[layer];
       this.hailData.push({
         x: (Math.random() - 0.5) * radius * 2,
-        y: Math.random() * 26,
+        y: Math.random() * 28,
         z: (Math.random() - 0.5) * radius * 2,
         depthLayer: layer,
         phase: Math.random() * Math.PI * 2,
@@ -407,6 +503,27 @@ export class WeatherSystem {
         maxScale: 1.0,
       });
       rippleFades[i] = 0;
+    }
+
+    // 5. Distant Atmospheric Precipitation Curtains (fills visible world all the way to the horizon)
+    for (let i = 0; i < CURTAIN_RADII.length; i++) {
+      const r = CURTAIN_RADII[i];
+      const geo = new THREE.CylinderGeometry(r, r, 76, 28, 1, true);
+      const mat = new THREE.MeshBasicMaterial({
+        map: this.snowCurtainTex,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        side: THREE.BackSide,
+        fog: true,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      mesh.visible = false;
+      mesh.renderOrder = 2;
+      this.curtainMeshes.push(mesh);
+      this.curtainMats.push(mat);
+      scene.add(mesh);
     }
 
     scene.add(this.rainMesh);
@@ -558,7 +675,7 @@ export class WeatherSystem {
 
       for (let i = 0; i < activeCount; i++) {
         const p = this.rainData[i];
-        const radius = p.depthLayer === 0 ? 7.5 : p.depthLayer === 1 ? 15 : 27;
+        const radius = RAIN_RADII[p.depthLayer] ?? RAIN_RADII[3];
 
         p.x += this.windVec.x * 1.18 * dt;
         p.z += this.windVec.y * 1.18 * dt;
@@ -572,8 +689,8 @@ export class WeatherSystem {
         const groundY = world.getSurfaceY(p.x, p.z);
         const onWater = groundY <= WATER_LEVEL;
         const splashSurfaceY = onWater ? WATER_LEVEL + 0.88 : groundY;
-        if (p.y < splashSurfaceY || p.y < playerPos.y - 12 || p.y > playerPos.y + 24) {
-          if (p.y < splashSurfaceY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 22) {
+        if (p.y < splashSurfaceY || p.y < playerPos.y - 16 || p.y > playerPos.y + 30) {
+          if (p.y < splashSurfaceY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 38) {
             if (onWater) {
               if (Math.random() < 0.45 + 0.45 * intFactor) {
                 this.spawnRipple(p.x, splashSurfaceY + 0.04, p.z, 1.1 + Math.random() * 0.65, 0.48 + Math.random() * 0.22);
@@ -645,18 +762,17 @@ export class WeatherSystem {
       this.rainMesh.count = 0;
     }
 
-    // 4B. 4-Variant Crystalline Snowflakes + Physical Growing Snow Layer Accumulation
+    // 4B. 4-Variant Crystalline Snowflakes + Uniform World-Wide Physical Snow Accumulation
     if (pType === 'snow' && pInt >= 0.02) {
       this.snowMesh.visible = true;
       const activeCount = Math.floor(SNOW_COUNT * Math.min(1, pInt));
       this.snowMesh.count = activeCount;
       const fallSpeedBase = 1.65 + 1.05 * intFactor;
       const snowFades = this.snowFadeAttr.array as Float32Array;
-      let touchedGroundDeposits = 0;
 
       for (let i = 0; i < activeCount; i++) {
         const p = this.snowData[i];
-        const radius = p.depthLayer === 0 ? 7.5 : p.depthLayer === 1 ? 16 : 27;
+        const radius = SNOW_RADII[p.depthLayer] ?? SNOW_RADII[3];
 
         const swirlX =
           Math.sin(this.simTime * 1.65 + p.phase) * 1.35 +
@@ -678,21 +794,10 @@ export class WeatherSystem {
 
         const groundY = world.getSurfaceY(p.x, p.z);
         const splashSurfaceY = groundY <= WATER_LEVEL ? WATER_LEVEL + 0.88 : groundY;
-        if (p.y < splashSurfaceY || p.y < playerPos.y - 12 || p.y > playerPos.y + 22) {
-          if (
-            p.y < splashSurfaceY &&
-            groundY > WATER_LEVEL &&
-            touchedGroundDeposits < 4 &&
-            Math.random() < 0.06 &&
-            Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 24
-          ) {
-            if (world.depositSnowAt(p.x, p.z)) {
-              touchedGroundDeposits++;
-            }
-          }
+        if (p.y < splashSurfaceY || p.y < playerPos.y - 16 || p.y > playerPos.y + 30) {
           p.x = playerPos.x + (Math.random() - 0.5) * radius * 2;
           p.z = playerPos.z + (Math.random() - 0.5) * radius * 2;
-          p.y = playerPos.y + 11 + Math.random() * 11;
+          p.y = playerPos.y + 13 + Math.random() * 14;
         }
 
         const camDist = Math.hypot(p.x - viewPos.x, p.y - viewPos.y, p.z - viewPos.z);
@@ -701,11 +806,11 @@ export class WeatherSystem {
           snowFades[i] = 0;
         } else {
           const nearFade = THREE.MathUtils.smoothstep(camDist, 0.45, 1.35);
-          const farFade = 1.0 - THREE.MathUtils.smoothstep(camDist, 19, 28);
+          const farFade = 1.0 - THREE.MathUtils.smoothstep(camDist, 64, 86);
           const groundFade = THREE.MathUtils.smoothstep(p.y - splashSurfaceY, 0.0, 0.22);
           snowFades[i] = nearFade * farFade * groundFade;
 
-          const s = p.size * (0.82 + 0.34 * intFactor) * (0.95 + p.depthLayer * 0.22);
+          const s = p.size * (0.86 + 0.34 * intFactor) * (0.95 + p.depthLayer * 0.24);
           _dummy.position.set(p.x, p.y, p.z);
           _spinQuat.setFromAxisAngle(_zAxis, p.rot);
           _dummy.quaternion.copy(viewQuat).multiply(_spinQuat);
@@ -717,12 +822,12 @@ export class WeatherSystem {
       this.snowMesh.instanceMatrix.needsUpdate = true;
       this.snowFadeAttr.needsUpdate = true;
 
-      // Steady physical snow accumulation & growth across sky-exposed terrain (and under trees)
-      this.snowAccumTimer += dt * pInt * (0.45 + 0.85 * intFactor);
-      if (this.snowAccumTimer >= 0.14) {
+      // Uniform Bayer-ordered world-wide snow accumulation across all loaded chunks
+      this.snowAccumTimer += dt * pInt * (0.55 + 0.9 * intFactor);
+      if (this.snowAccumTimer >= 0.55) {
         this.snowAccumTimer = 0;
-        const sampleAttempts = Math.max(2, Math.round(3 + 10 * intFactor));
-        world.stepSnowAccumulation(playerPos.x, playerPos.z, sampleAttempts);
+        const colsPerChunk = Math.max(4, Math.round(5 + 10 * intFactor));
+        world.stepSnowAccumulation(playerPos.x, playerPos.z, colsPerChunk);
       }
     } else {
       this.snowMesh.visible = false;
@@ -730,15 +835,54 @@ export class WeatherSystem {
       this.snowAccumTimer = 0;
     }
 
-    // Gentle snow melting during sunny/warm clear skies
+    // Gentle uniform world-wide snow melting during sunny/warm clear skies
     if (this.blended.snowTarget === 0 && this.snowAmount < 0.2) {
       this.snowMeltTimer += dt;
-      if (this.snowMeltTimer >= 0.55) {
+      if (this.snowMeltTimer >= 0.7) {
         this.snowMeltTimer = 0;
-        world.stepSnowMelting(playerPos.x, playerPos.z, 3);
+        world.stepSnowMelting(playerPos.x, playerPos.z, 6);
       }
     } else {
       this.snowMeltTimer = 0;
+    }
+
+    // 4B-2. Distant Atmospheric Precipitation Curtains (extends rain/snow/hail visibly to horizon)
+    const showCurtain = pType !== 'none' && pInt >= 0.05;
+    if (showCurtain) {
+      const activeTex =
+        pType === 'snow' ? this.snowCurtainTex : pType === 'hail' ? this.hailCurtainTex : this.rainCurtainTex;
+      const scrollYSpeed = pType === 'snow' ? 0.14 : pType === 'hail' ? 1.15 : 1.55;
+      const scrollXSpeed = pType === 'snow' ? 0.06 : 0.18;
+      activeTex.offset.y = (activeTex.offset.y + dt * scrollYSpeed * (0.7 + 0.5 * intFactor)) % 1;
+      activeTex.offset.x = (activeTex.offset.x + dt * scrollXSpeed * this.windVec.x * 0.2) % 1;
+      activeTex.repeat.set(pType === 'snow' ? 8 : 10, pType === 'snow' ? 3 : 2);
+      const skyBright = 0.72 + 0.28 * this.blended.lightMultiplier + this.lightningFlash * 0.28;
+
+      for (let i = 0; i < this.curtainMeshes.length; i++) {
+        const mesh = this.curtainMeshes[i];
+        const mat = this.curtainMats[i];
+        mesh.visible = true;
+        mesh.position.set(playerPos.x, playerPos.y + 12, playerPos.z);
+        mesh.rotation.y = this.simTime * (pType === 'snow' ? 0.015 : 0.008) * (i % 2 === 0 ? 1 : -1);
+        const tiltScale = pType === 'snow' ? 0.018 : 0.024;
+        mesh.rotation.x = THREE.MathUtils.clamp(this.windVec.y * tiltScale, -0.14, 0.14);
+        mesh.rotation.z = THREE.MathUtils.clamp(-this.windVec.x * tiltScale, -0.14, 0.14);
+        if (mat.map !== activeTex) {
+          mat.map = activeTex;
+          mat.needsUpdate = true;
+        }
+        const ringAlpha = (i === 0 ? 0.30 : i === 1 ? 0.38 : 0.34) * Math.min(1, pInt) * (0.65 + 0.35 * intFactor);
+        mat.opacity = pType === 'snow' ? ringAlpha * 0.72 : ringAlpha;
+        mat.color.setRGB(
+          (pType === 'snow' ? 0.96 : 0.86) * skyBright,
+          (pType === 'snow' ? 0.98 : 0.93) * skyBright,
+          1.0 * skyBright
+        );
+      }
+    } else {
+      for (const mesh of this.curtainMeshes) {
+        mesh.visible = false;
+      }
     }
 
     // 4C. 3D Faceted Ice Hailstones + Real Ground Bounces
@@ -807,7 +951,7 @@ export class WeatherSystem {
           continue;
         }
         const p = this.hailData[i];
-        const radius = p.depthLayer === 0 ? 10 : p.depthLayer === 1 ? 20 : 32;
+        const radius = HAIL_RADII[p.depthLayer] ?? HAIL_RADII[3];
 
         p.x += this.windVec.x * 0.95 * dt;
         p.z += this.windVec.y * 0.95 * dt;
@@ -825,8 +969,8 @@ export class WeatherSystem {
         const onWater = groundY <= WATER_LEVEL;
         const splashSurfaceY = onWater ? WATER_LEVEL + 0.88 : groundY;
 
-        if (p.y < splashSurfaceY || p.y < playerPos.y - 12 || p.y > playerPos.y + 26) {
-          if (p.y < splashSurfaceY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 22) {
+        if (p.y < splashSurfaceY || p.y < playerPos.y - 16 || p.y > playerPos.y + 30) {
+          if (p.y < splashSurfaceY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 36) {
             if (onWater) {
               this.spawnRipple(p.x, splashSurfaceY + 0.03, p.z, 1.15 + Math.random() * 0.55, 0.5);
               if (Math.random() < 0.65) {
@@ -930,10 +1074,10 @@ export class WeatherSystem {
     if (this.ambienceTimer >= 0.08) {
       this.ambienceTimer = 0;
       const windMag = this.windVec.length();
-      if ((this.blended.id === 'windy' || windMag > 1.8) && Math.random() < 0.75) {
-        const ax = playerPos.x + (Math.random() - 0.5) * 24 - this.windVec.x * 2.0;
-        const az = playerPos.z + (Math.random() - 0.5) * 24 - this.windVec.y * 2.0;
-        const ay = Math.max(world.getSurfaceY(ax, az), WATER_LEVEL + 0.88) + 0.5 + Math.random() * 5.0;
+      if ((this.blended.id === 'windy' || windMag > 1.8) && Math.random() < 0.8) {
+        const ax = playerPos.x + (Math.random() - 0.5) * 68 - this.windVec.x * 2.5;
+        const az = playerPos.z + (Math.random() - 0.5) * 68 - this.windVec.y * 2.5;
+        const ay = Math.max(world.getSurfaceY(ax, az), WATER_LEVEL + 0.88) + 0.5 + Math.random() * 6.5;
         const col = Math.random() < 0.65 ? _leafColorA : _leafColorB;
         particles.spawn(
           ax,
@@ -944,13 +1088,13 @@ export class WeatherSystem {
           this.windVec.y * 1.9 + (Math.random() - 0.5) * 1.2,
           col,
           0.14 + Math.random() * 0.08,
-          1.4 + Math.random() * 0.8,
+          1.6 + Math.random() * 0.9,
           0.02
         );
       }
-      if ((pType === 'rain' || pType === 'snow') && pInt > 0.35 && Math.random() < 0.45) {
-        const mx = playerPos.x + (Math.random() - 0.5) * 26;
-        const mz = playerPos.z + (Math.random() - 0.5) * 26;
+      if ((pType === 'rain' || pType === 'snow') && pInt > 0.35 && Math.random() < 0.52) {
+        const mx = playerPos.x + (Math.random() - 0.5) * 76;
+        const mz = playerPos.z + (Math.random() - 0.5) * 76;
         const my = Math.max(world.getSurfaceY(mx, mz), WATER_LEVEL + 0.88) + 0.25;
         particles.spawn(
           mx,
@@ -960,8 +1104,8 @@ export class WeatherSystem {
           0.35 + Math.random() * 0.25,
           this.windVec.y * 0.45,
           _mistColor,
-          0.65 + Math.random() * 0.5,
-          1.3,
+          0.75 + Math.random() * 0.55,
+          1.5,
           -0.02
         );
       }
@@ -1137,6 +1281,17 @@ export class WeatherSystem {
     this.clearLightningMeshes();
     this.rainStreakTex.dispose();
     this.snowflakeTex.dispose();
+    this.rainCurtainTex.dispose();
+    this.snowCurtainTex.dispose();
+    this.hailCurtainTex.dispose();
+    for (const mesh of this.curtainMeshes) {
+      mesh.geometry.dispose();
+    }
+    for (const mat of this.curtainMats) {
+      mat.dispose();
+    }
+    this.curtainMeshes.length = 0;
+    this.curtainMats.length = 0;
     this.rainMesh.geometry.dispose();
     (this.rainMesh.material as THREE.Material).dispose();
     this.snowMesh.geometry.dispose();

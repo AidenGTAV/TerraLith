@@ -4,8 +4,31 @@
 
 import * as THREE from 'three';
 import { computeWaveEnvelope, type AmbienceMix } from './ambience';
+import {
+  AUDIO_CATEGORY_ORDER,
+  DEFAULT_AUDIO_VOLUMES,
+  DEFAULT_MASTER_VOLUME,
+  clampVolume,
+  normalizeAudioVolumes,
+  type AudioCategory,
+  type AudioVolumes,
+} from './audioMix';
 import { type MaterialClass } from './constants';
 import { type AnimalSpecies, type BirdSpecies } from './models';
+import {
+  createInitialMusicSchedulerState,
+  midiToHz,
+  stepMusicScheduler,
+  type MusicEnvironmentInput,
+  type MusicNoteEvent,
+  type MusicPhrase,
+  type MusicSchedulerState,
+} from './music';
+
+interface CategoryBusPair {
+  dry: GainNode;
+  wet: GainNode;
+}
 
 export class ProceduralAudioEngine {
   private ctx: AudioContext | null = null;
@@ -14,6 +37,7 @@ export class ProceduralAudioEngine {
   private dryBus: GainNode | null = null;
   private reverbNode: ConvolverNode | null = null;
   private reverbGain: GainNode | null = null;
+  private categoryBuses: Partial<Record<AudioCategory, CategoryBusPair>> = {};
 
   private windLowFilter: BiquadFilterNode | null = null;
   private windLowGain: GainNode | null = null;
@@ -31,6 +55,8 @@ export class ProceduralAudioEngine {
   // Dynamic Biome & Ecology Ambience Bus + Beds
   private biomeBus: GainNode | null = null;
   private biomeLowpass: BiquadFilterNode | null = null;
+  private wildlifeBus: GainNode | null = null;
+  private wildlifeLowpass: BiquadFilterNode | null = null;
   private oceanSwellFilter: BiquadFilterNode | null = null;
   private oceanSwellGain: GainNode | null = null;
   private oceanSwellPanner: StereoPannerNode | null = null;
@@ -63,13 +89,19 @@ export class ProceduralAudioEngine {
   private frogCooldown = 2.5;
   private lastAmbienceMix: AmbienceMix | null = null;
 
+  // Gentle Procedural Ambient/Piano Background Music Bus
+  private musicBus: GainNode | null = null;
+  private musicFilter: BiquadFilterNode | null = null;
+  private musicScheduler: MusicSchedulerState = createInitialMusicSchedulerState();
+
   private noiseBuffer: AudioBuffer | null = null;
   private pinkNoiseBuffer: AudioBuffer | null = null;
   private brownNoiseBuffer: AudioBuffer | null = null;
   private swimParity = 0;
 
   public muted = false;
-  public masterVolume = 0.65;
+  public masterVolume = DEFAULT_MASTER_VOLUME;
+  public categoryVolumes: AudioVolumes = { ...DEFAULT_AUDIO_VOLUMES };
   private listenerPos = new THREE.Vector3();
   private listenerRight = new THREE.Vector3(1, 0, 0);
   private stepParity = 0;
@@ -109,10 +141,29 @@ export class ProceduralAudioEngine {
 
       this.buildNoiseBuffers();
       this.buildOutdoorReverb();
+      this.buildCategoryBuses();
       this.startAmbientBeds();
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
+    }
+  }
+
+  private buildCategoryBuses(): void {
+    if (!this.ctx || !this.dryBus) return;
+    this.categoryBuses = {};
+    for (const cat of AUDIO_CATEGORY_ORDER) {
+      const vol = this.categoryVolumes[cat];
+      const dry = this.ctx.createGain();
+      dry.gain.value = vol;
+      dry.connect(this.dryBus);
+
+      const wet = this.ctx.createGain();
+      wet.gain.value = vol;
+      if (this.reverbNode) {
+        wet.connect(this.reverbNode);
+      }
+      this.categoryBuses[cat] = { dry, wet };
     }
   }
 
@@ -124,10 +175,36 @@ export class ProceduralAudioEngine {
   }
 
   public setMasterVolume(v: number): void {
-    this.masterVolume = THREE.MathUtils.clamp(v, 0, 1);
+    this.masterVolume = clampVolume(v, DEFAULT_MASTER_VOLUME);
     if (this.masterGain && this.ctx && !this.muted) {
       this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.04);
     }
+  }
+
+  public setCategoryVolume(category: AudioCategory, v: number): void {
+    const clamped = clampVolume(v, DEFAULT_AUDIO_VOLUMES[category]);
+    this.categoryVolumes[category] = clamped;
+    const pair = this.categoryBuses[category];
+    if (pair && this.ctx) {
+      const now = this.ctx.currentTime;
+      pair.dry.gain.setTargetAtTime(clamped, now, 0.04);
+      pair.wet.gain.setTargetAtTime(clamped, now, 0.04);
+    }
+  }
+
+  public setCategoryVolumes(volumes: Partial<AudioVolumes>): void {
+    const normalized = normalizeAudioVolumes(volumes);
+    for (const cat of AUDIO_CATEGORY_ORDER) {
+      this.setCategoryVolume(cat, normalized[cat]);
+    }
+  }
+
+  public getCategoryVolumes(): AudioVolumes {
+    return { ...this.categoryVolumes };
+  }
+
+  private isCategoryAudible(category: AudioCategory): boolean {
+    return !this.muted && this.masterVolume > 0.001 && this.categoryVolumes[category] > 0.001;
   }
 
   public updateListener(pos: THREE.Vector3, yaw: number): void {
@@ -313,27 +390,34 @@ export class ProceduralAudioEngine {
       return { filter, gain, panner };
     };
 
-    const windLow = makeLoop(this.brownNoiseBuffer, 'bandpass', 200, 1.1, 0.02, this.dryBus, 0.0);
+    const weatherDry = this.categoryBuses.weather?.dry ?? this.dryBus;
+    const ambienceDry = this.categoryBuses.ambience?.dry ?? this.dryBus;
+    const ambienceWet = this.categoryBuses.ambience?.wet ?? this.reverbNode;
+    const animalsDry = this.categoryBuses.animals?.dry ?? this.dryBus;
+    const musicDry = this.categoryBuses.music?.dry ?? this.dryBus;
+    const musicWet = this.categoryBuses.music?.wet ?? this.reverbNode;
+
+    const windLow = makeLoop(this.brownNoiseBuffer, 'bandpass', 200, 1.1, 0.02, weatherDry, 0.0);
     this.windLowFilter = windLow.filter;
     this.windLowGain = windLow.gain;
 
-    const windWhistle = makeLoop(this.pinkNoiseBuffer, 'bandpass', 640, 3.8, 0.0, this.dryBus, 0.37);
+    const windWhistle = makeLoop(this.pinkNoiseBuffer, 'bandpass', 640, 3.8, 0.0, weatherDry, 0.37);
     this.windWhistleFilter = windWhistle.filter;
     this.windWhistleGain = windWhistle.gain;
 
-    const rainBody = makeLoop(this.pinkNoiseBuffer, 'lowpass', 820, 0.7, 0.0, this.dryBus, 0.71);
+    const rainBody = makeLoop(this.pinkNoiseBuffer, 'lowpass', 820, 0.7, 0.0, weatherDry, 0.71);
     this.rainBodyFilter = rainBody.filter;
     this.rainBodyGain = rainBody.gain;
 
-    const rainPatter = makeLoop(this.noiseBuffer, 'bandpass', 2600, 0.9, 0.0, this.dryBus, 0.19);
+    const rainPatter = makeLoop(this.noiseBuffer, 'bandpass', 2600, 0.9, 0.0, weatherDry, 0.19);
     this.rainPatterFilter = rainPatter.filter;
     this.rainPatterGain = rainPatter.gain;
 
-    const waterSub = makeLoop(this.brownNoiseBuffer, 'lowpass', 150, 0.9, 0.0, this.dryBus, 0.93);
+    const waterSub = makeLoop(this.brownNoiseBuffer, 'lowpass', 150, 0.9, 0.0, ambienceDry, 0.93);
     this.waterSubFilter = waterSub.filter;
     this.waterSubGain = waterSub.gain;
 
-    const waterFlow = makeLoop(this.pinkNoiseBuffer, 'bandpass', 320, 1.35, 0.0, this.dryBus, 1.29);
+    const waterFlow = makeLoop(this.pinkNoiseBuffer, 'bandpass', 320, 1.35, 0.0, ambienceDry, 1.29);
     this.waterFlowFilter = waterFlow.filter;
     this.waterFlowGain = waterFlow.gain;
 
@@ -347,13 +431,25 @@ export class ProceduralAudioEngine {
     this.biomeBus.gain.value = 0.0;
 
     this.biomeLowpass.connect(this.biomeBus);
-    this.biomeBus.connect(this.dryBus);
-    if (this.reverbNode) {
+    this.biomeBus.connect(ambienceDry);
+    if (ambienceWet) {
       const biomeReverb = this.ctx.createGain();
       biomeReverb.gain.value = 0.14;
       this.biomeBus.connect(biomeReverb);
-      biomeReverb.connect(this.reverbNode);
+      biomeReverb.connect(ambienceWet);
     }
+
+    // Ambient Wildlife Sub-Bus (birds, woodpeckers, gulls, crickets, owls, frogs -> animals volume)
+    this.wildlifeLowpass = this.ctx.createBiquadFilter();
+    this.wildlifeLowpass.type = 'lowpass';
+    this.wildlifeLowpass.frequency.value = 16000;
+    this.wildlifeLowpass.Q.value = 0.7;
+
+    this.wildlifeBus = this.ctx.createGain();
+    this.wildlifeBus.gain.value = 0.0;
+
+    this.wildlifeLowpass.connect(this.wildlifeBus);
+    this.wildlifeBus.connect(animalsDry);
 
     // 1. Ocean Surf: 3-layer wave engine (deep swell, breaking wash, shore foam fizz)
     const oceanSwell = makeLoop(this.brownNoiseBuffer, 'lowpass', 180, 0.85, 0.0, this.biomeLowpass, 0.43, true);
@@ -398,6 +494,24 @@ export class ProceduralAudioEngine {
     const desertSand = makeLoop(this.noiseBuffer, 'bandpass', 4400, 1.5, 0.0, this.biomeLowpass, 0.77);
     this.desertSandFilter = desertSand.filter;
     this.desertSandGain = desertSand.gain;
+
+    // Gentle Procedural Background Music Bus (felt piano + soft ambient pad into warm hall reverb)
+    this.musicFilter = this.ctx.createBiquadFilter();
+    this.musicFilter.type = 'lowpass';
+    this.musicFilter.frequency.value = 4400;
+    this.musicFilter.Q.value = 0.65;
+
+    this.musicBus = this.ctx.createGain();
+    this.musicBus.gain.value = 0.0;
+
+    this.musicFilter.connect(this.musicBus);
+    this.musicBus.connect(musicDry);
+    if (musicWet) {
+      const musicRev = this.ctx.createGain();
+      musicRev.gain.value = 0.52;
+      this.musicBus.connect(musicRev);
+      musicRev.connect(musicWet);
+    }
   }
 
   private getSpatialParams(pos?: THREE.Vector3, maxDist = 28): { gain: number; pan: number } {
@@ -415,8 +529,17 @@ export class ProceduralAudioEngine {
     return { gain: atten, pan };
   }
 
-  private routeSpatial(node: AudioNode, gainAmount: number, pan: number, reverbSend = 0.16): void {
+  private routeSpatial(
+    node: AudioNode,
+    gainAmount: number,
+    pan: number,
+    reverbSend = 0.16,
+    category: AudioCategory = 'player'
+  ): void {
     if (!this.ctx || !this.dryBus) return;
+    const bus = this.categoryBuses[category];
+    const dryTarget = bus?.dry ?? this.dryBus;
+    const wetTarget = bus?.wet ?? this.reverbNode;
     const g = this.ctx.createGain();
     g.gain.value = gainAmount;
     if (this.ctx.createStereoPanner) {
@@ -424,27 +547,27 @@ export class ProceduralAudioEngine {
       p.pan.value = pan;
       node.connect(g);
       g.connect(p);
-      p.connect(this.dryBus);
-      if (this.reverbNode && reverbSend > 0) {
+      p.connect(dryTarget);
+      if (wetTarget && reverbSend > 0) {
         const rg = this.ctx.createGain();
         rg.gain.value = reverbSend;
         p.connect(rg);
-        rg.connect(this.reverbNode);
+        rg.connect(wetTarget);
       }
     } else {
       node.connect(g);
-      g.connect(this.dryBus);
-      if (this.reverbNode && reverbSend > 0) {
+      g.connect(dryTarget);
+      if (wetTarget && reverbSend > 0) {
         const rg = this.ctx.createGain();
         rg.gain.value = reverbSend;
         g.connect(rg);
-        rg.connect(this.reverbNode);
+        rg.connect(wetTarget);
       }
     }
   }
 
   public playUIClick(variant = 0): void {
-    if (!this.ctx || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.dryBus || !this.isCategoryAudible('ui')) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
@@ -455,13 +578,13 @@ export class ProceduralAudioEngine {
     g.gain.setValueAtTime(0.13, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
     osc.connect(g);
-    g.connect(this.dryBus);
+    g.connect(this.categoryBuses.ui?.dry ?? this.dryBus);
     osc.start(now);
     osc.stop(now + 0.07);
   }
 
   public playCraftSuccess(): void {
-    if (!this.ctx || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.dryBus || !this.isCategoryAudible('ui')) return;
     const now = this.ctx.currentTime;
     const notes = [523.25, 659.25, 783.99];
     notes.forEach((freq, i) => {
@@ -474,14 +597,14 @@ export class ProceduralAudioEngine {
       g.gain.linearRampToValueAtTime(0.14, t + 0.012);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
       osc.connect(g);
-      this.routeSpatial(g, 1.0, 0, 0.25);
+      this.routeSpatial(g, 1.0, 0, 0.25, 'ui');
       osc.start(t);
       osc.stop(t + 0.21);
     });
   }
 
   public playSwing(weight = 1.0): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('player')) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.pinkNoiseBuffer;
@@ -501,13 +624,18 @@ export class ProceduralAudioEngine {
 
     src.connect(filter);
     filter.connect(g);
-    this.routeSpatial(g, 1.0, 0.15, 0.08);
+    this.routeSpatial(g, 1.0, 0.15, 0.08, 'player');
     src.start(now);
     src.stop(now + 0.16);
   }
 
-  public playWaterSplash(intensity = 0.7, pos?: THREE.Vector3, isExit = false): void {
-    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || !this.brownNoiseBuffer || this.muted) return;
+  public playWaterSplash(
+    intensity = 0.7,
+    pos?: THREE.Vector3,
+    isExit = false,
+    category: AudioCategory = 'player'
+  ): void {
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || !this.brownNoiseBuffer || !this.isCategoryAudible(category)) return;
     const sp = this.getSpatialParams(pos, 28);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -524,7 +652,7 @@ export class ProceduralAudioEngine {
     kg.gain.linearRampToValueAtTime((isExit ? 0.11 : 0.2) * amp, now + 0.015);
     kg.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     kerplunk.connect(kg);
-    this.routeSpatial(kg, 1.0, sp.pan, 0.2);
+    this.routeSpatial(kg, 1.0, sp.pan, 0.2, category);
     kerplunk.start(now);
     kerplunk.stop(now + 0.2);
 
@@ -542,7 +670,7 @@ export class ProceduralAudioEngine {
     sg.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
     splash.connect(sf);
     sf.connect(sg);
-    this.routeSpatial(sg, 1.0, sp.pan, 0.32);
+    this.routeSpatial(sg, 1.0, sp.pan, 0.32, category);
     splash.start(now);
     splash.stop(now + 0.4);
 
@@ -558,7 +686,7 @@ export class ProceduralAudioEngine {
     fg.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
     fizz.connect(ff);
     ff.connect(fg);
-    this.routeSpatial(fg, 1.0, sp.pan, 0.28);
+    this.routeSpatial(fg, 1.0, sp.pan, 0.28, category);
     fizz.start(now + 0.04);
     fizz.stop(now + 0.48);
 
@@ -576,14 +704,14 @@ export class ProceduralAudioEngine {
       dg.gain.linearRampToValueAtTime(0.075 * amp, t + 0.012);
       dg.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
       drop.connect(dg);
-      this.routeSpatial(dg, 1.0, THREE.MathUtils.clamp(sp.pan + (Math.random() - 0.5) * 0.45, -0.9, 0.9), 0.26);
+      this.routeSpatial(dg, 1.0, THREE.MathUtils.clamp(sp.pan + (Math.random() - 0.5) * 0.45, -0.9, 0.9), 0.26, category);
       drop.start(t);
       drop.stop(t + 0.095);
     }
   }
 
   public playSwimStroke(eyesUnderwater: boolean, speedRatio = 1.0): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.isCategoryAudible('player')) return;
     const now = this.ctx.currentTime;
     this.swimParity = 1 - this.swimParity;
     const pan = this.swimParity === 0 ? -0.32 : 0.32;
@@ -657,7 +785,7 @@ export class ProceduralAudioEngine {
   }
 
   public playUnderwaterBubble(): void {
-    if (!this.ctx || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.dryBus || !this.isCategoryAudible('player')) return;
     const now = this.ctx.currentTime;
     const pan = (Math.random() - 0.5) * 0.6;
     const osc = this.ctx.createOscillator();
@@ -670,13 +798,13 @@ export class ProceduralAudioEngine {
     g.gain.linearRampToValueAtTime(0.065, now + 0.012);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
     osc.connect(g);
-    this.routeSpatial(g, 1.0, pan, 0.15);
+    this.routeSpatial(g, 1.0, pan, 0.15, 'player');
     osc.start(now);
     osc.stop(now + 0.095);
   }
 
   public playDrownTick(): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('player')) return;
     const now = this.ctx.currentTime;
 
     // Low chest thump / pressure pulse
@@ -731,9 +859,9 @@ export class ProceduralAudioEngine {
   }
 
   public playBlockHit(matClass: MaterialClass, progress: number, pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || this.muted) return;
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || !this.isCategoryAudible('blocks')) return;
     if (matClass === 'water') {
-      this.playWaterSplash(progress >= 0.99 ? 0.7 : 0.45, pos);
+      this.playWaterSplash(progress >= 0.99 ? 0.7 : 0.45, pos, false, 'blocks');
       return;
     }
     const sp = this.getSpatialParams(pos, 26);
@@ -764,7 +892,7 @@ export class ProceduralAudioEngine {
     bodyGain.gain.setValueAtTime((isBreak ? 0.28 : 0.14) * sp.gain, now);
     bodyGain.gain.exponentialRampToValueAtTime(0.001, now + (isBreak ? 0.13 : 0.07));
     bodyOsc.connect(bodyGain);
-    this.routeSpatial(bodyGain, 1.0, sp.pan, isBreak ? 0.25 : 0.12);
+    this.routeSpatial(bodyGain, 1.0, sp.pan, isBreak ? 0.25 : 0.12, 'blocks');
     bodyOsc.start(now);
     bodyOsc.stop(now + 0.14);
 
@@ -798,7 +926,7 @@ export class ProceduralAudioEngine {
 
     src.connect(filter);
     filter.connect(g);
-    this.routeSpatial(g, 1.0, sp.pan, isBreak ? 0.26 : 0.12);
+    this.routeSpatial(g, 1.0, sp.pan, isBreak ? 0.26 : 0.12, 'blocks');
     src.start(now);
     src.stop(now + dur + 0.02);
 
@@ -813,7 +941,7 @@ export class ProceduralAudioEngine {
       pg.gain.setValueAtTime((isBreak ? 0.16 : 0.085) * sp.gain, now);
       pg.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
       ping.connect(pg);
-      this.routeSpatial(pg, 1.0, sp.pan, 0.22);
+      this.routeSpatial(pg, 1.0, sp.pan, 0.22, 'blocks');
       ping.start(now);
       ping.stop(now + 0.07);
     }
@@ -834,7 +962,7 @@ export class ProceduralAudioEngine {
         rg.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
         rSrc.connect(rf);
         rf.connect(rg);
-        this.routeSpatial(rg, 1.0, THREE.MathUtils.clamp(sp.pan + (idx === 0 ? -0.15 : 0.15), -0.9, 0.9), 0.28);
+        this.routeSpatial(rg, 1.0, THREE.MathUtils.clamp(sp.pan + (idx === 0 ? -0.15 : 0.15), -0.9, 0.9), 0.28, 'blocks');
         rSrc.start(t);
         rSrc.stop(t + 0.09);
       });
@@ -842,7 +970,7 @@ export class ProceduralAudioEngine {
   }
 
   public playFootstep(matClass: MaterialClass, wetness: number): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.dryBus || !this.isCategoryAudible('player')) return;
     if (matClass === 'water') {
       // Crisp ankle-deep wading slosh + alternating droplet scatter
       const now = this.ctx.currentTime;
@@ -947,7 +1075,7 @@ export class ProceduralAudioEngine {
   }
 
   public playEat(): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.dryBus || !this.isCategoryAudible('player')) return;
     const now = this.ctx.currentTime;
     for (let i = 0; i < 3; i++) {
       const t = now + i * 0.115;
@@ -962,14 +1090,14 @@ export class ProceduralAudioEngine {
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
       src.connect(f);
       f.connect(g);
-      this.routeSpatial(g, 1.0, 0, 0.06);
+      this.routeSpatial(g, 1.0, 0, 0.06, 'player');
       src.start(t);
       src.stop(t + 0.09);
     }
   }
 
-  public playDamage(pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+  public playDamage(pos?: THREE.Vector3, category: AudioCategory = 'player'): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible(category)) return;
     const sp = this.getSpatialParams(pos, 26);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -983,7 +1111,7 @@ export class ProceduralAudioEngine {
     g.gain.setValueAtTime(0.28 * sp.gain, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
     osc.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.18);
+    this.routeSpatial(g, 1, sp.pan, 0.18, category);
     osc.start(now);
     osc.stop(now + 0.2);
 
@@ -997,13 +1125,13 @@ export class ProceduralAudioEngine {
     ng.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
     nSrc.connect(nf);
     nf.connect(ng);
-    this.routeSpatial(ng, 1, sp.pan, 0.15);
+    this.routeSpatial(ng, 1, sp.pan, 0.15, category);
     nSrc.start(now);
     nSrc.stop(now + 0.09);
   }
 
   public playAnimalSound(species: AnimalSpecies, pos: THREE.Vector3, panic = false): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('animals')) return;
     const sp = this.getSpatialParams(pos, 32);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1066,7 +1194,7 @@ export class ProceduralAudioEngine {
     osc.connect(formant);
     sub.connect(formant);
     formant.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.22);
+    this.routeSpatial(g, 1, sp.pan, 0.22, 'animals');
     osc.start(now);
     sub.start(now);
     osc.stop(now + dur + 0.02);
@@ -1074,7 +1202,7 @@ export class ProceduralAudioEngine {
   }
 
   public playZombieGrowl(pos: THREE.Vector3): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('hostiles')) return;
     const sp = this.getSpatialParams(pos, 36);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1112,7 +1240,7 @@ export class ProceduralAudioEngine {
     osc.connect(filter);
     sub.connect(filter);
     filter.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.28);
+    this.routeSpatial(g, 1, sp.pan, 0.28, 'hostiles');
     osc.start(now);
     sub.start(now);
     lfo.start(now);
@@ -1133,13 +1261,13 @@ export class ProceduralAudioEngine {
     rg.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
     rasp.connect(rf);
     rf.connect(rg);
-    this.routeSpatial(rg, 1, sp.pan, 0.28);
+    this.routeSpatial(rg, 1, sp.pan, 0.28, 'hostiles');
     rasp.start(now);
     rasp.stop(now + 0.6);
   }
 
   public playSkeletonRattle(pos: THREE.Vector3): void {
-    if (!this.ctx || !this.noiseBuffer || this.muted) return;
+    if (!this.ctx || !this.noiseBuffer || !this.isCategoryAudible('hostiles')) return;
     const sp = this.getSpatialParams(pos, 34);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1159,7 +1287,7 @@ export class ProceduralAudioEngine {
       og.gain.linearRampToValueAtTime(0.15 * sp.gain * (1 - i * 0.14), t + 0.004);
       og.gain.exponentialRampToValueAtTime(0.001, t + 0.042);
       osc.connect(og);
-      this.routeSpatial(og, 1, sp.pan, 0.24);
+      this.routeSpatial(og, 1, sp.pan, 0.24, 'hostiles');
       osc.start(t);
       osc.stop(t + 0.048);
 
@@ -1175,14 +1303,14 @@ export class ProceduralAudioEngine {
       ng.gain.exponentialRampToValueAtTime(0.001, t + 0.028);
       src.connect(bf);
       bf.connect(ng);
-      this.routeSpatial(ng, 1, sp.pan, 0.22);
+      this.routeSpatial(ng, 1, sp.pan, 0.22, 'hostiles');
       src.start(t);
       src.stop(t + 0.035);
     }
   }
 
-  public playBowDraw(pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+  public playBowDraw(pos?: THREE.Vector3, category: AudioCategory = 'player'): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible(category)) return;
     const sp = this.getSpatialParams(pos, 22);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1201,13 +1329,13 @@ export class ProceduralAudioEngine {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
     src.connect(bf);
     bf.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.14);
+    this.routeSpatial(g, 1, sp.pan, 0.14, category);
     src.start(now);
     src.stop(now + 0.28);
   }
 
-  public playBowShoot(power = 1.0, pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || this.muted) return;
+  public playBowShoot(power = 1.0, pos?: THREE.Vector3, category: AudioCategory = 'player'): void {
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || !this.isCategoryAudible(category)) return;
     const sp = this.getSpatialParams(pos, 32);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1224,7 +1352,7 @@ export class ProceduralAudioEngine {
     tg.gain.linearRampToValueAtTime((0.18 + p * 0.12) * sp.gain, now + 0.008);
     tg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
     twang.connect(tg);
-    this.routeSpatial(tg, 1, sp.pan, 0.2);
+    this.routeSpatial(tg, 1, sp.pan, 0.2, category);
     twang.start(now);
     twang.stop(now + 0.18);
 
@@ -1243,13 +1371,13 @@ export class ProceduralAudioEngine {
     wg.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     whoosh.connect(wf);
     wf.connect(wg);
-    this.routeSpatial(wg, 1, sp.pan, 0.22);
+    this.routeSpatial(wg, 1, sp.pan, 0.22, category);
     whoosh.start(now);
     whoosh.stop(now + 0.2);
   }
 
-  public playArrowHit(hitEntity: boolean, pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || this.muted) return;
+  public playArrowHit(hitEntity: boolean, pos?: THREE.Vector3, category: AudioCategory = 'player'): void {
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || !this.isCategoryAudible(category)) return;
     const sp = this.getSpatialParams(pos, 32);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1264,7 +1392,7 @@ export class ProceduralAudioEngine {
       pg.gain.setValueAtTime(0.16 * sp.gain, now);
       pg.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
       ping.connect(pg);
-      this.routeSpatial(pg, 1, sp.pan, 0.16);
+      this.routeSpatial(pg, 1, sp.pan, 0.16, category);
       ping.start(now);
       ping.stop(now + 0.1);
     }
@@ -1278,7 +1406,7 @@ export class ProceduralAudioEngine {
     tg.gain.setValueAtTime(0.24 * sp.gain, now);
     tg.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
     thunk.connect(tg);
-    this.routeSpatial(tg, 1, sp.pan, 0.2);
+    this.routeSpatial(tg, 1, sp.pan, 0.2, category);
     thunk.start(now);
     thunk.stop(now + 0.11);
 
@@ -1293,13 +1421,13 @@ export class ProceduralAudioEngine {
     sg.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
     snap.connect(sf);
     sf.connect(sg);
-    this.routeSpatial(sg, 1, sp.pan, 0.18);
+    this.routeSpatial(sg, 1, sp.pan, 0.18, category);
     snap.start(now);
     snap.stop(now + 0.07);
   }
 
   public playThunder(distance: number, pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.brownNoiseBuffer || !this.noiseBuffer || this.muted) return;
+    if (!this.ctx || !this.brownNoiseBuffer || !this.noiseBuffer || !this.isCategoryAudible('weather')) return;
     const sp = pos
       ? this.getSpatialParams(pos, 200)
       : { gain: Math.max(0.25, 1 - distance / 200), pan: (Math.random() - 0.5) * 0.8 };
@@ -1320,7 +1448,7 @@ export class ProceduralAudioEngine {
       cg.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
       crack.connect(cf);
       cf.connect(cg);
-      this.routeSpatial(cg, 1, sp.pan, 0.45);
+      this.routeSpatial(cg, 1, sp.pan, 0.45, 'weather');
       crack.start(now);
       crack.stop(now + 0.35);
     }
@@ -1335,7 +1463,7 @@ export class ProceduralAudioEngine {
     bg.gain.linearRampToValueAtTime(peak * 0.65, now + 0.06);
     bg.gain.exponentialRampToValueAtTime(0.001, now + 1.25);
     boom.connect(bg);
-    this.routeSpatial(bg, 1, sp.pan, 0.35);
+    this.routeSpatial(bg, 1, sp.pan, 0.35, 'weather');
     boom.start(now);
     boom.stop(now + 1.3);
 
@@ -1358,13 +1486,13 @@ export class ProceduralAudioEngine {
 
     src.connect(filter);
     filter.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.55);
+    this.routeSpatial(g, 1, sp.pan, 0.55, 'weather');
     src.start(now);
     src.stop(now + dur + 0.05);
   }
 
   public playFireCrackle(pos: THREE.Vector3): void {
-    if (!this.ctx || !this.noiseBuffer || this.muted) return;
+    if (!this.ctx || !this.noiseBuffer || !this.isCategoryAudible('hostiles')) return;
     const sp = this.getSpatialParams(pos, 20);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1378,13 +1506,13 @@ export class ProceduralAudioEngine {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
     src.connect(f);
     f.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.14);
+    this.routeSpatial(g, 1, sp.pan, 0.14, 'hostiles');
     src.start(now);
     src.stop(now + 0.07);
   }
 
   public playToolBreak(): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.dryBus || !this.isCategoryAudible('player')) return;
     const now = this.ctx.currentTime;
 
     // Sharp snap + crunch + low thud
@@ -1400,7 +1528,7 @@ export class ProceduralAudioEngine {
     sg.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
     snap.connect(sf);
     sf.connect(sg);
-    this.routeSpatial(sg, 1.0, 0.15, 0.25);
+    this.routeSpatial(sg, 1.0, 0.15, 0.25, 'player');
     snap.start(now);
     snap.stop(now + 0.24);
 
@@ -1412,13 +1540,13 @@ export class ProceduralAudioEngine {
     tg.gain.setValueAtTime(0.28, now);
     tg.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     thud.connect(tg);
-    this.routeSpatial(tg, 1.0, 0.1, 0.18);
+    this.routeSpatial(tg, 1.0, 0.1, 0.18, 'player');
     thud.start(now);
     thud.stop(now + 0.2);
   }
 
   public playDolphinCall(pos?: THREE.Vector3): void {
-    if (!this.ctx || !this.dryBus || this.muted) return;
+    if (!this.ctx || !this.dryBus || !this.isCategoryAudible('animals')) return;
     const sp = this.getSpatialParams(pos, 38);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1440,7 +1568,7 @@ export class ProceduralAudioEngine {
       g.gain.linearRampToValueAtTime(0.11 * sp.gain, t + 0.025);
       g.gain.exponentialRampToValueAtTime(0.001, t + c.dur);
       osc.connect(g);
-      this.routeSpatial(g, 1.0, sp.pan, 0.28);
+      this.routeSpatial(g, 1.0, sp.pan, 0.28, 'animals');
       osc.start(t);
       osc.stop(t + c.dur + 0.02);
     }
@@ -1456,14 +1584,14 @@ export class ProceduralAudioEngine {
       cg.gain.setValueAtTime(0.045 * sp.gain, ct);
       cg.gain.exponentialRampToValueAtTime(0.001, ct + 0.015);
       click.connect(cg);
-      this.routeSpatial(cg, 1.0, sp.pan, 0.18);
+      this.routeSpatial(cg, 1.0, sp.pan, 0.18, 'animals');
       click.start(ct);
       click.stop(ct + 0.02);
     }
   }
 
   public playTurtleSound(pos: THREE.Vector3, kind: 'chirp' | 'dig' | 'hatch' = 'chirp'): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('animals')) return;
     const sp = this.getSpatialParams(pos, 26);
     if (sp.gain <= 0.01) return;
     const now = this.ctx.currentTime;
@@ -1483,7 +1611,7 @@ export class ProceduralAudioEngine {
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
       src.connect(bp);
       bp.connect(g);
-      this.routeSpatial(g, 1, sp.pan, 0.08);
+      this.routeSpatial(g, 1, sp.pan, 0.08, 'animals');
       src.start(now);
       src.stop(now + 0.18);
       return;
@@ -1501,7 +1629,7 @@ export class ProceduralAudioEngine {
       ng.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
       nSrc.connect(hp);
       hp.connect(ng);
-      this.routeSpatial(ng, 1, sp.pan, 0.12);
+      this.routeSpatial(ng, 1, sp.pan, 0.12, 'animals');
       nSrc.start(now);
       nSrc.stop(now + 0.05);
 
@@ -1514,7 +1642,7 @@ export class ProceduralAudioEngine {
       pg.gain.linearRampToValueAtTime(0.065 * sp.gain, now + 0.045);
       pg.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
       peep.connect(pg);
-      this.routeSpatial(pg, 1, sp.pan, 0.16);
+      this.routeSpatial(pg, 1, sp.pan, 0.16, 'animals');
       peep.start(now + 0.03);
       peep.stop(now + 0.15);
       return;
@@ -1530,7 +1658,7 @@ export class ProceduralAudioEngine {
     g.gain.linearRampToValueAtTime(0.06 * sp.gain, now + 0.03);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
     osc.connect(g);
-    this.routeSpatial(g, 1, sp.pan, 0.14);
+    this.routeSpatial(g, 1, sp.pan, 0.14, 'animals');
     osc.start(now);
     osc.stop(now + 0.21);
   }
@@ -1572,12 +1700,19 @@ export class ProceduralAudioEngine {
 
     if (!mix.active || this.muted) {
       this.biomeBus.gain.setTargetAtTime(0.0, now, 0.08);
+      if (this.wildlifeBus) {
+        this.wildlifeBus.gain.setTargetAtTime(0.0, now, 0.08);
+      }
       return;
     }
 
     const uw = mix.underwaterFactor > 0.5;
     this.biomeBus.gain.setTargetAtTime(uw ? 0.14 : 1.0, now, 0.16);
     this.biomeLowpass.frequency.setTargetAtTime(uw ? 235 : 16000, now, 0.16);
+    if (this.wildlifeBus && this.wildlifeLowpass) {
+      this.wildlifeBus.gain.setTargetAtTime(uw ? 0.14 : 1.0, now, 0.16);
+      this.wildlifeLowpass.frequency.setTargetAtTime(uw ? 235 : 16000, now, 0.16);
+    }
 
     // 1. Ocean Waves (Asymmetric breaking surf cycle)
     const wave = computeWaveEnvelope(now);
@@ -1624,8 +1759,8 @@ export class ProceduralAudioEngine {
     this.desertSandGain.gain.setTargetAtTime(mix.desertWind * 0.028 * Math.pow(desertGust, 1.6), now, 0.2);
     this.desertSandFilter.frequency.setTargetAtTime(3850 + 1350 * desertGust, now, 0.2);
 
-    // 6. Bio-Acoustic Procedural Wildlife Events (suppressed when underwater)
-    if (uw) return;
+    // 6. Bio-Acoustic Procedural Wildlife Events (suppressed when underwater or animals muted)
+    if (uw || !this.isCategoryAudible('animals')) return;
 
     // Songbirds (Forests & Plains by Dawn/Day)
     if (mix.birdActivity > 0.05) {
@@ -1699,7 +1834,9 @@ export class ProceduralAudioEngine {
   }
 
   private routeBiomeSpatial(node: AudioNode, gainAmount: number, pan: number, reverbSend = 0.3): void {
-    if (!this.ctx || !this.biomeLowpass) return;
+    const dryTarget = this.wildlifeLowpass ?? this.biomeLowpass;
+    if (!this.ctx || !dryTarget) return;
+    const wetTarget = this.categoryBuses.animals?.wet ?? this.reverbNode;
     const g = this.ctx.createGain();
     g.gain.value = gainAmount;
     if (this.ctx.createStereoPanner) {
@@ -1707,21 +1844,21 @@ export class ProceduralAudioEngine {
       p.pan.value = THREE.MathUtils.clamp(pan, -0.92, 0.92);
       node.connect(g);
       g.connect(p);
-      p.connect(this.biomeLowpass);
-      if (this.reverbNode && reverbSend > 0) {
+      p.connect(dryTarget);
+      if (wetTarget && reverbSend > 0) {
         const rg = this.ctx.createGain();
         rg.gain.value = reverbSend;
         p.connect(rg);
-        rg.connect(this.reverbNode);
+        rg.connect(wetTarget);
       }
     } else {
       node.connect(g);
-      g.connect(this.biomeLowpass);
-      if (this.reverbNode && reverbSend > 0) {
+      g.connect(dryTarget);
+      if (wetTarget && reverbSend > 0) {
         const rg = this.ctx.createGain();
         rg.gain.value = reverbSend;
         g.connect(rg);
-        rg.connect(this.reverbNode);
+        rg.connect(wetTarget);
       }
     }
   }
@@ -1732,7 +1869,7 @@ export class ProceduralAudioEngine {
    * 2 = Blackbird gliding warble, 3 = Wren cascading trill.
    */
   public playBirdChirp(pan = 0, distAtten = 0.75, speciesVariant = 0): void {
-    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    if (!this.ctx || !this.biomeLowpass || !this.isCategoryAudible('animals')) return;
     const now = this.ctx.currentTime;
     const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.085;
     const pitchScale = 0.92 + Math.random() * 0.16;
@@ -1829,7 +1966,7 @@ export class ProceduralAudioEngine {
   }
 
   public playWoodpeckerTap(pan = 0, distAtten = 0.65): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || !this.biomeLowpass || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.biomeLowpass || !this.isCategoryAudible('animals')) return;
     const now = this.ctx.currentTime;
     const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.095;
     const taps = 6 + Math.floor(Math.random() * 4);
@@ -1872,7 +2009,7 @@ export class ProceduralAudioEngine {
   }
 
   public playSeagullCall(pan = 0, distAtten = 0.65): void {
-    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    if (!this.ctx || !this.biomeLowpass || !this.isCategoryAudible('animals')) return;
     const now = this.ctx.currentTime;
     const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.085;
     const pitchJitter = 0.92 + Math.random() * 0.16;
@@ -1920,7 +2057,7 @@ export class ProceduralAudioEngine {
   }
 
   public playSpatialBirdCall(species: BirdSpecies, pos: THREE.Vector3, variant = 0): void {
-    if (!this.ctx || !this.biomeLowpass || this.muted || this.ctx.state !== 'running') return;
+    if (!this.ctx || !this.biomeLowpass || !this.isCategoryAudible('animals') || this.ctx.state !== 'running') return;
     const sp = this.getSpatialParams(pos, 58);
     if (sp.gain <= 0.04) return;
     if (species === 'seagull') {
@@ -1964,7 +2101,7 @@ export class ProceduralAudioEngine {
   }
 
   public playBirdWingFlap(pos: THREE.Vector3, isLarge = false): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || this.muted || this.ctx.state !== 'running') return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('animals') || this.ctx.state !== 'running') return;
     const maxDist = isLarge ? 26 : 18;
     const sp = this.getSpatialParams(pos, maxDist);
     if (sp.gain <= 0.05) return;
@@ -1994,7 +2131,7 @@ export class ProceduralAudioEngine {
 
       src.connect(bp);
       bp.connect(g);
-      this.routeSpatial(g, 1.0, sp.pan, 0.2);
+      this.routeSpatial(g, 1.0, sp.pan, 0.2, 'animals');
       src.start(t, (Math.random() * 1.8) % Math.max(0.2, this.pinkNoiseBuffer.duration - 0.3));
       src.stop(t + dur + 0.02);
     }
@@ -2005,7 +2142,7 @@ export class ProceduralAudioEngine {
    * around 4.2-4.8 kHz with subtle harmonic warmth and zero clicks.
    */
   public playCricketChirp(pan = 0, distAtten = 0.65, carrierHz = 4380): void {
-    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    if (!this.ctx || !this.biomeLowpass || !this.isCategoryAudible('animals')) return;
     const now = this.ctx.currentTime;
     const amp = THREE.MathUtils.clamp(distAtten, 0.08, 1.0) * 0.036;
 
@@ -2055,7 +2192,7 @@ export class ProceduralAudioEngine {
   }
 
   public playOwlHoot(pan = 0, distAtten = 0.65): void {
-    if (!this.ctx || !this.pinkNoiseBuffer || !this.biomeLowpass || this.muted) return;
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.biomeLowpass || !this.isCategoryAudible('animals')) return;
     const now = this.ctx.currentTime;
     const amp = THREE.MathUtils.clamp(distAtten, 0.15, 1.0) * 0.08;
     const baseFreq = 355 + Math.random() * 45;
@@ -2102,7 +2239,7 @@ export class ProceduralAudioEngine {
   }
 
   public playFrogCroak(pan = 0, distAtten = 0.6): void {
-    if (!this.ctx || !this.biomeLowpass || this.muted) return;
+    if (!this.ctx || !this.biomeLowpass || !this.isCategoryAudible('animals')) return;
     const now = this.ctx.currentTime;
     const amp = THREE.MathUtils.clamp(distAtten, 0.12, 1.0) * 0.068;
     const count = 2 + (Math.random() < 0.45 ? 1 : 0);
@@ -2136,6 +2273,150 @@ export class ProceduralAudioEngine {
       osc.start(t);
       osc.stop(t + 0.19);
     }
+  }
+
+  /**
+   * Drives calm, occasional ambient/felt-piano musical phrases complementing the biome soundscape.
+   */
+  public updateBackgroundMusic(dt: number, env: MusicEnvironmentInput): void {
+    if (!this.ctx || !this.musicBus || !this.musicFilter) return;
+    const now = this.ctx.currentTime;
+    const active = env.active && this.isCategoryAudible('music') && this.ctx.state === 'running';
+    const targetGain = active ? (env.eyesUnderwater ? 0.14 : 0.28) : 0.0;
+    this.musicBus.gain.setTargetAtTime(targetGain, now, active ? 0.85 : 0.32);
+    this.musicFilter.frequency.setTargetAtTime(env.eyesUnderwater ? 760 : 4400, now, 0.35);
+
+    if (!active) return;
+
+    const step = stepMusicScheduler(this.musicScheduler, dt, env);
+    this.musicScheduler = step.state;
+    if (step.triggeredPhrase) {
+      this.scheduleMusicPhrase(step.triggeredPhrase);
+    }
+  }
+
+  private scheduleMusicPhrase(phrase: MusicPhrase): void {
+    if (!this.ctx || !this.musicFilter) return;
+    const baseTime = this.ctx.currentTime + 0.05;
+    for (const ev of phrase.events) {
+      if (ev.voice === 'piano') {
+        this.scheduleFeltPianoNote(baseTime + ev.delaySec, ev);
+      } else {
+        this.scheduleAmbientPadNote(baseTime + ev.delaySec, ev);
+      }
+    }
+  }
+
+  private scheduleFeltPianoNote(startTime: number, ev: MusicNoteEvent): void {
+    if (!this.ctx || !this.musicFilter) return;
+    const freq = midiToHz(ev.midi);
+    const dur = Math.max(0.6, ev.durationSec);
+    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.16;
+
+    // Warm felt piano: fundamental sine + gentle 2nd harmonic + delicate 3rd triangle overtone
+    const osc1 = this.ctx.createOscillator();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(freq, startTime);
+
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(freq * 2.0, startTime);
+    const g2 = this.ctx.createGain();
+    g2.gain.value = 0.24;
+
+    const osc3 = this.ctx.createOscillator();
+    osc3.type = 'triangle';
+    osc3.frequency.setValueAtTime(freq * 3.0, startTime);
+    const g3 = this.ctx.createGain();
+    g3.gain.value = 0.065;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.min(5200, freq * 5.2), startTime);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(260, freq * 1.45), startTime + dur * 0.85);
+    lp.Q.value = 0.7;
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, startTime);
+    // Soft felt hammer onset (~16ms), smooth acoustic string decay
+    env.gain.linearRampToValueAtTime(peak, startTime + 0.016);
+    env.gain.exponentialRampToValueAtTime(peak * 0.34, startTime + dur * 0.32);
+    env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+    osc1.connect(lp);
+    osc2.connect(g2);
+    g2.connect(lp);
+    osc3.connect(g3);
+    g3.connect(lp);
+    lp.connect(env);
+
+    if (typeof this.ctx.createStereoPanner === 'function') {
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = THREE.MathUtils.clamp(ev.pan, -0.7, 0.7);
+      env.connect(panner);
+      panner.connect(this.musicFilter);
+    } else {
+      env.connect(this.musicFilter);
+    }
+
+    osc1.start(startTime);
+    osc2.start(startTime);
+    osc3.start(startTime);
+    const stopAt = startTime + dur + 0.08;
+    osc1.stop(stopAt);
+    osc2.stop(stopAt);
+    osc3.stop(stopAt);
+  }
+
+  private scheduleAmbientPadNote(startTime: number, ev: MusicNoteEvent): void {
+    if (!this.ctx || !this.musicFilter) return;
+    const freq = midiToHz(ev.midi);
+    const dur = Math.max(2.0, ev.durationSec);
+    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.075;
+
+    // Lush slow-breathing detuned pair for warm ambient bed
+    const oscA = this.ctx.createOscillator();
+    oscA.type = 'sine';
+    oscA.frequency.setValueAtTime(freq * 0.9975, startTime);
+
+    const oscB = this.ctx.createOscillator();
+    oscB.type = 'triangle';
+    oscB.frequency.setValueAtTime(freq * 1.0025, startTime);
+    const gB = this.ctx.createGain();
+    gB.gain.value = 0.35;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.max(240, freq * 2.2), startTime);
+    lp.Q.value = 0.6;
+
+    const env = this.ctx.createGain();
+    const attack = Math.min(2.2, dur * 0.35);
+    const holdEnd = Math.max(attack + 0.2, dur * 0.65);
+    env.gain.setValueAtTime(0.0001, startTime);
+    env.gain.linearRampToValueAtTime(peak, startTime + attack);
+    env.gain.setValueAtTime(peak * 0.88, startTime + holdEnd);
+    env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+    oscA.connect(lp);
+    oscB.connect(gB);
+    gB.connect(lp);
+    lp.connect(env);
+
+    if (typeof this.ctx.createStereoPanner === 'function') {
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = THREE.MathUtils.clamp(ev.pan, -0.6, 0.6);
+      env.connect(panner);
+      panner.connect(this.musicFilter);
+    } else {
+      env.connect(this.musicFilter);
+    }
+
+    oscA.start(startTime);
+    oscB.start(startTime);
+    const stopAt = startTime + dur + 0.1;
+    oscA.stop(stopAt);
+    oscB.stop(stopAt);
   }
 
   public dispose(): void {

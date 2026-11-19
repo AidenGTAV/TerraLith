@@ -9,21 +9,17 @@ import {
   BLOCKS,
   CHUNK_HEIGHT,
   CHUNK_SIZE,
-  TILE_INDEX,
   WATER_LEVEL,
   isLandPlant,
   isWaterLoggedPlant,
   type BlockId,
 } from './constants';
-import { clamp, getBiomeBlend, getOceanBlend, getTerrainHeight, hash2D, hash3D, smoothstep } from './noise';
+import { getBiomeBlend, getTerrainHeight } from './noise';
 import {
-  CACTUS_INSET,
   SNOW_MAX_LAYERS,
   SNOW_NATURAL_MAX_LAYERS,
-  SUNKEN_RUIN_REGION_SIZE,
+  SNOW_SWEEP_ORDER,
   canSnowAccumulateOn,
-  getBuriedTreasureSiteForRuin,
-  getRuinSiteForRegion,
   getSnowLayerHeight,
   isCactusSupportedOn,
   isLandPlantSupportedOn,
@@ -34,40 +30,44 @@ import {
   stepSnowLayerMelt,
 } from './rules';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
+import {
+  FACE_DIRS,
+  NEIGHBOR_MASK_E,
+  NEIGHBOR_MASK_N,
+  NEIGHBOR_MASK_S,
+  NEIGHBOR_MASK_W,
+  PADDED_SIZE,
+  buildChunkMeshBuffers,
+  generateChunkBlocks,
+  paddedBlockIndex,
+  paddedSkyIndex,
+  pickMeadowFlower,
+  type AtlasLayout,
+  type ChunkMeshInput,
+  type ChunkMeshResult,
+  type GeneratedChestInfo,
+  type SolidMeshBuffers,
+  type WaterMeshBuffers,
+} from './chunkCore';
+import type { ChunkWorkerPoolLike } from './chunkWorkerClient';
+import {
+  MAX_BLOCK_LIGHT,
+  seedChunkBlockLight,
+  updateBlockLightAt,
+  type BlockLightAccessor,
+} from './lighting';
+import {
+  WATER_LEVEL_SOURCE,
+  WATER_TICK_INTERVAL_SEC,
+  isWaterLikeBlock,
+  stepWaterCell,
+  type WaterWorldAccessor,
+} from './water';
 
 export { isWaterLoggedPlant } from './constants';
+export { pickMeadowFlower } from './chunkCore';
 
 const _losDir = new THREE.Vector3();
-const _cornerAOs = [1, 1, 1, 1];
-const WATER_SURFACE_Y = 0.88;
-
-const PLAINS_FLOWERS: BlockId[] = [
-  BLOCK_IDS.DANDELION,
-  BLOCK_IDS.DAISY,
-  BLOCK_IDS.CORNFLOWER,
-  BLOCK_IDS.ROSE,
-  BLOCK_IDS.TULIP_ORANGE,
-  BLOCK_IDS.BLUEBELL,
-  BLOCK_IDS.LAVENDER,
-];
-
-const BORDER_FLOWERS: BlockId[] = [
-  BLOCK_IDS.LAVENDER,
-  BLOCK_IDS.TULIP_ORANGE,
-  BLOCK_IDS.DANDELION,
-  BLOCK_IDS.CORNFLOWER,
-  BLOCK_IDS.ROSE,
-];
-
-export function pickMeadowFlower(wx: number, wz: number, biome: number, seed: number): BlockId {
-  const pool = biome >= 0.24 ? BORDER_FLOWERS : PLAINS_FLOWERS;
-  const patchRoll = hash2D(wx >> 3, wz >> 3, seed + 1933);
-  const localMix = hash2D(wx, wz, seed + 1951);
-  // 76% dominant species per ~8x8 meadow patch, 24% companion wildflower variety
-  const pickRoll = localMix < 0.76 ? patchRoll : hash2D(wx, wz, seed + 1979);
-  const idx = Math.min(pool.length - 1, Math.floor(pickRoll * pool.length));
-  return pool[idx];
-}
 
 export interface Chunk {
   cx: number;
@@ -75,12 +75,16 @@ export interface Chunk {
   key: string;
   blocks: Uint8Array;
   skyTop: Uint8Array; // Highest opaque block Y per (x,z) column
+  blockLight: Uint8Array; // Per-voxel flood-filled block light (0..15)
   opaqueMesh: THREE.Mesh | null;
   cutoutMesh: THREE.Mesh | null;
   waterMesh: THREE.Mesh | null;
   dirty: boolean;
+  priorityMesh?: boolean;
+  hasBlockLight?: boolean;
   generated: boolean;
   version: number;
+  lastMeshedVersion?: number;
 }
 
 export interface RaycastHit {
@@ -102,6 +106,13 @@ export interface LandedBlockEvent {
   impactSpeed: number;
 }
 
+export interface PoppedBlockEvent {
+  wx: number;
+  wy: number;
+  wz: number;
+  blockId: BlockId;
+}
+
 interface FallingBlockEntity {
   x: number; // block grid x
   y: number; // continuous bottom Y
@@ -112,127 +123,7 @@ interface FallingBlockEntity {
   mesh: THREE.Mesh;
 }
 
-const FACE_DIRS: Array<{
-  dir: [number, number, number];
-  corners: [number, number, number][];
-  uvs: [number, number][];
-  faceKind: 'top' | 'bottom' | 'side';
-  cardinal?: 'N' | 'S' | 'E' | 'W';
-  shade: number;
-}> = [
-  // +Y Top
-  {
-    dir: [0, 1, 0],
-    corners: [
-      [0, 1, 1],
-      [1, 1, 1],
-      [1, 1, 0],
-      [0, 1, 0],
-    ],
-    uvs: [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ],
-    faceKind: 'top',
-    shade: 1.0,
-  },
-  // -Y Bottom
-  {
-    dir: [0, -1, 0],
-    corners: [
-      [0, 0, 0],
-      [1, 0, 0],
-      [1, 0, 1],
-      [0, 0, 1],
-    ],
-    uvs: [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [0, 1],
-    ],
-    faceKind: 'bottom',
-    shade: 0.56,
-  },
-  // +X East
-  {
-    dir: [1, 0, 0],
-    corners: [
-      [1, 0, 1],
-      [1, 0, 0],
-      [1, 1, 0],
-      [1, 1, 1],
-    ],
-    uvs: [
-      [0, 1],
-      [1, 1],
-      [1, 0],
-      [0, 0],
-    ],
-    faceKind: 'side',
-    cardinal: 'E',
-    shade: 0.84,
-  },
-  // -X West
-  {
-    dir: [-1, 0, 0],
-    corners: [
-      [0, 0, 0],
-      [0, 0, 1],
-      [0, 1, 1],
-      [0, 1, 0],
-    ],
-    uvs: [
-      [0, 1],
-      [1, 1],
-      [1, 0],
-      [0, 0],
-    ],
-    faceKind: 'side',
-    cardinal: 'W',
-    shade: 0.84,
-  },
-  // +Z South
-  {
-    dir: [0, 0, 1],
-    corners: [
-      [0, 0, 1],
-      [1, 0, 1],
-      [1, 1, 1],
-      [0, 1, 1],
-    ],
-    uvs: [
-      [0, 1],
-      [1, 1],
-      [1, 0],
-      [0, 0],
-    ],
-    faceKind: 'side',
-    cardinal: 'S',
-    shade: 0.74,
-  },
-  // -Z North
-  {
-    dir: [0, 0, -1],
-    corners: [
-      [1, 0, 0],
-      [0, 0, 0],
-      [0, 1, 0],
-      [1, 1, 0],
-    ],
-    uvs: [
-      [0, 1],
-      [1, 1],
-      [1, 0],
-      [0, 0],
-    ],
-    faceKind: 'side',
-    cardinal: 'N',
-    shade: 0.74,
-  },
-];
+// Face definitions live in ./chunkCore (shared with WebWorker)
 
 export function chunkKey(cx: number, cz: number): string {
   return `${cx},${cz}`;
@@ -249,8 +140,9 @@ export class VoxelWorld {
   public grazedAt = new Map<string, number>(); // "wx,wy,wz" -> simTime when grazed
   public playerPlacedBlocks = new Set<string>(); // tracks player-built blocks for Zombie siege/path logic
   public blockMeta = new Map<string, { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
-  public torchPositions = new Set<string>(); // "wx,wy,wz" of active placed torches for dynamic lighting
+  public torchPositions = new Set<string>(); // "wx,wy,wz" of active placed torches for ember particles
   public snowLayers = new Map<string, number>(); // "wx,wy,wz" -> 1..8 layers
+  public waterLevels = new Map<string, number>(); // "wx,wy,wz" -> 1..8 (absent = source level 0)
   public generatedChests = new Map<string, { kind: 'ruin' | 'buried'; ruinX?: number; ruinZ?: number }>();
   public newlyGeneratedChests: Array<{
     key: string;
@@ -267,26 +159,116 @@ export class VoxelWorld {
   private waterMat: THREE.Material;
   private genQueue: Array<{ cx: number; cz: number }> = [];
   private queuedSet = new Set<string>();
+  private workerPool: ChunkWorkerPoolLike | null = null;
+  private workerPendingGen = new Set<string>();
+  private workerPendingMesh = new Map<string, number>();
+  private lastStreamCenterCx = 0;
+  private lastStreamCenterCz = 0;
+  private lastStreamRenderDist = 6;
   private fallingQueue: Array<[number, number, number]> = [];
   private fallingQueueSet = new Set<string>();
   private fallingBlocks: FallingBlockEntity[] = [];
   private fallingGeos = new Map<BlockId, THREE.BufferGeometry>();
   private landedEvents: LandedBlockEvent[] = [];
+  private poppedBlocks: PoppedBlockEvent[] = [];
+  private waterQueue: Array<[number, number, number]> = [];
+  private waterQueueSet = new Set<string>();
+  private waterTickAccum = 0;
+  private lightPriorityEdit = false;
+  private coveredPlants = new Map<string, BlockId>(); // "wx,wy,wz" -> flower/tall grass buried under snow
+  private snowSweepCursor = 0;
+  private snowSweepTargetLayer = 1;
+  private meltSweepCursor = 0;
+  public activeSnowBlanketLayers = 0;
   private simTime = 0;
   private randomTickAccum = 0;
+  private readonly lightAccessor: BlockLightAccessor;
+  private readonly waterAccessor: WaterWorldAccessor;
 
   constructor(
     seed: number,
     atlas: PBRAtlasSet,
     opaqueMat: THREE.Material,
     cutoutMat: THREE.Material,
-    waterMat: THREE.Material
+    waterMat: THREE.Material,
+    workerPool?: ChunkWorkerPoolLike | null
   ) {
     this.seed = seed;
     this.atlas = atlas;
     this.opaqueMat = opaqueMat;
     this.cutoutMat = cutoutMat;
     this.waterMat = waterMat;
+
+    this.lightAccessor = {
+      getBlock: (wx, wy, wz) => this.getBlock(wx, wy, wz),
+      getBlockLight: (wx, wy, wz) => this.getBlockLight(wx, wy, wz),
+      setBlockLight: (wx, wy, wz, level) => this.setBlockLight(wx, wy, wz, level),
+      isLitFurnace: (wx, wy, wz) => Boolean(this.blockMeta.get(`${wx},${wy},${wz}`)?.lit),
+      isLoaded: (wx, wz) => {
+        const c = this.chunks.get(chunkKey(Math.floor(wx / CHUNK_SIZE), Math.floor(wz / CHUNK_SIZE)));
+        return Boolean(c && c.generated);
+      },
+    };
+
+    this.waterAccessor = {
+      getBlock: (wx, wy, wz) => this.getBlock(wx, wy, wz),
+      getWaterLevel: (wx, wy, wz) => this.getWaterLevel(wx, wy, wz),
+      setWaterBlock: (wx, wy, wz, level) => {
+        const bx = Math.floor(wx);
+        const by = Math.floor(wy);
+        const bz = Math.floor(wz);
+        const posKey = `${bx},${by},${bz}`;
+        const prev = this.getBlock(bx, by, bz);
+        if (isWaterLoggedPlant(prev)) return;
+        if (prev === BLOCK_IDS.TORCH) {
+          this.poppedBlocks.push({ wx: bx, wy: by, wz: bz, blockId: BLOCK_IDS.TORCH });
+        }
+        if (level <= WATER_LEVEL_SOURCE) {
+          this.waterLevels.delete(posKey);
+        } else {
+          this.waterLevels.set(posKey, level);
+        }
+        if (prev !== BLOCK_IDS.WATER) {
+          this.setBlock(bx, by, bz, BLOCK_IDS.WATER, true, false);
+        } else {
+          this.markDirtyWithNeighbors(bx, bz, false);
+          this.worldVersion++;
+        }
+      },
+      clearWaterBlock: (wx, wy, wz) => {
+        const bx = Math.floor(wx);
+        const by = Math.floor(wy);
+        const bz = Math.floor(wz);
+        this.waterLevels.delete(`${bx},${by},${bz}`);
+        if (this.getBlock(bx, by, bz) === BLOCK_IDS.WATER) {
+          this.setBlock(bx, by, bz, BLOCK_IDS.AIR, true, false);
+        }
+      },
+      isSolidSupport: (wx, wy, wz) => this.isSolid(wx, wy, wz),
+      isLoaded: (wx, wz) => {
+        const c = this.chunks.get(chunkKey(Math.floor(wx / CHUNK_SIZE), Math.floor(wz / CHUNK_SIZE)));
+        return Boolean(c && c.generated);
+      },
+    };
+
+    if (workerPool) {
+      this.attachWorkerPool(workerPool);
+    }
+  }
+
+  public attachWorkerPool(pool: ChunkWorkerPoolLike | null): void {
+    this.workerPool = pool;
+    this.workerPendingGen.clear();
+    this.workerPendingMesh.clear();
+    if (!pool) return;
+    pool.setCallbacks({
+      onGenerated: (msg) => this.handleWorkerGenerated(msg),
+      onMeshed: (msg) => this.handleWorkerMeshed(msg),
+    });
+  }
+
+  public get isWorkerEnabled(): boolean {
+    return Boolean(this.workerPool?.isActive);
   }
 
   public setMaterials(
@@ -364,6 +346,183 @@ export class VoxelWorld {
       out.push([posKey, facing]);
     }
     return out;
+  }
+
+  public loadWaterLevels(entries?: Array<[string, number]>): void {
+    this.waterLevels.clear();
+    if (!entries) return;
+    for (const [posKey, level] of entries) {
+      const clamped = Math.max(1, Math.min(8, Math.round(level)));
+      this.waterLevels.set(posKey, clamped);
+    }
+  }
+
+  public exportWaterLevels(): Array<[string, number]> {
+    return Array.from(this.waterLevels.entries());
+  }
+
+  public getWaterLevel(wx: number, wy: number, wz: number): number {
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const bid = this.getBlock(bx, by, bz);
+    if (bid !== BLOCK_IDS.WATER && !isWaterLoggedPlant(bid)) return -1;
+    return this.waterLevels.get(`${bx},${by},${bz}`) ?? WATER_LEVEL_SOURCE;
+  }
+
+  public getBlockLight(wx: number, wy: number, wz: number): number {
+    if (wy < 0 || wy >= CHUNK_HEIGHT) return 0;
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const cx = Math.floor(bx / CHUNK_SIZE);
+    const cz = Math.floor(bz / CHUNK_SIZE);
+    const chunk = this.chunks.get(chunkKey(cx, cz));
+    if (!chunk || !chunk.generated) return 0;
+    const lx = bx - cx * CHUNK_SIZE;
+    const lz = bz - cz * CHUNK_SIZE;
+    return chunk.blockLight[localIndex(lx, by, lz)];
+  }
+
+  public setBlockLight(wx: number, wy: number, wz: number, level: number): boolean {
+    if (wy < 0 || wy >= CHUNK_HEIGHT) return false;
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const cx = Math.floor(bx / CHUNK_SIZE);
+    const cz = Math.floor(bz / CHUNK_SIZE);
+    const chunk = this.chunks.get(chunkKey(cx, cz));
+    if (!chunk || !chunk.generated) return false;
+    const lx = bx - cx * CHUNK_SIZE;
+    const lz = bz - cz * CHUNK_SIZE;
+    const idx = localIndex(lx, by, lz);
+    const clamped = level <= 0 ? 0 : level >= MAX_BLOCK_LIGHT ? MAX_BLOCK_LIGHT : level;
+    if (chunk.blockLight[idx] === clamped) return false;
+    chunk.blockLight[idx] = clamped;
+    if (clamped > 0) chunk.hasBlockLight = true;
+    this.markDirtyWithNeighbors(bx, bz, this.lightPriorityEdit);
+    return true;
+  }
+
+  private markDirtyWithNeighbors(bx: number, bz: number, priority = false): void {
+    const cx = Math.floor(bx / CHUNK_SIZE);
+    const cz = Math.floor(bz / CHUNK_SIZE);
+    this.markDirty(cx, cz, priority);
+    const lx = bx - cx * CHUNK_SIZE;
+    const lz = bz - cz * CHUNK_SIZE;
+    if (lx === 0) this.markDirty(cx - 1, cz, priority);
+    if (lx === CHUNK_SIZE - 1) this.markDirty(cx + 1, cz, priority);
+    if (lz === 0) this.markDirty(cx, cz - 1, priority);
+    if (lz === CHUNK_SIZE - 1) this.markDirty(cx, cz + 1, priority);
+  }
+
+  public enqueueWaterCell(wx: number, wy: number, wz: number): void {
+    if (wy <= 0 || wy >= CHUNK_HEIGHT - 1) return;
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const k = `${bx},${by},${bz}`;
+    if (this.waterQueueSet.has(k)) return;
+    this.waterQueueSet.add(k);
+    this.waterQueue.push([bx, by, bz]);
+  }
+
+  public enqueueWaterAround(wx: number, wy: number, wz: number): void {
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const coords: Array<[number, number, number]> = [
+      [bx, by, bz],
+      [bx + 1, by, bz],
+      [bx - 1, by, bz],
+      [bx, by, bz + 1],
+      [bx, by, bz - 1],
+      [bx, by + 1, bz],
+      [bx, by - 1, bz],
+    ];
+    for (const [cx, cy, cz] of coords) {
+      if (cy <= 0 || cy >= CHUNK_HEIGHT - 1) continue;
+      if (isWaterLikeBlock(this.getBlock(cx, cy, cz))) {
+        this.enqueueWaterCell(cx, cy, cz);
+      }
+    }
+  }
+
+  public placeWaterSource(wx: number, wy: number, wz: number, byPlayer = true): void {
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    if (by <= 0 || by >= CHUNK_HEIGHT - 1) return;
+    const posKey = `${bx},${by},${bz}`;
+    const prev = this.getBlock(bx, by, bz);
+    if (prev === BLOCK_IDS.TORCH) {
+      this.poppedBlocks.push({ wx: bx, wy: by, wz: bz, blockId: BLOCK_IDS.TORCH });
+    }
+    this.waterLevels.delete(posKey);
+    if (prev !== BLOCK_IDS.WATER) {
+      this.setBlock(bx, by, bz, BLOCK_IDS.WATER, true, byPlayer);
+    } else {
+      this.markDirtyWithNeighbors(bx, bz, byPlayer);
+      this.worldVersion++;
+    }
+    this.enqueueWaterCell(bx, by, bz);
+    this.enqueueWaterAround(bx, by, bz);
+  }
+
+  public scoopWaterSource(wx: number, wy: number, wz: number, byPlayer = true): boolean {
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    if (this.getBlock(bx, by, bz) !== BLOCK_IDS.WATER) return false;
+    if (this.getWaterLevel(bx, by, bz) !== WATER_LEVEL_SOURCE) return false;
+    this.waterLevels.delete(`${bx},${by},${bz}`);
+    this.setBlock(bx, by, bz, BLOCK_IDS.AIR, true, byPlayer);
+    this.enqueueWaterAround(bx, by, bz);
+    return true;
+  }
+
+  public stepWaterTickNow(maxCells = 64): number {
+    if (this.waterQueue.length === 0) return 0;
+    const waveSize = Math.min(maxCells, this.waterQueue.length);
+    const nextNotify: Array<[number, number, number]> = [];
+    let changedCount = 0;
+
+    for (let i = 0; i < waveSize; i++) {
+      const [wx, wy, wz] = this.waterQueue.shift()!;
+      this.waterQueueSet.delete(`${wx},${wy},${wz}`);
+      const res = stepWaterCell(this.waterAccessor, wx, wy, wz);
+      if (res.changed) {
+        changedCount++;
+        for (const coord of res.notifyCoords) {
+          nextNotify.push(coord);
+        }
+      }
+    }
+
+    for (const [nx, ny, nz] of nextNotify) {
+      if (isWaterLikeBlock(this.getBlock(nx, ny, nz))) {
+        this.enqueueWaterCell(nx, ny, nz);
+      }
+    }
+    return changedCount;
+  }
+
+  public stepWaterFlow(dt: number, maxCellsPerTick = 64): number {
+    if (this.waterQueue.length === 0) {
+      this.waterTickAccum = 0;
+      return 0;
+    }
+    this.waterTickAccum += dt;
+    if (this.waterTickAccum < WATER_TICK_INTERVAL_SEC) return 0;
+    this.waterTickAccum = Math.min(this.waterTickAccum - WATER_TICK_INTERVAL_SEC, WATER_TICK_INTERVAL_SEC);
+    return this.stepWaterTickNow(maxCellsPerTick);
+  }
+
+  public consumePoppedBlocks(): PoppedBlockEvent[] {
+    if (this.poppedBlocks.length === 0) return [];
+    const copy = this.poppedBlocks;
+    this.poppedBlocks = [];
+    return copy;
   }
 
   public getTorchTipPosition(wx: number, wy: number, wz: number): [number, number, number] {
@@ -445,6 +604,19 @@ export class VoxelWorld {
     return BLOCKS[id]?.solid ?? false;
   }
 
+  /**
+   * Returns the world Y top surface of block (bx, by, bz) if it is solid,
+   * accounting for fractional snow layers, or null if non-solid.
+   */
+  public sampleSolidTopY(bx: number, by: number, bz: number): number | null {
+    const id = this.getBlock(bx, by, bz);
+    if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER || !BLOCKS[id]?.solid) return null;
+    if (id === BLOCK_IDS.SNOW_LAYER) {
+      return by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz));
+    }
+    return by + 1;
+  }
+
   public isWater(wx: number, wy: number, wz: number): boolean {
     const id = this.getBlock(wx, wy, wz);
     return id === BLOCK_IDS.WATER || isWaterLoggedPlant(id);
@@ -476,6 +648,7 @@ export class VoxelWorld {
     chunk.blocks[idx] = blockId;
     chunk.version++;
     chunk.dirty = true;
+    if (byPlayer) chunk.priorityMesh = true;
     this.worldVersion++;
     this.updateColumnSkyTop(chunk, lx, lz);
 
@@ -497,8 +670,15 @@ export class VoxelWorld {
 
     if (blockId !== BLOCK_IDS.SNOW_LAYER) {
       this.snowLayers.delete(posKey);
+      if (byPlayer || blockId !== BLOCK_IDS.AIR) {
+        this.coveredPlants.delete(posKey);
+      }
     } else if (!this.snowLayers.has(posKey)) {
       this.snowLayers.set(posKey, 1);
+    }
+
+    if (blockId !== BLOCK_IDS.WATER) {
+      this.waterLevels.delete(posKey);
     }
 
     if (byPlayer && blockId !== BLOCK_IDS.AIR) {
@@ -510,24 +690,34 @@ export class VoxelWorld {
     }
 
     // Mark adjacent chunks dirty if on chunk edge for cross-chunk face culling & AO
-    if (lx === 0) this.markDirty(cx - 1, cz);
-    if (lx === CHUNK_SIZE - 1) this.markDirty(cx + 1, cz);
-    if (lz === 0) this.markDirty(cx, cz - 1);
-    if (lz === CHUNK_SIZE - 1) this.markDirty(cx, cz + 1);
+    if (lx === 0) this.markDirty(cx - 1, cz, byPlayer);
+    if (lx === CHUNK_SIZE - 1) this.markDirty(cx + 1, cz, byPlayer);
+    if (lz === 0) this.markDirty(cx, cz - 1, byPlayer);
+    if (lz === CHUNK_SIZE - 1) this.markDirty(cx, cz + 1, byPlayer);
+
+    // Propagate voxel block-light BFS incrementally
+    const prevLightPrio = this.lightPriorityEdit;
+    this.lightPriorityEdit = prevLightPrio || byPlayer;
+    updateBlockLightAt(this.lightAccessor, bx, by, bz);
+    this.lightPriorityEdit = prevLightPrio;
+
+    // Always wake adjacent water cells when any block changes (e.g. digging tunnels, placing blocks above/below water)
+    this.enqueueWaterAround(bx, by, bz);
 
     // Trigger gravity checks for this block and column above
     if (BLOCKS[blockId]?.gravity) {
       this.enqueueFalling(bx, by, bz);
     }
     if (!isTorchSupportedOn(blockId)) {
-      // Break floor torch directly above if its support disappeared
+      // Break floor torch directly above if its support disappeared and emit drop event
       if (by + 1 < CHUNK_HEIGHT && this.getBlock(bx, by + 1, bz) === BLOCK_IDS.TORCH) {
         const upFacing = this.blockMeta.get(`${bx},${by + 1},${bz}`)?.facing ?? 'UP';
         if (upFacing === 'UP') {
+          this.poppedBlocks.push({ wx: bx, wy: by + 1, wz: bz, blockId: BLOCK_IDS.TORCH });
           this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
         }
       }
-      // Break wall-mounted torches attached to the 4 side faces of this block
+      // Break wall-mounted torches attached to the 4 side faces of this block and emit drop events
       const wallChecks: Array<[number, number, 'E' | 'W' | 'S' | 'N']> = [
         [bx + 1, bz, 'E'],
         [bx - 1, bz, 'W'],
@@ -538,6 +728,7 @@ export class VoxelWorld {
         if (this.getBlock(nx, by, nz) === BLOCK_IDS.TORCH) {
           const nf = this.blockMeta.get(`${nx},${by},${nz}`)?.facing ?? 'UP';
           if (nf === expectedFacing) {
+            this.poppedBlocks.push({ wx: nx, wy: by, wz: nz, blockId: BLOCK_IDS.TORCH });
             this.setBlock(nx, by, nz, BLOCK_IDS.AIR, recordDiff, false);
           }
         }
@@ -588,9 +779,13 @@ export class VoxelWorld {
     this.fallingQueue.push([bx, by, bz]);
   }
 
-  private markDirty(cx: number, cz: number): void {
+  private markDirty(cx: number, cz: number, priority = false): void {
     const c = this.chunks.get(chunkKey(cx, cz));
-    if (c) c.dirty = true;
+    if (c) {
+      c.version++;
+      c.dirty = true;
+      if (priority) c.priorityMesh = true;
+    }
   }
 
   public setBlockMeta(
@@ -603,13 +798,21 @@ export class VoxelWorld {
     const by = Math.floor(wy);
     const bz = Math.floor(wz);
     const posKey = `${bx},${by},${bz}`;
+    const prevLit = Boolean(this.blockMeta.get(posKey)?.lit);
     if (meta === null) {
       this.blockMeta.delete(posKey);
     } else {
       const prev = this.blockMeta.get(posKey) ?? {};
       this.blockMeta.set(posKey, { ...prev, ...meta });
     }
+    const nextLit = Boolean(this.blockMeta.get(posKey)?.lit);
     this.markDirty(Math.floor(bx / CHUNK_SIZE), Math.floor(bz / CHUNK_SIZE));
+    if (prevLit !== nextLit) {
+      const prevPrio = this.lightPriorityEdit;
+      this.lightPriorityEdit = true;
+      updateBlockLightAt(this.lightAccessor, bx, by, bz);
+      this.lightPriorityEdit = prevPrio;
+    }
   }
 
   private updateColumnSkyTop(chunk: Chunk, lx: number, lz: number): void {
@@ -658,346 +861,32 @@ export class VoxelWorld {
     return by > chunk.skyTop[lz * CHUNK_SIZE + lx];
   }
 
-  public generateChunkData(cx: number, cz: number): Chunk {
+  private commitGeneratedChunk(
+    cx: number,
+    cz: number,
+    blocks: Uint8Array,
+    skyTop: Uint8Array,
+    generatedChests: GeneratedChestInfo[]
+  ): Chunk {
     const key = chunkKey(cx, cz);
     const existing = this.chunks.get(key);
     if (existing && existing.generated) return existing;
 
-    const blocks = new Uint8Array(CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE);
-    const skyTop = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE);
     const baseWx = cx * CHUNK_SIZE;
     const baseWz = cz * CHUNK_SIZE;
 
-    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
-      const wz = baseWz + lz;
-      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-        const wx = baseWx + lx;
-        const h = getTerrainHeight(wx, wz, this.seed);
-        const biome = getBiomeBlend(wx, wz, this.seed);
-        const oceanBlend = getOceanBlend(wx, wz, this.seed);
-        const surfaceNoise = hash2D(wx, wz, this.seed + 911);
-
-        blocks[localIndex(lx, 0, lz)] = BLOCK_IDS.BEDROCK;
-
-        for (let y = 1; y < h - 3; y++) {
-          const pocket = hash3D(wx >> 1, y >> 1, wz >> 1, this.seed + 333);
-          const coalVein = hash3D(wx >> 1, y >> 1, wz >> 1, this.seed + 557);
-          const coalFine = hash3D(wx, y, wz, this.seed + 571);
-          if (y >= 2 && coalVein > 0.91 && coalFine > 0.24) {
-            blocks[localIndex(lx, y, lz)] = BLOCK_IDS.COAL_ORE;
-          } else {
-            blocks[localIndex(lx, y, lz)] = pocket > 0.93 && y < h - 5 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
-          }
-        }
-
-        const isDesertSurface = biome > 0.62 || (biome > 0.35 && surfaceNoise < (biome - 0.35) * 3.5);
-        for (let y = Math.max(1, h - 3); y < h; y++) {
-          blocks[localIndex(lx, y, lz)] = isDesertSurface || oceanBlend > 0.32 ? BLOCK_IDS.SAND : BLOCK_IDS.DIRT;
-        }
-
-        // Top layer & underwater riverbed / ocean seafloor
-        if (h < WATER_LEVEL) {
-          // Lakebed/Seafloor: sand in shallows, rounded gravel pockets in deeper beds
-          const deepBed = h <= WATER_LEVEL - 3 && hash2D(wx >> 1, wz >> 1, this.seed + 1597) > 0.45;
-          blocks[localIndex(lx, h, lz)] = deepBed ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
-          if (h >= 2) {
-            blocks[localIndex(lx, h - 1, lz)] = BLOCK_IDS.SAND;
-          }
-          for (let wy = h + 1; wy <= WATER_LEVEL; wy++) {
-            blocks[localIndex(lx, wy, lz)] = BLOCK_IDS.WATER;
-          }
-          // Underwater Seagrass & Coral Reefs (at least 1 full water block above so top surface stays seamless)
-          if (h <= WATER_LEVEL - 2) {
-            const distSpawnLake = Math.hypot(wx - 21, wz - 15);
-            const reefCluster = hash2D(wx >> 2, wz >> 2, this.seed + 2411);
-            const floraRoll = hash2D(wx, wz, this.seed + 2473);
-            const coralRoll = hash2D(wx, wz, this.seed + 2503);
-            const inCoralZone =
-              distSpawnLake < 11.5 ||
-              reefCluster > 0.64 ||
-              (oceanBlend > 0.45 && reefCluster > 0.40);
-
-            const coralChance = oceanBlend > 0.45 ? 0.24 : 0.19;
-            const grassChance = distSpawnLake < 12 ? 0.52 : oceanBlend > 0.45 ? 0.48 : 0.34;
-            if (inCoralZone && floraRoll < coralChance) {
-              const coralId =
-                coralRoll < 0.36
-                  ? BLOCK_IDS.CORAL_RED
-                  : coralRoll < 0.70
-                  ? BLOCK_IDS.CORAL_BLUE
-                  : BLOCK_IDS.CORAL_GOLD;
-              blocks[localIndex(lx, h + 1, lz)] = coralId;
-            } else if (floraRoll < grassChance) {
-              blocks[localIndex(lx, h + 1, lz)] = BLOCK_IDS.SEAGRASS;
-            }
-          }
-        } else if (isDesertSurface) {
-          blocks[localIndex(lx, h, lz)] = BLOCK_IDS.SAND;
-          // Smooth weathered stone & coal-bearing outcrops in desert (clustered, never 1x1 needles)
-          if (biome > 0.75 && Math.hypot(wx, wz) > 36) {
-            const rockCluster = hash2D(wx >> 2, wz >> 2, this.seed + 2027);
-            if (rockCluster > 0.94 && surfaceNoise > 0.32) {
-              blocks[localIndex(lx, h + 1, lz)] =
-                surfaceNoise > 0.84
-                  ? BLOCK_IDS.COAL_ORE
-                  : surfaceNoise > 0.68
-                  ? BLOCK_IDS.GRAVEL
-                  : BLOCK_IDS.STONE;
-            }
-          }
-        } else if (h === WATER_LEVEL || (oceanBlend > 0.18 && h <= WATER_LEVEL + 3)) {
-          // Sandy/pebbly shoreline & coastal beach
-          blocks[localIndex(lx, h, lz)] = surfaceNoise > 0.80 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
-        } else {
-          const shoreSand = h === WATER_LEVEL + 1 && surfaceNoise > 0.56;
-          const gravelPatch = !shoreSand && hash2D(wx >> 2, wz >> 2, this.seed + 1777) > 0.91 && surfaceNoise > 0.35;
-          const hillRockSeam =
-            !shoreSand &&
-            !gravelPatch &&
-            h >= WATER_LEVEL + 5 &&
-            Math.hypot(wx, wz) > 14 &&
-            hash2D(wx >> 2, wz >> 2, this.seed + 2617) > 0.91 &&
-            surfaceNoise > 0.34;
-          blocks[localIndex(lx, h, lz)] = shoreSand
-            ? BLOCK_IDS.SAND
-            : gravelPatch
-            ? BLOCK_IDS.GRAVEL
-            : hillRockSeam
-            ? surfaceNoise > 0.68
-              ? BLOCK_IDS.COAL_ORE
-              : BLOCK_IDS.STONE
-            : BLOCK_IDS.GRASS_BLOCK;
-
-          // Tall grass & clustered multi-species wildflowers in Plains & transition zone (above shoreline)
-          if (!shoreSand && !gravelPatch && !hillRockSeam && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
-            const vegRoll = hash2D(wx, wz, this.seed + 1889);
-            const density = 1.0 - smoothstep(0.35, 0.7, biome);
-            const meadowBoost = hash2D(wx >> 3, wz >> 3, this.seed + 1913) > 0.65 ? 1.55 : 1.0;
-            if (vegRoll < 0.038 * density * meadowBoost) {
-              blocks[localIndex(lx, h + 1, lz)] = pickMeadowFlower(wx, wz, biome, this.seed);
-            } else if (vegRoll < 0.17 * density) {
-              blocks[localIndex(lx, h + 1, lz)] = BLOCK_IDS.TALL_GRASS;
-            }
-          }
-        }
+    for (const chest of generatedChests) {
+      if (!this.generatedChests.has(chest.key)) {
+        const info =
+          chest.kind === 'ruin'
+            ? { kind: 'ruin' as const, ruinX: chest.ruinX, ruinZ: chest.ruinZ }
+            : { kind: 'buried' as const };
+        this.generatedChests.set(chest.key, info);
+        this.newlyGeneratedChests.push({ key: chest.key, ...info });
       }
     }
 
-    // Desert Cacti (spaced 1..3 block columns standing on open dry desert sand dunes)
-    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
-      const wz = baseWz + lz;
-      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-        const wx = baseWx + lx;
-        if (Math.hypot(wx, wz) < 10) continue;
-
-        // Jittered 5x5 grid guarantees cacti never spawn directly adjacent to each other
-        const cellX = Math.floor(wx / 5);
-        const cellZ = Math.floor(wz / 5);
-        const targetX = cellX * 5 + 1 + Math.floor(hash2D(cellX, cellZ, this.seed + 4177) * 3);
-        const targetZ = cellZ * 5 + 1 + Math.floor(hash2D(cellX, cellZ, this.seed + 4189) * 3);
-        if (wx !== targetX || wz !== targetZ) continue;
-
-        const biome = getBiomeBlend(wx, wz, this.seed);
-        if (biome <= 0.56 || getOceanBlend(wx, wz, this.seed) >= 0.22) continue;
-        if (hash2D(wx, wz, this.seed + 4211) > 0.42) continue;
-
-        const groundY = getTerrainHeight(wx, wz, this.seed);
-        if (groundY <= WATER_LEVEL + 1 || groundY + 4 >= CHUNK_HEIGHT) continue;
-        if (blocks[localIndex(lx, groundY, lz)] !== BLOCK_IDS.SAND) continue;
-        if (blocks[localIndex(lx, groundY + 1, lz)] !== BLOCK_IDS.AIR) continue;
-
-        // Avoid clipping into desert stone outcrops right next to the base
-        const hasAdjacentObstacle =
-          (lx > 0 && blocks[localIndex(lx - 1, groundY + 1, lz)] !== BLOCK_IDS.AIR) ||
-          (lx < CHUNK_SIZE - 1 && blocks[localIndex(lx + 1, groundY + 1, lz)] !== BLOCK_IDS.AIR) ||
-          (lz > 0 && blocks[localIndex(lx, groundY + 1, lz - 1)] !== BLOCK_IDS.AIR) ||
-          (lz < CHUNK_SIZE - 1 && blocks[localIndex(lx, groundY + 1, lz + 1)] !== BLOCK_IDS.AIR);
-        if (hasAdjacentObstacle) continue;
-
-        const heightRoll = hash2D(wx, wz, this.seed + 4231);
-        const cactusH = heightRoll < 0.22 ? 1 : heightRoll < 0.66 ? 2 : 3;
-        for (let dy = 1; dy <= cactusH; dy++) {
-          blocks[localIndex(lx, groundY + dy, lz)] = BLOCK_IDS.CACTUS;
-        }
-      }
-    }
-
-    // Trees (deterministic across chunk borders by scanning 3-block halo)
-    for (let tz = -3; tz < CHUNK_SIZE + 3; tz++) {
-      const wz = baseWz + tz;
-      for (let tx = -3; tx < CHUNK_SIZE + 3; tx++) {
-        const wx = baseWx + tx;
-        if (Math.hypot(wx, wz) < 7) continue; // Keep initial spawn vista clear
-        // Grid spacing with jitter so trees don't collide tightly
-        const cellX = Math.floor(wx / 7);
-        const cellZ = Math.floor(wz / 7);
-        const targetX = cellX * 7 + Math.floor(hash2D(cellX, cellZ, this.seed + 3101) * 5) + 1;
-        const targetZ = cellZ * 7 + Math.floor(hash2D(cellX, cellZ, this.seed + 3109) * 5) + 1;
-        if (wx !== targetX || wz !== targetZ) continue;
-
-        const biome = getBiomeBlend(wx, wz, this.seed);
-        if (biome > 0.52 || getOceanBlend(wx, wz, this.seed) > 0.22) continue;
-        if (hash2D(wx, wz, this.seed + 3121) > 0.62) continue;
-
-        const groundY = getTerrainHeight(wx, wz, this.seed);
-        if (groundY <= WATER_LEVEL + 1) continue; // Never grow trees underwater or on wet sandbar
-        const trunkH = 4 + Math.floor(hash2D(wx, wz, this.seed + 3137) * 3); // 4..6
-        const leanX = hash2D(wx, wz, this.seed + 3163) > 0.75 ? 1 : 0;
-
-        // Place trunk
-        for (let y = 1; y <= trunkH; y++) {
-          const ox = y >= trunkH - 1 ? leanX : 0;
-          const lx = tx + ox;
-          const lz = tz;
-          if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
-            blocks[localIndex(lx, groundY + y, lz)] = BLOCK_IDS.WOOD;
-          }
-        }
-
-        // Organic layered leaf crown
-        const crownBase = groundY + trunkH - 1;
-        for (let dy = 0; dy <= 3; dy++) {
-          const rad = dy === 0 || dy === 1 ? 2 : dy === 2 ? 2 : 1;
-          for (let dz = -rad; dz <= rad; dz++) {
-            for (let dx = -rad; dx <= rad; dx++) {
-              const dist = Math.abs(dx) + Math.abs(dz);
-              if (dy === 1 && dist > 3) continue;
-              if (dy === 2 && dist > 2) continue;
-              if (dy === 3 && dist > 1) continue;
-              if (dy <= 1 && Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2D(wx + dx, wz + dz, dy) > 0.45) {
-                continue;
-              }
-              const lx = tx + leanX + dx;
-              const lz = tz + dz;
-              const ly = crownBase + dy;
-              if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE && ly < CHUNK_HEIGHT) {
-                const idx = localIndex(lx, ly, lz);
-                if (blocks[idx] === BLOCK_IDS.AIR) {
-                  blocks[idx] = BLOCK_IDS.LEAVES;
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Rare Sunken Ocean Ruins & Paired Buried Coastal Treasure Chests
-    const minRx = Math.floor((baseWx - 160) / SUNKEN_RUIN_REGION_SIZE);
-    const maxRx = Math.floor((baseWx + CHUNK_SIZE + 160) / SUNKEN_RUIN_REGION_SIZE);
-    const minRz = Math.floor((baseWz - 160) / SUNKEN_RUIN_REGION_SIZE);
-    const maxRz = Math.floor((baseWz + CHUNK_SIZE + 160) / SUNKEN_RUIN_REGION_SIZE);
-
-    const placeChunkBlock = (wx: number, wy: number, wz: number, bid: BlockId): void => {
-      if (wy < 1 || wy >= CHUNK_HEIGHT) return;
-      const lx = wx - baseWx;
-      const lz = wz - baseWz;
-      if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
-        blocks[localIndex(lx, wy, lz)] = bid;
-      }
-    };
-
-    for (let rz = minRz; rz <= maxRz; rz++) {
-      for (let rx = minRx; rx <= maxRx; rx++) {
-        const ruin = getRuinSiteForRegion(rx, rz, this.seed);
-        if (!ruin) continue;
-
-        // 1. Sunken Ruin masonry overlapping this chunk
-        if (
-          ruin.x + 3 >= baseWx &&
-          ruin.x - 3 < baseWx + CHUNK_SIZE &&
-          ruin.z + 3 >= baseWz &&
-          ruin.z - 3 < baseWz + CHUNK_SIZE
-        ) {
-          const fy = ruin.floorY;
-          for (let dz = -2; dz <= 2; dz++) {
-            for (let dx = -2; dx <= 2; dx++) {
-              const bx = ruin.x + dx;
-              const bz = ruin.z + dz;
-              // Stone foundation anchored into seabed
-              for (let y = Math.max(1, fy - 2); y <= fy; y++) {
-                const isAltarCenter = dx === 0 && dz === 0 && y === fy;
-                placeChunkBlock(bx, y, bz, isAltarCenter ? BLOCK_IDS.RUIN_LANTERN : BLOCK_IDS.RUIN_BRICK);
-              }
-              // Clear aquatic plants above platform & keep underwater water intact
-              for (let y = fy + 1; y <= Math.min(WATER_LEVEL, fy + 5); y++) {
-                if (bx >= baseWx && bx < baseWx + CHUNK_SIZE && bz >= baseWz && bz < baseWz + CHUNK_SIZE) {
-                  const lx = bx - baseWx;
-                  const lz = bz - baseWz;
-                  const cur = blocks[localIndex(lx, y, lz)];
-                  if (isWaterLoggedPlant(cur) || cur === BLOCK_IDS.AIR) {
-                    blocks[localIndex(lx, y, lz)] = BLOCK_IDS.WATER;
-                  }
-                }
-              }
-            }
-          }
-
-          // 4 weathered corner pillars + top archway beam & glowing sea lanterns
-          const corners: [number, number, number][] = [
-            [-2, -2, 3],
-            [2, -2, 3],
-            [-2, 2, 2],
-            [2, 2, 3],
-          ];
-          for (const [cdx, cdz, ch] of corners) {
-            const bx = ruin.x + cdx;
-            const bz = ruin.z + cdz;
-            for (let dy = 1; dy <= ch; dy++) {
-              const block = dy === ch && cdx === -2 && cdz === -2 ? BLOCK_IDS.RUIN_LANTERN : BLOCK_IDS.RUIN_BRICK;
-              placeChunkBlock(bx, fy + dy, bz, block);
-            }
-          }
-          // Partial stone arch & second beacon lantern across north pillars
-          placeChunkBlock(ruin.x - 1, fy + 3, ruin.z - 2, BLOCK_IDS.RUIN_BRICK);
-          placeChunkBlock(ruin.x, fy + 4, ruin.z - 2, BLOCK_IDS.RUIN_LANTERN);
-          placeChunkBlock(ruin.x + 1, fy + 3, ruin.z - 2, BLOCK_IDS.RUIN_BRICK);
-
-          // Sunken Ruin Treasure Chest (contains Treasure Map!)
-          if (
-            ruin.chestX >= baseWx &&
-            ruin.chestX < baseWx + CHUNK_SIZE &&
-            ruin.chestZ >= baseWz &&
-            ruin.chestZ < baseWz + CHUNK_SIZE
-          ) {
-            placeChunkBlock(ruin.chestX, ruin.chestY, ruin.chestZ, BLOCK_IDS.TREASURE_CHEST);
-            const cKey = `${ruin.chestX},${ruin.chestY},${ruin.chestZ}`;
-            if (!this.generatedChests.has(cKey)) {
-              const info = { kind: 'ruin' as const, ruinX: ruin.x, ruinZ: ruin.z };
-              this.generatedChests.set(cKey, info);
-              this.newlyGeneratedChests.push({ key: cKey, ...info });
-            }
-          }
-        }
-
-        // 2. Paired Buried Coastal Treasure Chest (must be dug up 2 blocks deep)
-        const treasure = getBuriedTreasureSiteForRuin(ruin.x, ruin.z, this.seed);
-        if (
-          treasure.x >= baseWx &&
-          treasure.x < baseWx + CHUNK_SIZE &&
-          treasure.z >= baseWz &&
-          treasure.z < baseWz + CHUNK_SIZE
-        ) {
-          placeChunkBlock(treasure.x, treasure.y, treasure.z, BLOCK_IDS.TREASURE_CHEST);
-          // Conceal chest smoothly under sand/gravel layers so digging is required
-          for (let y = treasure.y + 1; y < treasure.surfaceY; y++) {
-            placeChunkBlock(treasure.x, y, treasure.z, BLOCK_IDS.SAND);
-          }
-          placeChunkBlock(treasure.x, treasure.surfaceY, treasure.z, BLOCK_IDS.GRAVEL);
-          // Remove any tall grass / rose right on the exact treasure tile so sand/gravel lies clean
-          placeChunkBlock(treasure.x, treasure.surfaceY + 1, treasure.z, BLOCK_IDS.AIR);
-
-          const tKey = `${treasure.x},${treasure.y},${treasure.z}`;
-          if (!this.generatedChests.has(tKey)) {
-            const info = { kind: 'buried' as const };
-            this.generatedChests.set(tKey, info);
-            this.newlyGeneratedChests.push({ key: tKey, ...info });
-          }
-        }
-      }
-    }
-
-    // Apply persisted block diffs
+    // Apply persisted block diffs & sync torch tracking
     const dMap = this.diffs.get(key);
     if (dMap) {
       for (const [idx, bid] of dMap.entries()) {
@@ -1021,6 +910,7 @@ export class VoxelWorld {
       key,
       blocks,
       skyTop,
+      blockLight: new Uint8Array(CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE),
       opaqueMesh: null,
       cutoutMesh: null,
       waterMesh: null,
@@ -1029,14 +919,19 @@ export class VoxelWorld {
       version: 1,
     };
 
-    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
-      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-        this.updateColumnSkyTop(chunk, lx, lz);
+    if (dMap && dMap.size > 0) {
+      for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+        for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+          this.updateColumnSkyTop(chunk, lx, lz);
+        }
       }
     }
 
     this.chunks.set(key, chunk);
-    // Mark neighbor chunks dirty so border faces re-cull cleanly
+    if (this.activeSnowBlanketLayers > 0 && (!dMap || dMap.size === 0)) {
+      this.applySnowBlanketToChunk(chunk, this.activeSnowBlanketLayers);
+    }
+    seedChunkBlockLight(this.lightAccessor, cx, cz);
     this.markDirty(cx - 1, cz);
     this.markDirty(cx + 1, cz);
     this.markDirty(cx, cz - 1);
@@ -1044,9 +939,72 @@ export class VoxelWorld {
     return chunk;
   }
 
+  private handleWorkerGenerated(msg: {
+    cx: number;
+    cz: number;
+    seed: number;
+    blocks: Uint8Array;
+    skyTop: Uint8Array;
+    generatedChests: GeneratedChestInfo[];
+  }): void {
+    const key = chunkKey(msg.cx, msg.cz);
+    this.workerPendingGen.delete(key);
+    if (msg.seed !== this.seed) return;
+    // Drop chunks that drifted out of streaming radius while worker was computing
+    const dx = msg.cx - this.lastStreamCenterCx;
+    const dz = msg.cz - this.lastStreamCenterCz;
+    const maxDistSq = (this.lastStreamRenderDist + 2) * (this.lastStreamRenderDist + 2);
+    if (dx * dx + dz * dz > maxDistSq) return;
+    this.commitGeneratedChunk(msg.cx, msg.cz, msg.blocks, msg.skyTop, msg.generatedChests);
+  }
+
+  private handleWorkerMeshed(msg: {
+    cx: number;
+    cz: number;
+    chunkVersion: number;
+    result: ChunkMeshResult;
+  }): void {
+    const key = chunkKey(msg.cx, msg.cz);
+    const pendingVer = this.workerPendingMesh.get(key);
+    if (pendingVer === undefined || pendingVer <= msg.chunkVersion) {
+      this.workerPendingMesh.delete(key);
+    }
+    const chunk = this.chunks.get(key);
+    if (!chunk || !chunk.generated) return;
+    // If chunk received newer edits while worker was meshing, keep it dirty for a follow-up pass,
+    // but still apply the result if it is strictly newer than what is currently rendered so
+    // continuously updating chunks (e.g., active snow accumulation) never starve on stale geometry.
+    if (chunk.version !== msg.chunkVersion) {
+      chunk.dirty = true;
+      if (msg.chunkVersion > (chunk.lastMeshedVersion ?? 0)) {
+        chunk.lastMeshedVersion = msg.chunkVersion;
+        this.applyChunkMeshResult(chunk, msg.result);
+      }
+      return;
+    }
+    chunk.dirty = false;
+    chunk.priorityMesh = false;
+    chunk.lastMeshedVersion = msg.chunkVersion;
+    this.applyChunkMeshResult(chunk, msg.result);
+  }
+
+  public generateChunkData(cx: number, cz: number): Chunk {
+    const key = chunkKey(cx, cz);
+    const existing = this.chunks.get(key);
+    if (existing && existing.generated) return existing;
+
+    const dMap = this.diffs.get(key);
+    const diffList = dMap && dMap.size > 0 ? Array.from(dMap.entries()) : undefined;
+    const res = generateChunkBlocks(cx, cz, this.seed, diffList);
+    return this.commitGeneratedChunk(cx, cz, res.blocks, res.skyTop, res.generatedChests);
+  }
+
   public ensureAreaSync(centerX: number, centerZ: number, radiusChunks: number): void {
     const ccx = Math.floor(centerX / CHUNK_SIZE);
     const ccz = Math.floor(centerZ / CHUNK_SIZE);
+    this.lastStreamCenterCx = ccx;
+    this.lastStreamCenterCz = ccz;
+    this.lastStreamRenderDist = Math.max(this.lastStreamRenderDist, radiusChunks);
     const areaChunks: Chunk[] = [];
     for (let dz = -radiusChunks; dz <= radiusChunks; dz++) {
       for (let dx = -radiusChunks; dx <= radiusChunks; dx++) {
@@ -1060,12 +1018,15 @@ export class VoxelWorld {
     }
   }
 
-  // Time-sliced async chunk streaming & meshing (<= 4ms/frame)
+  // Time-sliced / WebWorker-offloaded chunk streaming & meshing
   public updateStreaming(playerX: number, playerZ: number, renderDistance: number, dt: number): void {
     this.simTime += dt;
     const t0 = performance.now();
     const pcx = Math.floor(playerX / CHUNK_SIZE);
     const pcz = Math.floor(playerZ / CHUNK_SIZE);
+    this.lastStreamCenterCx = pcx;
+    this.lastStreamCenterCz = pcz;
+    this.lastStreamRenderDist = renderDistance;
 
     // 1. Unload distant chunks
     const maxDistSq = (renderDistance + 2) * (renderDistance + 2);
@@ -1075,6 +1036,7 @@ export class VoxelWorld {
       if (dx * dx + dz * dz > maxDistSq) {
         this.disposeChunkMeshes(chunk);
         this.chunks.delete(key);
+        this.workerPendingMesh.delete(key);
       }
     }
 
@@ -1086,7 +1048,7 @@ export class VoxelWorld {
           const cx = pcx + dx;
           const cz = pcz + dz;
           const key = chunkKey(cx, cz);
-          if (!this.chunks.has(key) && !this.queuedSet.has(key)) {
+          if (!this.chunks.has(key) && !this.queuedSet.has(key) && !this.workerPendingGen.has(key)) {
             this.genQueue.push({ cx, cz });
             this.queuedSet.add(key);
           }
@@ -1094,38 +1056,86 @@ export class VoxelWorld {
       }
     }
 
-    // 3. Generate chunks within 2.5ms slice
-    while (this.genQueue.length > 0 && performance.now() - t0 < 2.5) {
-      const item = this.genQueue.shift()!;
-      const key = chunkKey(item.cx, item.cz);
-      this.queuedSet.delete(key);
-      const dx = item.cx - pcx;
-      const dz = item.cz - pcz;
-      if (dx * dx + dz * dz <= (renderDistance + 1) * (renderDistance + 1) + 1) {
-        this.generateChunkData(item.cx, item.cz);
+    const useWorker = Boolean(this.workerPool?.isActive);
+
+    // 3. Generate chunks (via WebWorker pool when available, else <= 2.5ms main-thread slice)
+    if (useWorker && this.workerPool) {
+      const maxInflightGen = 6;
+      while (
+        this.genQueue.length > 0 &&
+        this.workerPendingGen.size < maxInflightGen &&
+        this.workerPool.totalInflight < 10
+      ) {
+        const item = this.genQueue.shift()!;
+        const key = chunkKey(item.cx, item.cz);
+        this.queuedSet.delete(key);
+        if (this.chunks.has(key) || this.workerPendingGen.has(key)) continue;
+        const dx = item.cx - pcx;
+        const dz = item.cz - pcz;
+        if (dx * dx + dz * dz <= (renderDistance + 1) * (renderDistance + 1) + 1) {
+          const dMap = this.diffs.get(key);
+          const diffList = dMap && dMap.size > 0 ? Array.from(dMap.entries()) : undefined;
+          if (this.workerPool.submitGenerate(item.cx, item.cz, this.seed, diffList)) {
+            this.workerPendingGen.add(key);
+          } else {
+            this.generateChunkData(item.cx, item.cz);
+          }
+        }
+      }
+    } else {
+      while (this.genQueue.length > 0 && performance.now() - t0 < 2.5) {
+        const item = this.genQueue.shift()!;
+        const key = chunkKey(item.cx, item.cz);
+        this.queuedSet.delete(key);
+        const dx = item.cx - pcx;
+        const dz = item.cz - pcz;
+        if (dx * dx + dz * dz <= (renderDistance + 1) * (renderDistance + 1) + 1) {
+          this.generateChunkData(item.cx, item.cz);
+        }
       }
     }
 
-    // 4. Mesh dirty chunks (nearest first, up to 3 chunks) within 4ms total frame budget
+    // 4. Mesh dirty chunks (player-edited priority chunks sync for 0-frame feel, streaming chunks via WebWorker)
     let meshedCount = 0;
-    while (meshedCount < 3 && performance.now() - t0 < 4.0) {
+    const maxMeshDispatch = useWorker ? 4 : 3;
+    while (meshedCount < maxMeshDispatch && performance.now() - t0 < 4.0) {
       let bestChunk: Chunk | null = null;
       let bestDist = Infinity;
+      let bestIsPriority = false;
       for (const c of this.chunks.values()) {
         if (!c.dirty || !c.generated) continue;
+        if (!c.priorityMesh && this.workerPendingMesh.has(c.key)) continue;
         const d = (c.cx - pcx) * (c.cx - pcx) + (c.cz - pcz) * (c.cz - pcz);
-        if (d < bestDist) {
+        const isPrio = Boolean(c.priorityMesh);
+        if (
+          (isPrio && !bestIsPriority) ||
+          (isPrio === bestIsPriority && d < bestDist)
+        ) {
           bestDist = d;
           bestChunk = c;
+          bestIsPriority = isPrio;
         }
       }
       if (!bestChunk) break;
-      this.meshChunk(bestChunk);
+
+      if (useWorker && this.workerPool && !bestChunk.priorityMesh) {
+        if (this.workerPool.totalInflight >= 10) break;
+        const meshInput = this.buildChunkMeshInput(bestChunk);
+        const targetVer = bestChunk.version;
+        if (this.workerPool.submitMesh(meshInput, targetVer)) {
+          this.workerPendingMesh.set(bestChunk.key, targetVer);
+        } else {
+          this.meshChunk(bestChunk);
+        }
+      } else {
+        this.meshChunk(bestChunk);
+      }
       meshedCount++;
     }
 
-    // 5. Step smooth falling Sand/Gravel entities
+    // 5. Step smooth falling Sand/Gravel entities & cellular flowing water
     this.stepFallingBlocks(dt);
+    this.stepWaterFlow(dt);
 
     // 6. Periodic environmental ticks (grass spreading, grazed regrowth, leaf decay)
     this.randomTickAccum += dt;
@@ -1392,7 +1402,20 @@ export class VoxelWorld {
         continue;
       }
 
-      if (bid === BLOCK_IDS.WATER || isLandPlant(bid) || isWaterLoggedPlant(bid) || bid === BLOCK_IDS.CACTUS) {
+      if (isLandPlant(bid)) {
+        if (y >= 2 && this.isSkyExposed(bx, y, bz)) {
+          const belowId = chunk.blocks[localIndex(lx, y - 1, lz)];
+          const step = stepSnowLayerGrowth(bid, 0, belowId, getBiomeBlend(bx, bz, this.seed), maxLayers);
+          if (step.changed) {
+            this.coveredPlants.set(`${bx},${y},${bz}`, bid as BlockId);
+            this.setSnowLayer(bx, y, bz, step.nextLayers, true, false);
+            changed = true;
+          }
+        }
+        return changed;
+      }
+
+      if (bid === BLOCK_IDS.WATER || isWaterLoggedPlant(bid) || bid === BLOCK_IDS.CACTUS) {
         return changed;
       }
       if (y + 1 >= CHUNK_HEIGHT - 1) return changed;
@@ -1408,52 +1431,183 @@ export class VoxelWorld {
     return changed;
   }
 
-  public stepSnowAccumulation(px: number, pz: number, sampleAttempts: number, maxLayers = SNOW_NATURAL_MAX_LAYERS): number {
+  private applySnowBlanketToChunk(chunk: Chunk, layers: number): number {
+    const target = Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers)));
+    const baseWx = chunk.cx * CHUNK_SIZE;
+    const baseWz = chunk.cz * CHUNK_SIZE;
+    let placed = 0;
+
+    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        const bx = baseWx + lx;
+        const bz = baseWz + lz;
+        for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
+          const bid = chunk.blocks[localIndex(lx, y, lz)];
+          if (bid === BLOCK_IDS.AIR) continue;
+          if (bid === BLOCK_IDS.SNOW_LAYER) {
+            const belowId = chunk.blocks[localIndex(lx, y - 1, lz)];
+            const tLayers = belowId === BLOCK_IDS.LEAVES ? Math.min(target, 2) : target;
+            this.setSnowLayer(bx, y, bz, tLayers, true, false);
+            placed++;
+            if (belowId === BLOCK_IDS.LEAVES) continue;
+          } else if (bid === BLOCK_IDS.LEAVES) {
+            if (
+              y + 1 < CHUNK_HEIGHT - 1 &&
+              chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
+              this.isSkyExposed(bx, y + 1, bz) &&
+              canSnowAccumulateOn(bid, getBiomeBlend(bx, bz, this.seed))
+            ) {
+              this.setSnowLayer(bx, y + 1, bz, Math.min(target, 2), true, false);
+              placed++;
+            }
+            continue;
+          } else if (isLandPlant(bid)) {
+            if (
+              y >= 2 &&
+              this.isSkyExposed(bx, y, bz) &&
+              canSnowAccumulateOn(chunk.blocks[localIndex(lx, y - 1, lz)], getBiomeBlend(bx, bz, this.seed))
+            ) {
+              this.coveredPlants.set(`${bx},${y},${bz}`, bid as BlockId);
+              this.setSnowLayer(bx, y, bz, target, true, false);
+              placed++;
+            }
+          } else if (
+            y + 1 < CHUNK_HEIGHT - 1 &&
+            chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
+            this.isSkyExposed(bx, y + 1, bz) &&
+            canSnowAccumulateOn(bid, getBiomeBlend(bx, bz, this.seed))
+          ) {
+            this.setSnowLayer(bx, y + 1, bz, target, true, false);
+            placed++;
+          }
+          break;
+        }
+      }
+    }
+    return placed;
+  }
+
+  /**
+   * Uniform world-wide snow accumulation: sweeps Bayer-ordered columns simultaneously
+   * across EVERY loaded generated chunk so snow builds evenly across all visible hills,
+   * meadows, flowers, grass, and distant terrain (never confined to a player bubble).
+   */
+  public stepSnowAccumulation(
+    _px: number,
+    _pz: number,
+    columnsPerChunk = 8,
+    maxLayers = SNOW_NATURAL_MAX_LAYERS
+  ): number {
+    const capMax = Math.max(1, Math.min(SNOW_MAX_LAYERS, maxLayers));
+    if (this.snowSweepTargetLayer > capMax) {
+      this.snowSweepTargetLayer = capMax;
+    }
+    const steps = Math.max(1, Math.min(32, Math.round(columnsPerChunk)));
     let changed = 0;
-    const radius = 26;
-    for (let i = 0; i < sampleAttempts; i++) {
-      const wx = Math.floor(px + (Math.random() - 0.5) * radius * 2);
-      const wz = Math.floor(pz + (Math.random() - 0.5) * radius * 2);
-      if (this.depositSnowAt(wx, wz, maxLayers)) {
-        changed++;
+
+    for (let s = 0; s < steps; s++) {
+      const colIdx = SNOW_SWEEP_ORDER[this.snowSweepCursor];
+      const lx = colIdx & 15;
+      const lz = colIdx >> 4;
+
+      for (const chunk of this.chunks.values()) {
+        if (!chunk.generated) continue;
+        const bx = chunk.cx * CHUNK_SIZE + lx;
+        const bz = chunk.cz * CHUNK_SIZE + lz;
+        if (this.depositSnowAt(bx, bz, this.snowSweepTargetLayer)) {
+          changed++;
+        }
+      }
+
+      this.snowSweepCursor++;
+      if (this.snowSweepCursor >= 256) {
+        this.snowSweepCursor = 0;
+        this.activeSnowBlanketLayers = Math.max(this.activeSnowBlanketLayers, this.snowSweepTargetLayer);
+        if (this.snowSweepTargetLayer < capMax) {
+          this.snowSweepTargetLayer++;
+        }
       }
     }
     return changed;
   }
 
-  public stepSnowMelting(px: number, pz: number, sampleAttempts: number): number {
+  /**
+   * Uniform world-wide snow melting across all loaded chunks. Restores buried flowers
+   * and tall grass when the final snow layer melts back to bare ground.
+   */
+  public stepSnowMelting(_px: number, _pz: number, columnsPerChunk = 6): number {
+    const steps = Math.max(1, Math.min(32, Math.round(columnsPerChunk)));
     let changed = 0;
-    const radius = 26;
-    for (let i = 0; i < sampleAttempts; i++) {
-      const bx = Math.floor(px + (Math.random() - 0.5) * radius * 2);
-      const bz = Math.floor(pz + (Math.random() - 0.5) * radius * 2);
-      const cx = Math.floor(bx / CHUNK_SIZE);
-      const cz = Math.floor(bz / CHUNK_SIZE);
-      const chunk = this.chunks.get(chunkKey(cx, cz));
-      if (!chunk || !chunk.generated) continue;
-      const lx = bx - cx * CHUNK_SIZE;
-      const lz = bz - cz * CHUNK_SIZE;
-      for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
-        const bid = chunk.blocks[localIndex(lx, y, lz)];
-        if (bid === BLOCK_IDS.AIR || bid === BLOCK_IDS.LEAVES) continue;
-        if (bid === BLOCK_IDS.SNOW_LAYER) {
-          const belowId = this.getBlock(bx, y - 1, bz);
-          const curLayers = this.getSnowLayers(bx, y, bz);
-          const melt = stepSnowLayerMelt(bid, curLayers);
-          if (melt.changed) {
-            if (melt.nextBlockId === BLOCK_IDS.AIR) {
-              this.setBlock(bx, y, bz, BLOCK_IDS.AIR, true, false);
-            } else {
-              this.setSnowLayer(bx, y, bz, melt.nextLayers, true, false);
+
+    for (let s = 0; s < steps; s++) {
+      const colIdx = SNOW_SWEEP_ORDER[this.meltSweepCursor];
+      const lx = colIdx & 15;
+      const lz = colIdx >> 4;
+
+      for (const chunk of this.chunks.values()) {
+        if (!chunk.generated) continue;
+        const bx = chunk.cx * CHUNK_SIZE + lx;
+        const bz = chunk.cz * CHUNK_SIZE + lz;
+        for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
+          const bid = chunk.blocks[localIndex(lx, y, lz)];
+          if (bid === BLOCK_IDS.AIR || bid === BLOCK_IDS.LEAVES) continue;
+          if (bid === BLOCK_IDS.SNOW_LAYER) {
+            const belowId = chunk.blocks[localIndex(lx, y - 1, lz)];
+            const curLayers = this.getSnowLayers(bx, y, bz);
+            const melt = stepSnowLayerMelt(bid, curLayers);
+            if (melt.changed) {
+              if (melt.nextBlockId === BLOCK_IDS.AIR) {
+                const posKey = `${bx},${y},${bz}`;
+                const buriedPlant = this.coveredPlants.get(posKey);
+                this.coveredPlants.delete(posKey);
+                if (buriedPlant !== undefined && isLandPlantSupportedOn(belowId)) {
+                  this.setBlock(bx, y, bz, buriedPlant, true, false);
+                } else {
+                  this.setBlock(bx, y, bz, BLOCK_IDS.AIR, true, false);
+                }
+              } else {
+                this.setSnowLayer(bx, y, bz, melt.nextLayers, true, false);
+              }
+              changed++;
             }
-            changed++;
+            if (belowId === BLOCK_IDS.LEAVES) continue;
           }
-          if (belowId === BLOCK_IDS.LEAVES) continue;
+          break;
         }
-        break;
+      }
+
+      this.meltSweepCursor++;
+      if (this.meltSweepCursor >= 256) {
+        this.meltSweepCursor = 0;
+        if (this.activeSnowBlanketLayers > 0) {
+          this.activeSnowBlanketLayers--;
+        }
+        this.snowSweepTargetLayer = Math.max(1, this.activeSnowBlanketLayers + 1);
       }
     }
     return changed;
+  }
+
+  public seedSnowAllLoaded(layers: number): number {
+    const target = Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers)));
+    let placed = 0;
+    const nearRemesh: Chunk[] = [];
+    for (const chunk of this.chunks.values()) {
+      if (!chunk.generated) continue;
+      placed += this.applySnowBlanketToChunk(chunk, target);
+      const dx = chunk.cx - this.lastStreamCenterCx;
+      const dz = chunk.cz - this.lastStreamCenterCz;
+      if (dx * dx + dz * dz <= 4 && chunk.opaqueMesh !== null) {
+        nearRemesh.push(chunk);
+      }
+    }
+    this.activeSnowBlanketLayers = target;
+    this.snowSweepTargetLayer = Math.min(SNOW_NATURAL_MAX_LAYERS, target + 1);
+    this.snowSweepCursor = 0;
+    for (const c of nearRemesh) {
+      this.meshChunk(c);
+    }
+    return placed;
   }
 
   public seedSnowAround(px: number, pz: number, layers: number, radius = 28): number {
@@ -1495,6 +1649,16 @@ export class VoxelWorld {
               placed++;
             }
             continue;
+          } else if (isLandPlant(bid)) {
+            if (
+              y >= 2 &&
+              this.isSkyExposed(bx, y, bz) &&
+              canSnowAccumulateOn(chunk.blocks[localIndex(lx, y - 1, lz)], getBiomeBlend(bx, bz, this.seed))
+            ) {
+              this.coveredPlants.set(`${bx},${y},${bz}`, bid as BlockId);
+              this.setSnowLayer(bx, y, bz, target, true, false);
+              placed++;
+            }
           } else if (
             y + 1 < CHUNK_HEIGHT - 1 &&
             chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
@@ -1517,779 +1681,233 @@ export class VoxelWorld {
     this.markDirty(Math.floor(wx / CHUNK_SIZE), Math.floor(wz / CHUNK_SIZE));
   }
 
-  private vertexAO(side1: boolean, side2: boolean, corner: boolean): number {
-    if (side1 && side2) return 0.45;
-    const occ = (side1 ? 1 : 0) + (side2 ? 1 : 0) + (corner ? 1 : 0);
-    return 1.0 - occ * 0.17;
+  private getAtlasLayout(): AtlasLayout {
+    return {
+      tileSize: this.atlas.tileSize,
+      pad: this.atlas.pad,
+      gridCols: this.atlas.gridCols,
+      atlasPx: this.atlas.atlasPx,
+    };
   }
 
-  private sampleGrassTint(wx: number, wz: number, wy: number): [number, number, number] {
-    const blend = getBiomeBlend(wx, wz, this.seed);
-    const grazed = this.grazedAt.has(`${wx},${wy},${wz}`);
-    // Lush emerald green -> warm dry olive at desert boundary
-    let r = THREE.MathUtils.lerp(0.68, 1.02, blend);
-    let g = THREE.MathUtils.lerp(1.0, 0.88, blend);
-    let b = THREE.MathUtils.lerp(0.54, 0.46, blend);
-    if (grazed) {
-      r *= 0.85;
-      g *= 0.72;
-      b *= 0.65;
-    }
-    return [r, g, b];
-  }
-
-  public meshChunk(chunk: Chunk): void {
-    chunk.dirty = false;
-    this.disposeChunkMeshes(chunk);
-
-    const oPos: number[] = [];
-    const oNorm: number[] = [];
-    const oUv: number[] = [];
-    const oAO: number[] = [];
-    const oSky: number[] = [];
-    const oTint: number[] = [];
-    const oSway: number[] = [];
-    const oSnowWeight: number[] = [];
-    const oUvRect: number[] = [];
-    const oIdx: number[] = [];
-
-    const cPos: number[] = [];
-    const cNorm: number[] = [];
-    const cUv: number[] = [];
-    const cAO: number[] = [];
-    const cSky: number[] = [];
-    const cTint: number[] = [];
-    const cSway: number[] = [];
-    const cSnowWeight: number[] = [];
-    const cUvRect: number[] = [];
-    const cIdx: number[] = [];
-
-    const wPos: number[] = [];
-    const wNorm: number[] = [];
-    const wUv: number[] = [];
-    const wDepth: number[] = [];
-    const wFoam: number[] = [];
-    const wWaveMask: number[] = [];
-    const wIdx: number[] = [];
-
+  private buildChunkMeshInput(chunk: Chunk): ChunkMeshInput {
     const baseWx = chunk.cx * CHUNK_SIZE;
     const baseWz = chunk.cz * CHUNK_SIZE;
 
-    // Pre-cache cardinal neighbor chunks for fast cross-border lookups without Map/string churn
+    const paddedBlocks = new Uint8Array(PADDED_SIZE * CHUNK_HEIGHT * PADDED_SIZE);
+    const paddedSkyTop = new Uint8Array(PADDED_SIZE * PADDED_SIZE);
+
     const nE = this.chunks.get(chunkKey(chunk.cx + 1, chunk.cz));
     const nW = this.chunks.get(chunkKey(chunk.cx - 1, chunk.cz));
     const nS = this.chunks.get(chunkKey(chunk.cx, chunk.cz + 1));
     const nN = this.chunks.get(chunkKey(chunk.cx, chunk.cz - 1));
+    const nNE = this.chunks.get(chunkKey(chunk.cx + 1, chunk.cz - 1));
+    const nNW = this.chunks.get(chunkKey(chunk.cx - 1, chunk.cz - 1));
+    const nSE = this.chunks.get(chunkKey(chunk.cx + 1, chunk.cz + 1));
+    const nSW = this.chunks.get(chunkKey(chunk.cx - 1, chunk.cz + 1));
 
-    const getFast = (lx: number, ly: number, lz: number): BlockId => {
-      if (ly < 0) return BLOCK_IDS.BEDROCK;
-      if (ly >= CHUNK_HEIGHT) return BLOCK_IDS.AIR;
-      if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
-        return chunk.blocks[localIndex(lx, ly, lz)] as BlockId;
-      }
-      if (lx >= CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
-        if (!nE || !nE.generated) return BLOCK_IDS.AIR;
-        return nE.blocks[localIndex(lx - CHUNK_SIZE, ly, lz)] as BlockId;
-      }
-      if (lx < 0 && lz >= 0 && lz < CHUNK_SIZE) {
-        if (!nW || !nW.generated) return BLOCK_IDS.AIR;
-        return nW.blocks[localIndex(lx + CHUNK_SIZE, ly, lz)] as BlockId;
-      }
-      if (lz >= CHUNK_SIZE && lx >= 0 && lx < CHUNK_SIZE) {
-        if (!nS || !nS.generated) return BLOCK_IDS.AIR;
-        return nS.blocks[localIndex(lx, ly, lz - CHUNK_SIZE)] as BlockId;
-      }
-      if (lz < 0 && lx >= 0 && lx < CHUNK_SIZE) {
-        if (!nN || !nN.generated) return BLOCK_IDS.AIR;
-        return nN.blocks[localIndex(lx, ly, lz + CHUNK_SIZE)] as BlockId;
-      }
-      return this.getBlock(baseWx + lx, ly, baseWz + lz);
-    };
+    const needsBlockLight = Boolean(
+      chunk.hasBlockLight ||
+        nE?.hasBlockLight ||
+        nW?.hasBlockLight ||
+        nS?.hasBlockLight ||
+        nN?.hasBlockLight ||
+        nNE?.hasBlockLight ||
+        nNW?.hasBlockLight ||
+        nSE?.hasBlockLight ||
+        nSW?.hasBlockLight
+    );
+    const paddedBlockLight = needsBlockLight
+      ? new Uint8Array(PADDED_SIZE * CHUNK_HEIGHT * PADDED_SIZE)
+      : undefined;
 
-    const isOpaqueFast = (lx: number, ly: number, lz: number): boolean => {
-      const id = getFast(lx, ly, lz);
-      if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
-      return !(BLOCKS[id]?.transparent ?? true);
-    };
+    let neighborLoadedMask = 0;
+    if (nE?.generated) neighborLoadedMask |= NEIGHBOR_MASK_E;
+    if (nW?.generated) neighborLoadedMask |= NEIGHBOR_MASK_W;
+    if (nS?.generated) neighborLoadedMask |= NEIGHBOR_MASK_S;
+    if (nN?.generated) neighborLoadedMask |= NEIGHBOR_MASK_N;
 
-    const isSolidFast = (lx: number, ly: number, lz: number): boolean => {
-      const id = getFast(lx, ly, lz);
-      if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
-      return BLOCKS[id]?.solid ?? false;
-    };
-
-    const isSkyFast = (lx: number, ly: number, lz: number): boolean => {
-      if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
-        return ly > chunk.skyTop[lz * CHUNK_SIZE + lx];
-      }
-      if (lx >= CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE && nE?.generated) {
-        return ly > nE.skyTop[lz * CHUNK_SIZE + (lx - CHUNK_SIZE)];
-      }
-      if (lx < 0 && lz >= 0 && lz < CHUNK_SIZE && nW?.generated) {
-        return ly > nW.skyTop[lz * CHUNK_SIZE + (lx + CHUNK_SIZE)];
-      }
-      if (lz >= CHUNK_SIZE && lx >= 0 && lx < CHUNK_SIZE && nS?.generated) {
-        return ly > nS.skyTop[(lz - CHUNK_SIZE) * CHUNK_SIZE + lx];
-      }
-      if (lz < 0 && lx >= 0 && lx < CHUNK_SIZE && nN?.generated) {
-        return ly > nN.skyTop[(lz + CHUNK_SIZE) * CHUNK_SIZE + lx];
-      }
-      return this.isSkyExposed(baseWx + lx, ly, baseWz + lz);
-    };
-
+    // Copy center chunk blocks, optional blockLight & skyTop
     for (let ly = 0; ly < CHUNK_HEIGHT; ly++) {
       for (let lz = 0; lz < CHUNK_SIZE; lz++) {
-        const wz = baseWz + lz;
-        for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-          const bid = chunk.blocks[localIndex(lx, ly, lz)] as BlockId;
-          if (bid === BLOCK_IDS.AIR) continue;
-          const wx = baseWx + lx;
+        const srcRow = localIndex(0, ly, lz);
+        const dstRow = paddedBlockIndex(0, ly, lz);
+        paddedBlocks.set(chunk.blocks.subarray(srcRow, srcRow + CHUNK_SIZE), dstRow);
+        if (paddedBlockLight) {
+          paddedBlockLight.set(chunk.blockLight.subarray(srcRow, srcRow + CHUNK_SIZE), dstRow);
+        }
+      }
+    }
+    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        paddedSkyTop[paddedSkyIndex(lx, lz)] = chunk.skyTop[lz * CHUNK_SIZE + lx];
+      }
+    }
 
-          // Dedicated Water Mesh Generation
-          if (bid === BLOCK_IDS.WATER) {
-            const aboveId = getFast(lx, ly + 1, lz);
-            const hasWaterAbove = aboveId === BLOCK_IDS.WATER || isWaterLoggedPlant(aboveId);
-            const topY = hasWaterAbove ? 1.0 : WATER_SURFACE_Y;
+    // Copy 4 cardinal 1-block borders + 4 diagonal corner columns
+    for (let ly = 0; ly < CHUNK_HEIGHT; ly++) {
+      if (nE?.generated) {
+        for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+          const sIdx = localIndex(0, ly, lz);
+          const dIdx = paddedBlockIndex(CHUNK_SIZE, ly, lz);
+          paddedBlocks[dIdx] = nE.blocks[sIdx];
+          if (paddedBlockLight) paddedBlockLight[dIdx] = nE.blockLight[sIdx];
+        }
+      }
+      if (nW?.generated) {
+        for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+          const sIdx = localIndex(CHUNK_SIZE - 1, ly, lz);
+          const dIdx = paddedBlockIndex(-1, ly, lz);
+          paddedBlocks[dIdx] = nW.blocks[sIdx];
+          if (paddedBlockLight) paddedBlockLight[dIdx] = nW.blockLight[sIdx];
+        }
+      }
+      if (nS?.generated) {
+        const src = localIndex(0, ly, 0);
+        const dst = paddedBlockIndex(0, ly, CHUNK_SIZE);
+        paddedBlocks.set(nS.blocks.subarray(src, src + CHUNK_SIZE), dst);
+        if (paddedBlockLight) {
+          paddedBlockLight.set(nS.blockLight.subarray(src, src + CHUNK_SIZE), dst);
+        }
+      }
+      if (nN?.generated) {
+        const src = localIndex(0, ly, CHUNK_SIZE - 1);
+        const dst = paddedBlockIndex(0, ly, -1);
+        paddedBlocks.set(nN.blocks.subarray(src, src + CHUNK_SIZE), dst);
+        if (paddedBlockLight) {
+          paddedBlockLight.set(nN.blockLight.subarray(src, src + CHUNK_SIZE), dst);
+        }
+      }
+      if (nNE?.generated) {
+        const s = localIndex(0, ly, CHUNK_SIZE - 1);
+        const d = paddedBlockIndex(CHUNK_SIZE, ly, -1);
+        paddedBlocks[d] = nNE.blocks[s];
+        if (paddedBlockLight) paddedBlockLight[d] = nNE.blockLight[s];
+      }
+      if (nNW?.generated) {
+        const s = localIndex(CHUNK_SIZE - 1, ly, CHUNK_SIZE - 1);
+        const d = paddedBlockIndex(-1, ly, -1);
+        paddedBlocks[d] = nNW.blocks[s];
+        if (paddedBlockLight) paddedBlockLight[d] = nNW.blockLight[s];
+      }
+      if (nSE?.generated) {
+        const s = localIndex(0, ly, 0);
+        const d = paddedBlockIndex(CHUNK_SIZE, ly, CHUNK_SIZE);
+        paddedBlocks[d] = nSE.blocks[s];
+        if (paddedBlockLight) paddedBlockLight[d] = nSE.blockLight[s];
+      }
+      if (nSW?.generated) {
+        const s = localIndex(CHUNK_SIZE - 1, ly, 0);
+        const d = paddedBlockIndex(-1, ly, CHUNK_SIZE);
+        paddedBlocks[d] = nSW.blocks[s];
+        if (paddedBlockLight) paddedBlockLight[d] = nSW.blockLight[s];
+      }
+    }
 
-            // Compute water column depth downward for Beer-Lambert color absorption
-            let depth = 1;
-            for (let dy = 1; dy <= 7; dy++) {
-              const belowId = getFast(lx, ly - dy, lz);
-              if (belowId === BLOCK_IDS.WATER || isWaterLoggedPlant(belowId)) depth++;
-              else break;
-            }
+    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+      if (nE?.generated) paddedSkyTop[paddedSkyIndex(CHUNK_SIZE, lz)] = nE.skyTop[lz * CHUNK_SIZE];
+      if (nW?.generated) paddedSkyTop[paddedSkyIndex(-1, lz)] = nW.skyTop[lz * CHUNK_SIZE + (CHUNK_SIZE - 1)];
+    }
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      if (nS?.generated) paddedSkyTop[paddedSkyIndex(lx, CHUNK_SIZE)] = nS.skyTop[lx];
+      if (nN?.generated) paddedSkyTop[paddedSkyIndex(lx, -1)] = nN.skyTop[(CHUNK_SIZE - 1) * CHUNK_SIZE + lx];
+    }
+    if (nNE?.generated) paddedSkyTop[paddedSkyIndex(CHUNK_SIZE, -1)] = nNE.skyTop[(CHUNK_SIZE - 1) * CHUNK_SIZE];
+    if (nNW?.generated) paddedSkyTop[paddedSkyIndex(-1, -1)] = nNW.skyTop[(CHUNK_SIZE - 1) * CHUNK_SIZE + (CHUNK_SIZE - 1)];
+    if (nSE?.generated) paddedSkyTop[paddedSkyIndex(CHUNK_SIZE, CHUNK_SIZE)] = nSE.skyTop[0];
+    if (nSW?.generated) paddedSkyTop[paddedSkyIndex(-1, CHUNK_SIZE)] = nSW.skyTop[CHUNK_SIZE - 1];
 
-            // Check horizontal neighbors for shoreline foam
-            const touchN = isSolidFast(lx, ly, lz - 1);
-            const touchS = isSolidFast(lx, ly, lz + 1);
-            const touchE = isSolidFast(lx + 1, ly, lz);
-            const touchW = isSolidFast(lx - 1, ly, lz);
+    // Collect compact local metadata slices (snowLayers, blockMeta, grazed, waterLevels)
+    const minX = baseWx - 1;
+    const maxX = baseWx + CHUNK_SIZE;
+    const minZ = baseWz - 1;
+    const maxZ = baseWz + CHUNK_SIZE;
 
-            for (const face of FACE_DIRS) {
-              const nlx = lx + face.dir[0];
-              const nly = ly + face.dir[1];
-              const nlz = lz + face.dir[2];
-
-              if (face.faceKind === 'side') {
-                const neighborUnloaded =
-                  (nlx >= CHUNK_SIZE && (!nE || !nE.generated)) ||
-                  (nlx < 0 && (!nW || !nW.generated)) ||
-                  (nlz >= CHUNK_SIZE && (!nS || !nS.generated)) ||
-                  (nlz < 0 && (!nN || !nN.generated));
-                if (neighborUnloaded) continue;
-              }
-
-              const neighborId = getFast(nlx, nly, nlz);
-
-              // Cull internal water-to-water / waterlogged-plant faces and faces buried against opaque solids
-              if (neighborId === BLOCK_IDS.WATER || isWaterLoggedPlant(neighborId)) continue;
-              const neighborDef = BLOCKS[neighborId];
-              if (neighborId !== BLOCK_IDS.AIR && neighborDef && !neighborDef.transparent) continue;
-
-              const vStart = wPos.length / 3;
-              for (let ci = 0; ci < 4; ci++) {
-                const c = face.corners[ci];
-                const fuv = face.uvs[ci];
-                const cy = c[1] > 0.5 ? topY : 0.0;
-                wPos.push(lx + c[0], ly + cy, lz + c[2]);
-                wNorm.push(face.dir[0], face.dir[1], face.dir[2]);
-                wUv.push(fuv[0], fuv[1]);
-                wDepth.push(depth);
-
-                // Shoreline foam & wave-lock on top surface vertices touching land
-                let foamVal = 0.0;
-                let waveMask = 0.0;
-                if (face.faceKind === 'top' && !hasWaterAbove) {
-                  const ox = c[0] === 0 ? -1 : 1;
-                  const oz = c[2] === 0 ? -1 : 1;
-                  const cornerTouchesSolid =
-                    (c[0] === 0 ? touchW : touchE) ||
-                    (c[2] === 0 ? touchN : touchS) ||
-                    isSolidFast(lx + ox, ly, lz + oz) ||
-                    isSolidFast(lx + ox, ly + 1, lz) ||
-                    isSolidFast(lx, ly + 1, lz + oz);
-                  foamVal = cornerTouchesSolid ? 1.0 : depth <= 1 ? 0.28 : 0.0;
-                  waveMask = cornerTouchesSolid ? 0.0 : 1.0;
-                } else if (face.faceKind === 'side' && c[1] > 0.5 && !hasWaterAbove) {
-                  foamVal = 0.25;
-                }
-                wFoam.push(foamVal);
-                wWaveMask.push(waveMask);
-              }
-              wIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-            }
-            continue;
-          }
-
-          const def = BLOCKS[bid];
-          if (!def) continue;
-
-          // Cross-Billboard plants (Tall Grass, Rose, Seagrass, Corals)
-          if (def.crossBillboard) {
-            const tile = def.tileTop;
-            const rect = getTileUVRect(tile, this.atlas);
-            const rw = rect.u1 - rect.u0;
-            const rh = rect.v1 - rect.v0;
-            const isSubmerged = isWaterLoggedPlant(bid);
-            const skyExposed = isSkyFast(lx, ly, lz) ? 1.0 : 0.45;
-            const tint: [number, number, number] = def.tintTop
-              ? this.sampleGrassTint(wx, wz, ly)
-              : [1.0, 1.0, 1.0];
-
-            const jx = (hash2D(wx, wz, 51) - 0.5) * 0.24;
-            const jz = (hash2D(wx, wz, 79) - 0.5) * 0.24;
-            const flowerScale =
-              bid === BLOCK_IDS.LAVENDER
-                ? 0.98
-                : bid === BLOCK_IDS.DANDELION || bid === BLOCK_IDS.DAISY
-                ? 0.86
-                : 0.93;
-            const topH = isSubmerged
-              ? 0.78 + hash2D(wx, wz, 137) * 0.24
-              : bid === BLOCK_IDS.TALL_GRASS
-              ? 0.95
-              : flowerScale + (hash2D(wx, wz, 137) - 0.5) * 0.08;
-            const topSway = isSubmerged ? (bid === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) : 1.0;
-            const planes: [[number, number], [number, number]][] = [
-              [[0.15, 0.15], [0.85, 0.85]],
-              [[0.15, 0.85], [0.85, 0.15]],
-            ];
-            for (const [p0, p1] of planes) {
-              const vStart = cPos.length / 3;
-              const pts: [number, number, number, number, number, number][] = [
-                [lx + p0[0] + jx, ly, lz + p0[1] + jz, rect.u0, rect.v1, 0.0],
-                [lx + p1[0] + jx, ly, lz + p1[1] + jz, rect.u1, rect.v1, 0.0],
-                [lx + p1[0] + jx, ly + topH, lz + p1[1] + jz, rect.u1, rect.v0, topSway],
-                [lx + p0[0] + jx, ly + topH, lz + p0[1] + jz, rect.u0, rect.v0, topSway],
-              ];
-              for (const [px, py, pz, u, v, sway] of pts) {
-                cPos.push(px, py, pz);
-                cNorm.push(0, 1, 0);
-                cUv.push(u, v);
-                cAO.push(sway > 0.1 ? 1.0 : 0.72);
-                cSky.push(skyExposed);
-                cTint.push(tint[0], tint[1], tint[2]);
-                cSway.push(sway);
-                cSnowWeight.push(0.0);
-                cUvRect.push(rect.u0, rect.v0, rw, rh);
-              }
-              cIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-            }
-            continue;
-          }
-
-          // Inset 3D Cactus Column ([CACTUS_INSET .. 1 - CACTUS_INSET] on X/Z)
-          if (bid === BLOCK_IDS.CACTUS) {
-            const cMin = CACTUS_INSET;
-            const cMax = 1.0 - CACTUS_INSET;
-            const sideRect = getTileUVRect(TILE_INDEX.CACTUS_SIDE, this.atlas);
-            const sideRw = sideRect.u1 - sideRect.u0;
-            const sideRh = sideRect.v1 - sideRect.v0;
-            const topRect = getTileUVRect(TILE_INDEX.CACTUS_TOP, this.atlas);
-            const topRw = topRect.u1 - topRect.u0;
-            const topRh = topRect.v1 - topRect.v0;
-
-            const cactusFaces: Array<{
-              dir: [number, number, number];
-              corners: [number, number, number][];
-              uvs: [number, number][];
-              rect: { u0: number; v0: number };
-              rw: number;
-              rh: number;
-              shade: number;
-              skip: boolean;
-            }> = [
-              // +Y Top (only when no cactus stacked directly above)
-              {
-                dir: [0, 1, 0],
-                corners: [
-                  [cMin, 1, cMax],
-                  [cMax, 1, cMax],
-                  [cMax, 1, cMin],
-                  [cMin, 1, cMin],
-                ],
-                uvs: [
-                  [0, 0],
-                  [1, 0],
-                  [1, 1],
-                  [0, 1],
-                ],
-                rect: topRect,
-                rw: topRw,
-                rh: topRh,
-                shade: 1.0,
-                skip: getFast(lx, ly + 1, lz) === BLOCK_IDS.CACTUS,
-              },
-              // -Y Bottom
-              {
-                dir: [0, -1, 0],
-                corners: [
-                  [cMin, 0, cMin],
-                  [cMax, 0, cMin],
-                  [cMax, 0, cMax],
-                  [cMin, 0, cMax],
-                ],
-                uvs: [
-                  [0, 0],
-                  [1, 0],
-                  [1, 1],
-                  [0, 1],
-                ],
-                rect: topRect,
-                rw: topRw,
-                rh: topRh,
-                shade: 0.58,
-                skip: getFast(lx, ly - 1, lz) === BLOCK_IDS.CACTUS || isOpaqueFast(lx, ly - 1, lz),
-              },
-              // +X East (inset)
-              {
-                dir: [1, 0, 0],
-                corners: [
-                  [cMax, 0, cMax],
-                  [cMax, 0, cMin],
-                  [cMax, 1, cMin],
-                  [cMax, 1, cMax],
-                ],
-                uvs: [
-                  [0, 1],
-                  [1, 1],
-                  [1, 0],
-                  [0, 0],
-                ],
-                rect: sideRect,
-                rw: sideRw,
-                rh: sideRh,
-                shade: 0.86,
-                skip: false,
-              },
-              // -X West (inset)
-              {
-                dir: [-1, 0, 0],
-                corners: [
-                  [cMin, 0, cMin],
-                  [cMin, 0, cMax],
-                  [cMin, 1, cMax],
-                  [cMin, 1, cMin],
-                ],
-                uvs: [
-                  [0, 1],
-                  [1, 1],
-                  [1, 0],
-                  [0, 0],
-                ],
-                rect: sideRect,
-                rw: sideRw,
-                rh: sideRh,
-                shade: 0.86,
-                skip: false,
-              },
-              // +Z South (inset)
-              {
-                dir: [0, 0, 1],
-                corners: [
-                  [cMin, 0, cMax],
-                  [cMax, 0, cMax],
-                  [cMax, 1, cMax],
-                  [cMin, 1, cMax],
-                ],
-                uvs: [
-                  [0, 1],
-                  [1, 1],
-                  [1, 0],
-                  [0, 0],
-                ],
-                rect: sideRect,
-                rw: sideRw,
-                rh: sideRh,
-                shade: 0.78,
-                skip: false,
-              },
-              // -Z North (inset)
-              {
-                dir: [0, 0, -1],
-                corners: [
-                  [cMax, 0, cMin],
-                  [cMin, 0, cMin],
-                  [cMin, 1, cMin],
-                  [cMax, 1, cMin],
-                ],
-                uvs: [
-                  [0, 1],
-                  [1, 1],
-                  [1, 0],
-                  [0, 0],
-                ],
-                rect: sideRect,
-                rw: sideRw,
-                rh: sideRh,
-                shade: 0.78,
-                skip: false,
-              },
-            ];
-
-            for (const cf of cactusFaces) {
-              if (cf.skip) continue;
-              const nlx = lx + cf.dir[0];
-              const nly = ly + cf.dir[1];
-              const nlz = lz + cf.dir[2];
-              const skyExposed = isSkyFast(nlx, nly, nlz) ? 1.0 : 0.36;
-              const vStart = oPos.length / 3;
-              for (let ci = 0; ci < 4; ci++) {
-                const c = cf.corners[ci];
-                const uv = cf.uvs[ci];
-                oPos.push(lx + c[0], ly + c[1], lz + c[2]);
-                oNorm.push(cf.dir[0], cf.dir[1], cf.dir[2]);
-                oUv.push(cf.rect.u0 + uv[0] * cf.rw, cf.rect.v0 + uv[1] * cf.rh);
-                oAO.push(cf.shade);
-                oSky.push(skyExposed);
-                oTint.push(1.0, 1.0, 1.0);
-                oSway.push(0.0);
-                oSnowWeight.push(0.0);
-                oUvRect.push(cf.rect.u0, cf.rect.v0, cf.rw, cf.rh);
-              }
-              oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-            }
-            continue;
-          }
-
-          // 3D Standing / Wall-Mounted Torch Post + Glowing Ember Crown
-          if (bid === BLOCK_IDS.TORCH) {
-            const facing = this.blockMeta.get(`${wx},${ly},${wz}`)?.facing ?? 'UP';
-            let bx0 = 0.5;
-            let by0 = 0.0;
-            let bz0 = 0.5;
-            let bx1 = 0.5;
-            let by1 = 0.62;
-            let bz1 = 0.5;
-            if (facing === 'E') {
-              bx0 = 0.06; by0 = 0.20; bz0 = 0.5;
-              bx1 = 0.30; by1 = 0.78; bz1 = 0.5;
-            } else if (facing === 'W') {
-              bx0 = 0.94; by0 = 0.20; bz0 = 0.5;
-              bx1 = 0.70; by1 = 0.78; bz1 = 0.5;
-            } else if (facing === 'S') {
-              bx0 = 0.5; by0 = 0.20; bz0 = 0.06;
-              bx1 = 0.5; by1 = 0.78; bz1 = 0.30;
-            } else if (facing === 'N') {
-              bx0 = 0.5; by0 = 0.20; bz0 = 0.94;
-              bx1 = 0.5; by1 = 0.78; bz1 = 0.70;
-            }
-
-            const rect = getTileUVRect(TILE_INDEX.TORCH, this.atlas);
-            const rw = rect.u1 - rect.u0;
-            const rh = rect.v1 - rect.v0;
-
-            const pushTorchPrism = (
-              px0: number,
-              py0: number,
-              pz0: number,
-              px1: number,
-              py1: number,
-              pz1: number,
-              w: number,
-              vTopFrac: number,
-              vBotFrac: number,
-              tintRGB: [number, number, number]
-            ) => {
-              const b00: [number, number, number] = [px0 - w, py0, pz0 - w];
-              const b10: [number, number, number] = [px0 + w, py0, pz0 - w];
-              const b11: [number, number, number] = [px0 + w, py0, pz0 + w];
-              const b01: [number, number, number] = [px0 - w, py0, pz0 + w];
-              const t00: [number, number, number] = [px1 - w, py1, pz1 - w];
-              const t10: [number, number, number] = [px1 + w, py1, pz1 - w];
-              const t11: [number, number, number] = [px1 + w, py1, pz1 + w];
-              const t01: [number, number, number] = [px1 - w, py1, pz1 + w];
-
-              const faces: Array<{
-                dir: [number, number, number];
-                corners: [number, number, number][];
-                uvs: [number, number][];
-                shade: number;
-              }> = [
-                {
-                  dir: [0, 1, 0],
-                  corners: [t01, t11, t10, t00],
-                  uvs: [
-                    [0.25, vTopFrac],
-                    [0.75, vTopFrac],
-                    [0.75, Math.min(vBotFrac, vTopFrac + 0.16)],
-                    [0.25, Math.min(vBotFrac, vTopFrac + 0.16)],
-                  ],
-                  shade: 1.0,
-                },
-                {
-                  dir: [0, -1, 0],
-                  corners: [b00, b10, b11, b01],
-                  uvs: [
-                    [0.3, Math.max(vTopFrac, vBotFrac - 0.14)],
-                    [0.7, Math.max(vTopFrac, vBotFrac - 0.14)],
-                    [0.7, vBotFrac],
-                    [0.3, vBotFrac],
-                  ],
-                  shade: 0.72,
-                },
-                {
-                  dir: [1, 0, 0],
-                  corners: [b11, b10, t10, t11],
-                  uvs: [
-                    [0.22, vBotFrac],
-                    [0.78, vBotFrac],
-                    [0.78, vTopFrac],
-                    [0.22, vTopFrac],
-                  ],
-                  shade: 0.96,
-                },
-                {
-                  dir: [-1, 0, 0],
-                  corners: [b00, b01, t01, t00],
-                  uvs: [
-                    [0.22, vBotFrac],
-                    [0.78, vBotFrac],
-                    [0.78, vTopFrac],
-                    [0.22, vTopFrac],
-                  ],
-                  shade: 0.96,
-                },
-                {
-                  dir: [0, 0, 1],
-                  corners: [b01, b11, t11, t01],
-                  uvs: [
-                    [0.22, vBotFrac],
-                    [0.78, vBotFrac],
-                    [0.78, vTopFrac],
-                    [0.22, vTopFrac],
-                  ],
-                  shade: 0.92,
-                },
-                {
-                  dir: [0, 0, -1],
-                  corners: [b10, b00, t00, t10],
-                  uvs: [
-                    [0.22, vBotFrac],
-                    [0.78, vBotFrac],
-                    [0.78, vTopFrac],
-                    [0.22, vTopFrac],
-                  ],
-                  shade: 0.92,
-                },
-              ];
-
-              for (const f of faces) {
-                const vStart = oPos.length / 3;
-                for (let ci = 0; ci < 4; ci++) {
-                  const c = f.corners[ci];
-                  const uv = f.uvs[ci];
-                  oPos.push(lx + c[0], ly + c[1], lz + c[2]);
-                  oNorm.push(f.dir[0], f.dir[1], f.dir[2]);
-                  oUv.push(rect.u0 + uv[0] * rw, rect.v0 + uv[1] * rh);
-                  oAO.push(f.shade);
-                  oSky.push(1.0);
-                  oTint.push(tintRGB[0], tintRGB[1], tintRGB[2]);
-                  oSway.push(0.0);
-                  oSnowWeight.push(0.0);
-                  oUvRect.push(rect.u0, rect.v0, rw, rh);
-                }
-                oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-              }
-            };
-
-            // Wooden handle + iron collar + coal ember tip
-            pushTorchPrism(bx0, by0, bz0, bx1, by1, bz1, 0.068, 0.04, 0.98, [1.22, 1.12, 0.96]);
-            // Glowing flame tuft crowning the torch head
-            pushTorchPrism(bx1, by1 - 0.01, bz1, bx1, by1 + 0.11, bz1, 0.048, 0.02, 0.22, [1.65, 1.38, 0.92]);
-            continue;
-          }
-
-          // Variable-height Fractional Snow Layer ([0 .. layers/8] on Y)
-          if (bid === BLOCK_IDS.SNOW_LAYER) {
-            const layers = this.getSnowLayers(wx, ly, wz);
-            const topH = getSnowLayerHeight(layers);
-            const rect = getTileUVRect(TILE_INDEX.SNOW, this.atlas);
-            const rw = rect.u1 - rect.u0;
-            const rh = rect.v1 - rect.v0;
-            const topSky = isSkyFast(lx, ly + 1, lz) ? 1.0 : 0.36;
-
-            for (const face of FACE_DIRS) {
-              const nlx = lx + face.dir[0];
-              const nly = ly + face.dir[1];
-              const nlz = lz + face.dir[2];
-              const neighborId = getFast(nlx, nly, nlz);
-
-              let botH = 0.0;
-              if (face.faceKind === 'top') {
-                if (layers >= SNOW_MAX_LAYERS && neighborId !== BLOCK_IDS.AIR && !(BLOCKS[neighborId]?.transparent)) {
-                  continue;
-                }
-              } else if (face.faceKind === 'bottom') {
-                if (neighborId !== BLOCK_IDS.AIR && !(BLOCKS[neighborId]?.transparent)) continue;
-              } else {
-                if (neighborId !== BLOCK_IDS.AIR && !(BLOCKS[neighborId]?.transparent)) continue;
-                if (neighborId === BLOCK_IDS.SNOW_LAYER) {
-                  const nLayers = this.getSnowLayers(baseWx + nlx, nly, baseWz + nlz);
-                  if (nLayers >= layers) continue;
-                  botH = getSnowLayerHeight(nLayers);
-                }
-              }
-
-              const skyExposed = face.faceKind === 'top' ? topSky : isSkyFast(nlx, nly, nlz) ? 1.0 : 0.36;
-              const vStart = oPos.length / 3;
-              for (let ci = 0; ci < 4; ci++) {
-                const c = face.corners[ci];
-                const fuv = face.uvs[ci];
-                const cy = face.faceKind === 'top' ? topH : face.faceKind === 'bottom' ? 0.0 : c[1] > 0.5 ? topH : botH;
-                const uCoord = fuv[0];
-                const vCoord =
-                  face.faceKind === 'side' ? (c[1] > 0.5 ? 1.0 - topH : 1.0 - botH) : fuv[1];
-
-                oPos.push(lx + c[0], ly + cy, lz + c[2]);
-                oNorm.push(face.dir[0], face.dir[1], face.dir[2]);
-                oUv.push(rect.u0 + uCoord * rw, rect.v0 + vCoord * rh);
-
-                // Contact AO along neighboring walls / snow banks
-                let aoVal = 1.0;
-                const sdx = c[0] === 0 ? -1 : 1;
-                const sdz = c[2] === 0 ? -1 : 1;
-                if (face.faceKind === 'top') {
-                  const aoY = layers >= SNOW_MAX_LAYERS ? ly + 1 : ly;
-                  const s1 = isOpaqueFast(lx + sdx, aoY, lz);
-                  const s2 = isOpaqueFast(lx, aoY, lz + sdz);
-                  const cr = isOpaqueFast(lx + sdx, aoY, lz + sdz);
-                  aoVal = this.vertexAO(s1, s2, cr);
-                } else if (face.faceKind === 'side') {
-                  const sdy = c[1] === 0 ? -1 : 1;
-                  if (face.dir[0] !== 0) {
-                    const s1 = isOpaqueFast(nlx, ly + sdy, lz);
-                    const s2 = isOpaqueFast(nlx, ly, lz + sdz);
-                    const cr = isOpaqueFast(nlx, ly + sdy, lz + sdz);
-                    aoVal = this.vertexAO(s1, s2, cr);
-                  } else {
-                    const s1 = isOpaqueFast(lx + sdx, ly, nlz);
-                    const s2 = isOpaqueFast(lx, ly + sdy, nlz);
-                    const cr = isOpaqueFast(lx + sdx, ly + sdy, nlz);
-                    aoVal = this.vertexAO(s1, s2, cr);
-                  }
-                }
-                const combinedAO = clamp(aoVal * face.shade, 0.34, 1.0);
-                _cornerAOs[ci] = combinedAO;
-                oAO.push(combinedAO);
-                oSky.push(skyExposed);
-                oTint.push(1.0, 1.0, 1.0);
-                oSway.push(0.0);
-                oSnowWeight.push(0.0);
-                oUvRect.push(rect.u0, rect.v0, rw, rh);
-              }
-              if (_cornerAOs[0] + _cornerAOs[2] > _cornerAOs[1] + _cornerAOs[3]) {
-                oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-              } else {
-                oIdx.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
-              }
-            }
-            continue;
-          }
-
-          const isCutout = bid === BLOCK_IDS.LEAVES;
-          const posArr = isCutout ? cPos : oPos;
-          const normArr = isCutout ? cNorm : oNorm;
-          const uvArr = isCutout ? cUv : oUv;
-          const aoArr = isCutout ? cAO : oAO;
-          const skyArr = isCutout ? cSky : oSky;
-          const tintArr = isCutout ? cTint : oTint;
-          const swayArr = isCutout ? cSway : oSway;
-          const snowWeightArr = isCutout ? cSnowWeight : oSnowWeight;
-          const rectArr = isCutout ? cUvRect : oUvRect;
-          const idxArr = isCutout ? cIdx : oIdx;
-
-          for (const face of FACE_DIRS) {
-            const nlx = lx + face.dir[0];
-            const nly = ly + face.dir[1];
-            const nlz = lz + face.dir[2];
-
-            const neighborId = getFast(nlx, nly, nlz);
-            const neighborTransparent = neighborId === BLOCK_IDS.AIR || (BLOCKS[neighborId]?.transparent ?? false);
-            if (!neighborTransparent) continue;
-            // Cull internal faces between adjacent leaves selectively
-            if (isCutout && neighborId === BLOCK_IDS.LEAVES && (face.dir[1] < 0 || hash3D(wx, ly, wz, 7) > 0.35)) {
-              continue;
-            }
-
-            let tileIdx =
-              face.faceKind === 'top'
-                ? def.tileTop
-                : face.faceKind === 'bottom'
-                ? def.tileBottom
-                : def.tileSide;
-            if (face.faceKind === 'side' && def.tileFront !== undefined) {
-              const meta = this.blockMeta.get(`${wx},${ly},${wz}`);
-              const frontDir = meta?.facing ?? 'S';
-              if (face.cardinal === frontDir) {
-                tileIdx = meta?.lit && def.tileFrontLit !== undefined ? def.tileFrontLit : def.tileFront;
-              }
-            }
-            const rect = getTileUVRect(tileIdx, this.atlas);
-            const rw = rect.u1 - rect.u0;
-            const rh = rect.v1 - rect.v0;
-
-            const skyExposed = bid === BLOCK_IDS.RUIN_LANTERN ? 1.0 : isSkyFast(nlx, nly, nlz) ? 1.0 : 0.32;
-            const useTint = (def.tintTop && face.faceKind === 'top') || bid === BLOCK_IDS.LEAVES;
-            const tint: [number, number, number] = useTint
-              ? this.sampleGrassTint(wx, wz, ly)
-              : [1.0, 1.0, 1.0];
-
-            const vStart = posArr.length / 3;
-
-            for (let ci = 0; ci < 4; ci++) {
-              const c = face.corners[ci];
-              const uv = face.uvs[ci];
-              posArr.push(lx + c[0], ly + c[1], lz + c[2]);
-              normArr.push(face.dir[0], face.dir[1], face.dir[2]);
-              uvArr.push(rect.u0 + uv[0] * rw, rect.v0 + uv[1] * rh);
-
-              // 3-Neighbor Vertex AO sampling in the plane adjacent to face
-              let aoVal = 1.0;
-              if (!isCutout && bid !== BLOCK_IDS.RUIN_LANTERN) {
-                const sdx = c[0] === 0 ? -1 : 1;
-                const sdy = c[1] === 0 ? -1 : 1;
-                const sdz = c[2] === 0 ? -1 : 1;
-                if (face.dir[1] !== 0) {
-                  const s1 = isOpaqueFast(lx + sdx, nly, lz);
-                  const s2 = isOpaqueFast(lx, nly, lz + sdz);
-                  const cr = isOpaqueFast(lx + sdx, nly, lz + sdz);
-                  aoVal = this.vertexAO(s1, s2, cr);
-                } else if (face.dir[0] !== 0) {
-                  const s1 = isOpaqueFast(nlx, ly + sdy, lz);
-                  const s2 = isOpaqueFast(nlx, ly, lz + sdz);
-                  const cr = isOpaqueFast(nlx, ly + sdy, lz + sdz);
-                  aoVal = this.vertexAO(s1, s2, cr);
-                } else {
-                  const s1 = isOpaqueFast(lx + sdx, ly, nlz);
-                  const s2 = isOpaqueFast(lx, ly + sdy, nlz);
-                  const cr = isOpaqueFast(lx + sdx, ly + sdy, nlz);
-                  aoVal = this.vertexAO(s1, s2, cr);
-                }
-              }
-              const combinedAO = bid === BLOCK_IDS.RUIN_LANTERN ? 1.0 : clamp(aoVal * face.shade, 0.28, 1.0);
-              _cornerAOs[ci] = combinedAO;
-              aoArr.push(combinedAO);
-              skyArr.push(skyExposed);
-              tintArr.push(tint[0], tint[1], tint[2]);
-              swayArr.push(isCutout ? 0.16 : 0.0);
-              snowWeightArr.push(bid === BLOCK_IDS.LEAVES ? 1.0 : 0.0);
-              rectArr.push(rect.u0, rect.v0, rw, rh);
-            }
-
-            // Flip quad diagonal to avoid AO anisotropy artifacts
-            if (_cornerAOs[0] + _cornerAOs[2] > _cornerAOs[1] + _cornerAOs[3]) {
-              idxArr.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-            } else {
-              idxArr.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
-            }
-          }
+    const snowLayers: Array<[number, number, number, number]> = [];
+    if (this.snowLayers.size > 0) {
+      for (const [posKey, layers] of this.snowLayers.entries()) {
+        const parts = posKey.split(',');
+        const wx = Number(parts[0]);
+        const wy = Number(parts[1]);
+        const wz = Number(parts[2]);
+        if (wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ) {
+          snowLayers.push([wx, wy, wz, layers]);
         }
       }
     }
 
-    if (oPos.length > 0) {
-      const geo = this.buildBufferGeo(oPos, oNorm, oUv, oAO, oSky, oTint, oSway, oSnowWeight, oUvRect, oIdx);
+    const blockMeta: Array<[number, number, number, 'UP' | 'N' | 'S' | 'E' | 'W', boolean]> = [];
+    if (this.blockMeta.size > 0) {
+      for (const [posKey, meta] of this.blockMeta.entries()) {
+        const parts = posKey.split(',');
+        const wx = Number(parts[0]);
+        const wy = Number(parts[1]);
+        const wz = Number(parts[2]);
+        if (wx >= baseWx && wx < baseWx + CHUNK_SIZE && wz >= baseWz && wz < baseWz + CHUNK_SIZE) {
+          blockMeta.push([wx, wy, wz, meta.facing ?? 'S', Boolean(meta.lit)]);
+        }
+      }
+    }
+
+    const grazed: Array<[number, number, number]> = [];
+    if (this.grazedAt.size > 0) {
+      for (const posKey of this.grazedAt.keys()) {
+        const parts = posKey.split(',');
+        const wx = Number(parts[0]);
+        const wy = Number(parts[1]);
+        const wz = Number(parts[2]);
+        if (wx >= baseWx && wx < baseWx + CHUNK_SIZE && wz >= baseWz && wz < baseWz + CHUNK_SIZE) {
+          grazed.push([wx, wy, wz]);
+        }
+      }
+    }
+
+    const waterLevels: Array<[number, number, number, number]> = [];
+    if (this.waterLevels.size > 0) {
+      for (const [posKey, lvl] of this.waterLevels.entries()) {
+        const parts = posKey.split(',');
+        const wx = Number(parts[0]);
+        const wy = Number(parts[1]);
+        const wz = Number(parts[2]);
+        if (wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ) {
+          waterLevels.push([wx, wy, wz, lvl]);
+        }
+      }
+    }
+
+    return {
+      cx: chunk.cx,
+      cz: chunk.cz,
+      seed: this.seed,
+      paddedBlocks,
+      paddedSkyTop,
+      paddedBlockLight,
+      neighborLoadedMask,
+      atlasLayout: this.getAtlasLayout(),
+      snowLayers,
+      blockMeta,
+      grazed,
+      waterLevels,
+    };
+  }
+
+  public meshChunk(chunk: Chunk): void {
+    chunk.dirty = false;
+    chunk.priorityMesh = false;
+    chunk.lastMeshedVersion = chunk.version;
+    this.workerPendingMesh.delete(chunk.key);
+    const input = this.buildChunkMeshInput(chunk);
+    const result = buildChunkMeshBuffers(input);
+    this.applyChunkMeshResult(chunk, result);
+  }
+
+  private applyChunkMeshResult(chunk: Chunk, result: ChunkMeshResult): void {
+    this.disposeChunkMeshes(chunk);
+    const baseWx = chunk.cx * CHUNK_SIZE;
+    const baseWz = chunk.cz * CHUNK_SIZE;
+
+    if (result.opaque) {
+      const geo = this.buildBufferGeoFromTyped(result.opaque);
       const mesh = new THREE.Mesh(geo, this.opaqueMat);
       mesh.position.set(baseWx, 0, baseWz);
       mesh.castShadow = true;
@@ -2300,8 +1918,8 @@ export class VoxelWorld {
       this.sceneGroup.add(mesh);
     }
 
-    if (cPos.length > 0) {
-      const geo = this.buildBufferGeo(cPos, cNorm, cUv, cAO, cSky, cTint, cSway, cSnowWeight, cUvRect, cIdx);
+    if (result.cutout) {
+      const geo = this.buildBufferGeoFromTyped(result.cutout);
       const mesh = new THREE.Mesh(geo, this.cutoutMat);
       mesh.position.set(baseWx, 0, baseWz);
       mesh.castShadow = true;
@@ -2312,16 +1930,8 @@ export class VoxelWorld {
       this.sceneGroup.add(mesh);
     }
 
-    if (wPos.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(wPos, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(wNorm, 3));
-      geo.setAttribute('uv', new THREE.Float32BufferAttribute(wUv, 2));
-      geo.setAttribute('aDepth', new THREE.Float32BufferAttribute(wDepth, 1));
-      geo.setAttribute('aFoam', new THREE.Float32BufferAttribute(wFoam, 1));
-      geo.setAttribute('aWaveMask', new THREE.Float32BufferAttribute(wWaveMask, 1));
-      geo.setIndex(wIdx);
-      geo.computeBoundingSphere();
+    if (result.water) {
+      const geo = this.buildWaterGeoFromTyped(result.water);
       const mesh = new THREE.Mesh(geo, this.waterMat);
       mesh.position.set(baseWx, 0, baseWz);
       mesh.renderOrder = 2;
@@ -2330,6 +1940,37 @@ export class VoxelWorld {
       chunk.waterMesh = mesh;
       this.sceneGroup.add(mesh);
     }
+  }
+
+  private buildBufferGeoFromTyped(buf: SolidMeshBuffers): THREE.BufferGeometry {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(buf.pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(buf.norm, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(buf.uv, 2));
+    geo.setAttribute('aAO', new THREE.BufferAttribute(buf.ao, 1));
+    geo.setAttribute('aSkyOcc', new THREE.BufferAttribute(buf.sky, 1));
+    geo.setAttribute('aBlockLight', new THREE.BufferAttribute(buf.blockLight, 1));
+    geo.setAttribute('aTint', new THREE.BufferAttribute(buf.tint, 3));
+    geo.setAttribute('aSway', new THREE.BufferAttribute(buf.sway, 1));
+    geo.setAttribute('aSnowWeight', new THREE.BufferAttribute(buf.snowWeight, 1));
+    geo.setAttribute('aUvRect', new THREE.BufferAttribute(buf.uvRect, 4));
+    geo.setIndex(new THREE.BufferAttribute(buf.idx, 1));
+    geo.computeBoundingSphere();
+    return geo;
+  }
+
+  private buildWaterGeoFromTyped(buf: WaterMeshBuffers): THREE.BufferGeometry {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(buf.pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(buf.norm, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(buf.uv, 2));
+    geo.setAttribute('aDepth', new THREE.BufferAttribute(buf.depth, 1));
+    geo.setAttribute('aFoam', new THREE.BufferAttribute(buf.foam, 1));
+    geo.setAttribute('aWaveMask', new THREE.BufferAttribute(buf.waveMask, 1));
+    geo.setAttribute('aBlockLight', new THREE.BufferAttribute(buf.blockLight, 1));
+    geo.setIndex(new THREE.BufferAttribute(buf.idx, 1));
+    geo.computeBoundingSphere();
+    return geo;
   }
 
   private buildBufferGeo(
@@ -2350,6 +1991,7 @@ export class VoxelWorld {
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
     geo.setAttribute('aAO', new THREE.Float32BufferAttribute(ao, 1));
     geo.setAttribute('aSkyOcc', new THREE.Float32BufferAttribute(sky, 1));
+    geo.setAttribute('aBlockLight', new THREE.BufferAttribute(new Float32Array(pos.length / 3), 1));
     geo.setAttribute('aTint', new THREE.Float32BufferAttribute(tint, 3));
     geo.setAttribute('aSway', new THREE.Float32BufferAttribute(sway, 1));
     geo.setAttribute('aSnowWeight', new THREE.Float32BufferAttribute(snowWeight, 1));
@@ -2378,6 +2020,10 @@ export class VoxelWorld {
   }
 
   public dispose(): void {
+    this.workerPendingGen.clear();
+    this.workerPendingMesh.clear();
+    this.genQueue = [];
+    this.queuedSet.clear();
     for (const fb of this.fallingBlocks) {
       this.sceneGroup.remove(fb.mesh);
     }
@@ -2392,8 +2038,8 @@ export class VoxelWorld {
     this.chunks.clear();
   }
 
-  // Fast Amanatides-Woo DDA Voxel Raycast (passes through Air and Water)
-  public raycast(origin: THREE.Vector3, dir: THREE.Vector3, maxDist: number): RaycastHit | null {
+  // Fast Amanatides-Woo DDA Voxel Raycast (passes through Air, and optionally Water)
+  public raycast(origin: THREE.Vector3, dir: THREE.Vector3, maxDist: number, includeWater = false): RaycastHit | null {
     const dx = dir.x;
     const dy = dir.y;
     const dz = dir.z;
@@ -2425,7 +2071,7 @@ export class VoxelWorld {
     for (let step = 0; step < 96 && dist <= maxDist; step++) {
       if (by >= 0 && by < CHUNK_HEIGHT) {
         const bid = this.getBlock(bx, by, bz);
-        if (bid !== BLOCK_IDS.AIR && bid !== BLOCK_IDS.WATER) {
+        if (bid !== BLOCK_IDS.AIR && (includeWater || bid !== BLOCK_IDS.WATER)) {
           if (bid === BLOCK_IDS.SNOW_LAYER) {
             const topY = by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz));
             const invX = vx !== 0 ? 1 / vx : 1e9;

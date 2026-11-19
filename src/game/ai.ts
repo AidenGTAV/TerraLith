@@ -43,11 +43,16 @@ import {
   stepTurtleLifecycle,
   type TurtleLifecycleState,
 } from './turtle';
-import { computeHostileNightCap, getSnowLayerHeight } from './rules';
+import { computeAnimalWaterMotion, computeHostileNightCap, getSnowLayerHeight } from './rules';
 import { type VoxelWorld } from './world';
 import { type ParticleSystem } from './particles';
 import { type ProceduralAudioEngine } from './audio';
-import { type DirectorSavedStats, type PlayerProfileStats, computePreferredStyle } from './storage';
+import {
+  type DirectorSavedStats,
+  type PlayerProfileStats,
+  type SavedMob,
+  computePreferredStyle,
+} from './storage';
 
 const _turtleSandCol = new THREE.Color(0xe5cd92);
 const _turtleShellCol = new THREE.Color(0xf4ecd6);
@@ -171,6 +176,10 @@ export interface AIAgent {
   panicUntil: number;
   sleepPhase: boolean;
   eggTimer: number;
+  knockbackTimer?: number;
+  swimHeading?: number;
+  swimTurnTimer?: number;
+  lastSplashTime?: number;
 
   // Animation timers
   walkPhase: number;
@@ -323,7 +332,15 @@ export class PathServer {
     return performance.now() - t0;
   }
 
-  private findColumnFloor(world: VoxelWorld, bx: number, bz: number, refY: number, maxUp: number, maxDown: number): number | null {
+  private findColumnFloor(
+    world: VoxelWorld,
+    bx: number,
+    bz: number,
+    refY: number,
+    maxUp: number,
+    maxDown: number,
+    allowWater = false
+  ): number | null {
     const base = Math.floor(refY);
     for (let dy = maxUp; dy >= -maxDown; dy--) {
       const y = base + dy;
@@ -334,6 +351,17 @@ export class PathServer {
       const feetClear = !world.isSolid(bx, y, bz) && feetBlock !== BLOCK_IDS.WATER;
       const headClear = !world.isSolid(bx, y + 1, bz) && headBlock !== BLOCK_IDS.WATER;
       if (belowSolid && feetClear && headClear) return y;
+    }
+    if (allowWater) {
+      for (let dy = maxUp + 1; dy >= -maxDown; dy--) {
+        const y = base + dy;
+        if (y <= 1 || y >= CHUNK_HEIGHT - 2) continue;
+        const blockAt = world.getBlock(bx, y, bz);
+        const aboveBlock = world.getBlock(bx, y + 1, bz);
+        if (blockAt === BLOCK_IDS.WATER && !world.isSolid(bx, y + 1, bz) && aboveBlock !== BLOCK_IDS.WATER) {
+          return y;
+        }
+      }
     }
     return null;
   }
@@ -377,7 +405,11 @@ export class PathServer {
     const open: Array<{ x: number; y: number; z: number; g: number; f: number; parent: number }> = [];
     const closed = new Map<string, number>();
 
-    const startY = this.findColumnFloor(world, sx, sz, sy, 1, 2) ?? sy;
+    const startInWater =
+      world.getBlock(sx, sy, sz) === BLOCK_IDS.WATER ||
+      world.getBlock(sx, Math.floor(req.start.y + 0.4), sz) === BLOCK_IDS.WATER ||
+      world.getBlock(sx, sy - 1, sz) === BLOCK_IDS.WATER;
+    const startY = this.findColumnFloor(world, sx, sz, sy, 2, 2, startInWater) ?? sy;
     open.push({
       x: sx,
       y: startY,
@@ -428,14 +460,17 @@ export class PathServer {
           if (world.isSolid(cur.x + dx, cur.y, cur.z) || world.isSolid(cur.x, cur.y, cur.z + dz)) continue;
         }
 
-        const ny = this.findColumnFloor(world, nx, nz, cur.y, 1, req.allowTwoBlockDrop ? 2 : 1);
+        const ny = this.findColumnFloor(world, nx, nz, cur.y, 1, req.allowTwoBlockDrop ? 2 : 1, startInWater);
         let stepCost = dx !== 0 && dz !== 0 ? 1.414 : 1.0;
 
         if (ny === null) continue;
-        // Animals avoid steep cliffs > 2 ahead
-        if (!req.allowTwoBlockDrop && !world.isSolid(nx, ny - 2, nz) && !world.isSolid(nx, ny - 1, nz)) {
+        const tileIsWater = world.getBlock(nx, ny, nz) === BLOCK_IDS.WATER;
+        // Animals avoid steep cliffs > 2 ahead on dry land
+        if (!tileIsWater && !req.allowTwoBlockDrop && !world.isSolid(nx, ny - 2, nz) && !world.isSolid(nx, ny - 1, nz)) {
           continue;
         }
+        // Prefer dry shore over staying in water so swimming animals naturally head for land
+        if (tileIsWater) stepCost += 2.2;
 
         const nk = `${nx},${ny},${nz}`;
         if (closed.has(nk)) continue;
@@ -688,6 +723,116 @@ export class AIManager {
 
     // Spawn coastal seagulls over nearby water & land songbirds over meadows/forests
     this.spawnBirdsNear(playerPos, 3, 4);
+  }
+
+  public exportMobs(centerPos: THREE.Vector3, maxDistance = 96, maxCount = 64): SavedMob[] {
+    const maxDistSq = maxDistance * maxDistance;
+    const candidates: Array<{ distSq: number; agent: AIAgent }> = [];
+    for (const a of this.agents) {
+      if (a.dead) continue;
+      const dx = a.pos.x - centerPos.x;
+      const dz = a.pos.z - centerPos.z;
+      const distSq = dx * dx + dz * dz;
+      if (distSq > maxDistSq) continue;
+      candidates.push({ distSq, agent: a });
+    }
+    candidates.sort((a, b) => a.distSq - b.distSq);
+
+    const out: SavedMob[] = [];
+    for (let i = 0; i < Math.min(candidates.length, maxCount); i++) {
+      const a = candidates[i].agent;
+      const entry: SavedMob = {
+        kind: a.kind,
+        species: a.species,
+        x: Math.round(a.pos.x * 100) / 100,
+        y: Math.round(a.pos.y * 100) / 100,
+        z: Math.round(a.pos.z * 100) / 100,
+        yaw: Math.round(a.yaw * 1000) / 1000,
+        hp: Math.round(a.hp * 10) / 10,
+      };
+      if (a.isBaby) entry.isBaby = true;
+      if (a.kind === 'skeleton' && a.skeletonWeapon) entry.skeletonWeapon = a.skeletonWeapon;
+      if (a.age > 0) entry.age = Math.round(a.age * 10) / 10;
+      if (a.playerFamiliarity > 0) {
+        entry.playerFamiliarity = Math.round(a.playerFamiliarity * 100) / 100;
+      }
+      if (a.kind === 'turtle' && a.turtle) {
+        if (a.turtle.homeBeachPos) {
+          entry.homeBeach = [
+            Math.round(a.turtle.homeBeachPos.x * 100) / 100,
+            Math.round(a.turtle.homeBeachPos.y * 100) / 100,
+            Math.round(a.turtle.homeBeachPos.z * 100) / 100,
+          ];
+        }
+        if (a.turtle.phase === 'nesting' || a.turtle.eggCooldown <= 0) {
+          entry.hasEggClutch = true;
+        }
+      }
+      out.push(entry);
+    }
+    return out;
+  }
+
+  public loadSavedMobs(savedMobs: SavedMob[]): number {
+    let restored = 0;
+    const validAnimals = new Set<AnimalSpecies>(['pig', 'cow', 'sheep', 'chicken']);
+    const validFish = new Set<FishSpecies>(['cod', 'salmon', 'clownfish', 'pufferfish']);
+    const validBirds = new Set<BirdSpecies>(['seagull', 'songbird']);
+
+    for (const m of savedMobs) {
+      if (!Number.isFinite(m.x) || !Number.isFinite(m.y) || !Number.isFinite(m.z)) continue;
+      const pos = new THREE.Vector3(m.x, clamp(m.y, 1, CHUNK_HEIGHT - 2), m.z);
+      let agent: AIAgent | null = null;
+
+      if (m.kind === 'animal') {
+        const sp = validAnimals.has(m.species as AnimalSpecies)
+          ? (m.species as AnimalSpecies)
+          : 'sheep';
+        agent = this.spawnAnimal(sp, pos, Boolean(m.isBaby));
+      } else if (m.kind === 'zombie') {
+        agent = this.spawnZombie(pos);
+      } else if (m.kind === 'skeleton') {
+        const weapon: SkeletonWeapon = m.skeletonWeapon === 'bow' || m.skeletonWeapon === 'sword' ? m.skeletonWeapon : 'bow';
+        agent = this.spawnSkeleton(pos, weapon);
+      } else if (m.kind === 'fish') {
+        const sp = validFish.has(m.species as FishSpecies) ? (m.species as FishSpecies) : 'cod';
+        agent = this.spawnFish(sp, pos);
+      } else if (m.kind === 'dolphin') {
+        agent = this.spawnDolphin(pos);
+      } else if (m.kind === 'turtle') {
+        const home = m.homeBeach
+          ? new THREE.Vector3(m.homeBeach[0], m.homeBeach[1], m.homeBeach[2])
+          : pos;
+        agent = this.spawnTurtle(pos, Boolean(m.isBaby), home, Boolean(m.hasEggClutch));
+      } else if (m.kind === 'bird') {
+        const sp = validBirds.has(m.species as BirdSpecies) ? (m.species as BirdSpecies) : 'songbird';
+        agent = this.spawnBird(sp, pos);
+      }
+
+      if (!agent) continue;
+
+      agent.yaw = Number.isFinite(m.yaw) ? m.yaw : 0;
+      agent.rig.root.rotation.y = agent.yaw;
+      agent.hp = clamp(Number.isFinite(m.hp) ? m.hp : agent.maxHp, 0.5, agent.maxHp);
+      if (typeof m.age === 'number' && Number.isFinite(m.age) && m.age >= 0) {
+        agent.age = m.age;
+      }
+      if (typeof m.playerFamiliarity === 'number' && Number.isFinite(m.playerFamiliarity)) {
+        agent.playerFamiliarity = clamp(m.playerFamiliarity, 0, 1);
+      }
+
+      const cx = Math.floor(pos.x / CHUNK_SIZE);
+      const cz = Math.floor(pos.z / CHUNK_SIZE);
+      const ck = `${cx},${cz}`;
+      if (agent.kind === 'animal') this.populatedWildlifeChunks.add(ck);
+      else if (agent.kind === 'fish') this.populatedFishChunks.add(ck);
+      else if (agent.kind === 'dolphin') this.populatedDolphinChunks.add(ck);
+      else if (agent.kind === 'turtle') this.populatedTurtleChunks.add(ck);
+      else if (agent.kind === 'bird') this.populatedBirdChunks.add(ck);
+
+      restored++;
+    }
+    return restored;
   }
 
   public spawnFish(species: FishSpecies, pos: THREE.Vector3): AIAgent {
@@ -1427,13 +1572,26 @@ export class AIManager {
     agent.hitFlashTimer = 0.14;
     this.audio.playDamage(agent.pos);
 
-    // Push knockback away from attacker
+    // Push knockback away from attacker (works crisply both on land and in water)
+    const inWater =
+      this.world.isWater(agent.pos.x, agent.pos.y + 0.08, agent.pos.z) ||
+      this.world.isWater(agent.pos.x, agent.pos.y + 0.42, agent.pos.z);
+    agent.sleepPhase = false;
     const push = new THREE.Vector3().subVectors(agent.pos, attackerPos).setY(0);
-    if (push.lengthSq() > 0.001) push.normalize();
-    agent.vel.x = push.x * 5.2;
-    agent.vel.z = push.z * 5.2;
-    agent.vel.y = 3.2;
+    if (push.lengthSq() > 0.001) {
+      push.normalize();
+    } else {
+      push.set(Math.sin(agent.yaw), 0, Math.cos(agent.yaw));
+    }
+    const kbSpeed = inWater ? 6.8 : 5.5;
+    agent.vel.x = push.x * kbSpeed;
+    agent.vel.z = push.z * kbSpeed;
+    agent.vel.y = inWater ? 2.5 : 3.4;
+    agent.knockbackTimer = inWater ? 0.52 : 0.34;
     agent.onGround = false;
+    if (inWater) {
+      this.particles.spawnBurst(agent.pos.x, agent.pos.y + 0.5, agent.pos.z, _turtleSplashCol, 10, 3.2, 0.14, 0.5);
+    }
 
     // Record local danger node (§8, §9)
     agent.dangerMap.push({
@@ -2358,7 +2516,7 @@ export class AIManager {
         const prevDraw = a.bowDrawTimer;
         a.bowDrawTimer += dt;
         if (prevDraw === 0) {
-          this.audio.playBowDraw(a.pos);
+          this.audio.playBowDraw(a.pos, 'hostiles');
         }
         if (a.bowDrawTimer >= AI_CONFIG.skeletonDrawDurationSec) {
           a.bowDrawTimer = 0;
@@ -2378,7 +2536,7 @@ export class AIManager {
           dir.z += (Math.random() - 0.5) * 0.085;
           dir.normalize();
 
-          this.audio.playBowShoot(0.85, origin);
+          this.audio.playBowShoot(0.85, origin, 'hostiles');
           this.emitSound(origin, 'bow_shoot', 0.9, a.id);
           onShootArrow?.(origin, dir, 24.0, AI_CONFIG.skeletonArrowDamage, a.id);
         }
@@ -2773,42 +2931,173 @@ export class AIManager {
       a.stuckTimer = 0;
     }
 
-    // Apply horizontal velocity & step-up / water buoyancy / gravity
-    const inWater = this.world.isWater(a.pos.x, a.pos.y + 0.35, a.pos.z);
-    const speedDrag = inWater ? 0.68 : 1.0;
-    a.vel.x = THREE.MathUtils.lerp(a.vel.x, desiredVx * speedDrag, Math.min(1, dt * 8));
-    a.vel.z = THREE.MathUtils.lerp(a.vel.z, desiredVz * speedDrag, Math.min(1, dt * 8));
+    // Detect water immersion & exact water surface elevation
+    const feetInWater = this.world.isWater(a.pos.x, a.pos.y + 0.08, a.pos.z);
+    const chestInWater = this.world.isWater(a.pos.x, a.pos.y + 0.42, a.pos.z);
+    const inWater = feetInWater || chestInWater;
+    let waterSurfaceY = WATER_LEVEL + 0.88;
     if (inWater) {
-      a.vel.y = THREE.MathUtils.clamp(a.vel.y + 30.0 * dt, -4.0, 2.8);
+      a.sleepPhase = false;
+      let wy = Math.floor(a.pos.y + 0.42);
+      while (wy < CHUNK_HEIGHT - 2 && this.world.isWater(a.pos.x, wy + 1, a.pos.z)) {
+        wy++;
+      }
+      waterSurfaceY = wy + 0.88;
+
+      // Active swimming steering when in water so animals never splash idly in place
+      const hasDesiredDir = Math.hypot(desiredVx, desiredVz) > 0.25;
+      const isPanicked = a.panicUntil > this.simTime || a.currentAction === 'flee';
+      const targetSwimSpeed = isPanicked ? 3.25 : a.kind === 'animal' ? 1.95 : 2.15;
+
+      if (!hasDesiredDir) {
+        if (isPanicked) {
+          const awayX = a.pos.x - playerPos.x;
+          const awayZ = a.pos.z - playerPos.z;
+          const awayLen = Math.hypot(awayX, awayZ);
+          if (awayLen > 0.05) {
+            desiredVx = (awayX / awayLen) * targetSwimSpeed;
+            desiredVz = (awayZ / awayLen) * targetSwimSpeed;
+            a.swimHeading = Math.atan2(desiredVx, desiredVz);
+          }
+        } else {
+          // Look for nearby dry shore within 9 blocks first, otherwise cruise along swimHeading
+          a.swimTurnTimer = (a.swimTurnTimer ?? 0) - dt;
+          if (a.swimHeading === undefined || a.swimTurnTimer <= 0) {
+            let bestShoreDir: [number, number] | null = null;
+            let bestShoreDist = Infinity;
+            const bx0 = Math.floor(a.pos.x);
+            const bz0 = Math.floor(a.pos.z);
+            for (let r = 2; r <= 9; r += 2) {
+              for (let s = 0; s < 8; s++) {
+                const ang = (s * Math.PI) / 4;
+                const sx = bx0 + Math.round(Math.cos(ang) * r);
+                const sz = bz0 + Math.round(Math.sin(ang) * r);
+                const sy = Math.floor(waterSurfaceY);
+                const dryBank =
+                  !this.world.isWater(sx, sy, sz) &&
+                  (this.world.isSolid(sx, sy - 1, sz) || this.world.isSolid(sx, sy, sz)) &&
+                  !this.world.isSolid(sx, sy + 1, sz) &&
+                  !this.world.isSolid(sx, sy + 2, sz);
+                if (dryBank && r < bestShoreDist) {
+                  bestShoreDist = r;
+                  bestShoreDir = [sx + 0.5 - a.pos.x, sz + 0.5 - a.pos.z];
+                }
+              }
+              if (bestShoreDir) break;
+            }
+            if (bestShoreDir) {
+              a.swimHeading = Math.atan2(bestShoreDir[0], bestShoreDir[1]);
+              a.swimTurnTimer = 1.8;
+            } else {
+              a.swimHeading =
+                a.swimHeading !== undefined
+                  ? a.swimHeading + (Math.random() - 0.5) * 1.4
+                  : Math.random() * Math.PI * 2;
+              a.swimTurnTimer = 2.6 + Math.random() * 2.2;
+            }
+          }
+          // Steer smoothly around solid walls while swimming
+          const aheadX = a.pos.x + Math.sin(a.swimHeading) * 1.1;
+          const aheadZ = a.pos.z + Math.cos(a.swimHeading) * 1.1;
+          if (this.world.isSolid(aheadX, Math.floor(waterSurfaceY + 0.2), aheadZ)) {
+            a.swimHeading += (a.id % 2 === 0 ? 1 : -1) * 1.25;
+            a.swimTurnTimer = 1.6;
+          }
+          desiredVx = Math.sin(a.swimHeading) * targetSwimSpeed;
+          desiredVz = Math.cos(a.swimHeading) * targetSwimSpeed;
+        }
+      } else {
+        // Normalize water swim speed so path-following animals move purposefully through water
+        const curDesired = Math.hypot(desiredVx, desiredVz);
+        const scale = Math.min(targetSwimSpeed, curDesired * 0.82) / Math.max(0.001, curDesired);
+        desiredVx *= scale;
+        desiredVz *= scale;
+      }
+
+      const submergeOffset = a.species === 'chicken' ? 0.24 : a.isBaby ? 0.28 : 0.44;
+      const waterMotion = computeAnimalWaterMotion({
+        posY: a.pos.y,
+        waterSurfaceY,
+        velX: a.vel.x,
+        velY: a.vel.y,
+        velZ: a.vel.z,
+        desiredVx,
+        desiredVz,
+        knockbackTimer: a.knockbackTimer ?? 0,
+        submergeOffset,
+        dt,
+      });
+      a.vel.x = waterMotion.velX;
+      a.vel.y = waterMotion.velY;
+      a.vel.z = waterMotion.velZ;
+      a.knockbackTimer = waterMotion.knockbackTimer;
+
+      // Subtle swimming wake droplets
+      const swimSpd = Math.hypot(a.vel.x, a.vel.z);
+      if (swimSpd > 0.65 && this.simTime - (a.lastSplashTime ?? -99) > 0.38) {
+        a.lastSplashTime = this.simTime;
+        this.particles.spawn(
+          a.pos.x + (Math.random() - 0.5) * 0.4,
+          waterSurfaceY + 0.04,
+          a.pos.z + (Math.random() - 0.5) * 0.4,
+          -a.vel.x * 0.25 + (Math.random() - 0.5) * 0.6,
+          0.9 + Math.random() * 0.5,
+          -a.vel.z * 0.25 + (Math.random() - 0.5) * 0.6,
+          _turtleSplashCol,
+          0.09,
+          0.35,
+          0.9
+        );
+      }
     } else {
+      const kbTimer = a.knockbackTimer ?? 0;
+      const horizBlend = kbTimer > 0 ? Math.min(1, dt * 1.4) : Math.min(1, dt * 8);
+      a.knockbackTimer = Math.max(0, kbTimer - dt);
+      a.vel.x = THREE.MathUtils.lerp(a.vel.x, desiredVx, horizBlend);
+      a.vel.z = THREE.MathUtils.lerp(a.vel.z, desiredVz, horizBlend);
       a.vel.y -= 24 * dt;
     }
 
-    const nx = a.pos.x + a.vel.x * dt;
-    const nz = a.pos.z + a.vel.z * dt;
-    const probeY = Math.floor(a.pos.y + 0.08);
-    const probeBlock = this.world.getBlock(nx, probeY, nz);
+    // Separate-axis horizontal collision + smooth snow stepping + shore climb-out
+    const probeY = Math.floor(a.pos.y + (inWater ? 0.35 : 0.08));
+    const tryMoveAxis = (tx: number, tz: number): boolean => {
+      const pBlock = this.world.getBlock(tx, probeY, tz);
+      if (pBlock === BLOCK_IDS.SNOW_LAYER) {
+        const snowTop = probeY + getSnowLayerHeight(this.world.getSnowLayers(tx, probeY, tz));
+        if (snowTop - a.pos.y <= 0.56) {
+          a.pos.x = tx;
+          a.pos.z = tz;
+          if (snowTop > a.pos.y) a.pos.y = snowTop;
+          return true;
+        }
+      }
+      if (!this.world.isSolid(tx, probeY, tz)) {
+        a.pos.x = tx;
+        a.pos.z = tz;
+        return true;
+      }
+      // 1-block ledge step-up or shore climb-out from water
+      if (
+        !this.world.isSolid(tx, probeY + 1, tz) &&
+        !this.world.isSolid(tx, probeY + 2, tz) &&
+        (a.onGround || inWater)
+      ) {
+        if (inWater && probeY + 1 - a.pos.y <= 0.85) {
+          // Climb smoothly onto shore bank
+          a.pos.x = tx;
+          a.pos.z = tz;
+          a.pos.y = Math.max(a.pos.y, probeY + 1.02);
+          a.vel.y = Math.max(a.vel.y, 2.2);
+          return true;
+        }
+        a.vel.y = inWater ? 6.4 : 7.0;
+        a.onGround = false;
+      }
+      return false;
+    };
 
-    // Step smoothly onto fractional snow layers or jump up 1-block ledges
-    if (probeBlock === BLOCK_IDS.SNOW_LAYER) {
-      const snowTop = probeY + getSnowLayerHeight(this.world.getSnowLayers(nx, probeY, nz));
-      if (snowTop - a.pos.y <= 0.56) {
-        a.pos.x = nx;
-        a.pos.z = nz;
-        if (snowTop > a.pos.y) a.pos.y = snowTop;
-      } else if (!this.world.isSolid(nx, probeY + 1, nz) && !this.world.isSolid(nx, probeY + 2, nz) && (a.onGround || inWater)) {
-        a.vel.y = 7.0;
-        a.onGround = false;
-      }
-    } else if (this.world.isSolid(nx, probeY, nz)) {
-      if (!this.world.isSolid(nx, probeY + 1, nz) && !this.world.isSolid(nx, probeY + 2, nz) && (a.onGround || inWater)) {
-        a.vel.y = 7.0;
-        a.onGround = false;
-      }
-    } else {
-      a.pos.x = nx;
-      a.pos.z = nz;
-    }
+    tryMoveAxis(a.pos.x + a.vel.x * dt, a.pos.z);
+    tryMoveAxis(a.pos.x, a.pos.z + a.vel.z * dt);
 
     const ny = a.pos.y + a.vel.y * dt;
     const groundProbeY = ny - 0.05;
@@ -2909,8 +3198,21 @@ export class AIManager {
       a.rig.bodyPivot.position.y = THREE.MathUtils.lerp(a.rig.bodyPivot.position.y, 0, Math.min(1, dt * 8));
     }
 
-    // Gait animation (opposite-phase hip + knee articulation)
-    if (isMoving) {
+    // Gait / Swimming Paddle Animation (opposite-phase hip + knee articulation)
+    if (inWater) {
+      a.walkPhase += Math.max(1.6, horizSpeed) * dt * 4.2;
+      const amp = isPanic ? 0.85 : 0.58;
+      a.rig.legs.forEach((leg, idx) => {
+        const phase = idx % 2 === 0 ? a.walkPhase : a.walkPhase + Math.PI;
+        leg.hip.rotation.x = Math.sin(phase) * amp + 0.24;
+        if (leg.knee) {
+          leg.knee.rotation.x = Math.max(0, -Math.cos(phase)) * 0.68;
+        }
+      });
+      a.rig.bodyPivot.position.y = Math.sin(t * 3.2 + a.id) * 0.03;
+      a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, -0.08, Math.min(1, dt * 6));
+    } else if (isMoving) {
+      a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, 0, Math.min(1, dt * 6));
       a.walkPhase += horizSpeed * dt * (a.species === 'chicken' ? 3.8 : 2.4);
       const amp = isPanic ? 0.72 : 0.48;
       a.rig.legs.forEach((leg, idx) => {
@@ -2923,6 +3225,7 @@ export class AIManager {
       });
       a.rig.bodyPivot.position.y = Math.abs(Math.sin(a.walkPhase)) * 0.045;
     } else {
+      a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, 0, Math.min(1, dt * 6));
       for (const leg of a.rig.legs) {
         leg.hip.rotation.x = THREE.MathUtils.lerp(leg.hip.rotation.x, 0, Math.min(1, dt * 10));
         if (leg.knee) leg.knee.rotation.x = THREE.MathUtils.lerp(leg.knee.rotation.x, 0, Math.min(1, dt * 10));
@@ -2931,7 +3234,11 @@ export class AIManager {
 
     // Animal eating / head-bob / tail / ear / wing animation
     if (a.kind === 'animal') {
-      if (a.eatAnimTimer > 0) {
+      if (inWater) {
+        // Keep snout tilted slightly above waterline while swimming
+        a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, -0.18, Math.min(1, dt * 7));
+        if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = a.callAnimTimer > 0 ? 0.35 : 0;
+      } else if (a.eatAnimTimer > 0) {
         a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, 0.85, Math.min(1, dt * 8));
         if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = 0.15 + Math.abs(Math.sin(t * 14)) * 0.25;
       } else {
@@ -2940,10 +3247,10 @@ export class AIManager {
         if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = a.callAnimTimer > 0 ? 0.35 : 0;
       }
       if (a.rig.tailPivot) {
-        a.rig.tailPivot.rotation.y = Math.sin(t * (isPanic ? 14 : 4) + a.id) * 0.25;
+        a.rig.tailPivot.rotation.y = Math.sin(t * (isPanic || inWater ? 12 : 4) + a.id) * 0.25;
       }
       for (const w of a.rig.wingPivots) {
-        w.rotation.z = (isPanic || a.callAnimTimer > 0) ? Math.sin(t * 22) * 0.55 : 0;
+        w.rotation.z = (isPanic || a.callAnimTimer > 0 || inWater) ? Math.sin(t * (inWater ? 14 : 22)) * (inWater ? 0.35 : 0.55) : 0;
       }
     } else {
       // Zombie independent head-tracking toward player (§9) + arm animations

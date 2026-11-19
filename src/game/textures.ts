@@ -1452,6 +1452,68 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       }
       break;
     }
+
+    case TILE_INDEX.IRON_ORE: {
+      // Dense granite host rock inlaid with warm raw iron / ochre-metallic crystalline veins
+      const cracks = ridgedNoise2D(u * 6, v * 6, 3, 1009, 6);
+      const grain = fbm2D(u * 14, v * 14, 3, 2.0, 0.52, 1019, 14);
+      const quartz = speckle(u, v, 24, 0.9, 1031);
+      const stoneBase = 96 + (grain - 0.5) * 40 - cracks * 36;
+
+      // Distinct raw-iron ore pockets (smaller, sharper, rarer-looking than coal veins)
+      const ironPatches: ReadonlyArray<readonly [number, number, number, number]> = [
+        [0.24, 0.72, 0.13, 0.085],
+        [0.68, 0.76, 0.12, 0.08],
+        [0.48, 0.48, 0.14, 0.09],
+        [0.20, 0.30, 0.11, 0.075],
+        [0.78, 0.32, 0.13, 0.085],
+        [0.54, 0.16, 0.11, 0.07],
+      ];
+      let inOre = false;
+      let inRim = false;
+      let oreDepth = 0;
+      const warpX = (fbm2D(u * 9, v * 9, 2, 2.0, 0.5, 3307, 9) - 0.5) * 0.065;
+      const warpY = (fbm2D(u * 9 + 4, v * 9 + 4, 2, 2.0, 0.5, 3323, 9) - 0.5) * 0.065;
+      for (const [px, py, rx, ry] of ironPatches) {
+        const dx = (u + warpX - px) / rx;
+        const dy = (v + warpY - py) / ry;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < 1.0) {
+          inOre = true;
+          oreDepth = Math.max(oreDepth, 1.0 - Math.sqrt(distSq));
+        } else if (distSq < 1.48) {
+          inRim = true;
+        }
+      }
+
+      if (inOre) {
+        const glint = speckle(u, v, 28, 0.76, 3347);
+        const facet = fbm2D(u * 18, v * 18, 2, 2.0, 0.5, 3359, 18);
+        const rawWarmth = smoothstep(0.15, 0.85, oreDepth * 0.65 + facet * 0.55);
+        const col = gradientRamp(rawWarmth, [
+          [0.0, [118, 86, 68]],
+          [0.42, [182, 138, 106]],
+          [0.78, [224, 188, 152]],
+          [1.0, [242, 224, 202]],
+        ]);
+        r = col[0] + glint * 28;
+        g = col[1] + glint * 26;
+        b = col[2] + glint * 24;
+        h = 0.66 + oreDepth * 0.28 + glint * 0.06;
+        ao = bevAO * (0.86 + oreDepth * 0.14);
+        rough = clamp(0.36 - glint * 0.18 - oreDepth * 0.1, 0.14, 0.55);
+        metal = clamp(0.68 + oreDepth * 0.24, 0.55, 0.94);
+      } else {
+        const rimDark = inRim ? 0.74 : 1.0;
+        r = (stoneBase + quartz * 30) * rimDark;
+        g = (stoneBase + quartz * 30) * rimDark;
+        b = (stoneBase + 4 + quartz * 34) * rimDark;
+        h = (0.54 + meso * 0.18 - cracks * 0.32) * (inRim ? 0.76 : 1.0);
+        ao = bevAO * (inRim ? 0.72 : 1.0 - cracks * 0.32);
+        rough = clamp(0.80 - quartz * 0.3, 0.42, 0.94);
+      }
+      break;
+    }
   }
 
   return {
@@ -1492,7 +1554,7 @@ export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBR
   const imgO = ctxO.createImageData(atlasPx, atlasPx);
   const imgH = ctxH.createImageData(atlasPx, atlasPx);
 
-  const numTiles = 39;
+  const numTiles = 40;
   const tileAvgColors: THREE.Color[] = [];
   const heightBuf = new Float32Array(tileSize * tileSize);
 

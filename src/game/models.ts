@@ -550,6 +550,28 @@ function buildSharedMaterialLib() {
     };
   });
 
+  // Forged brushed steel/iron plate (bright silver-steel sheen with crisp chamfer bevels)
+  const armorIronMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const brush = directionalStreaks(u, v, 0.22, 4, 30, 3407, 10);
+    const bevel = Math.min(u, 1 - u, v, 1 - v) < 0.12 ? 32 : 0;
+    const micro = speckle(u, v, 24, 0.85, 3433) * 20;
+    const rivet =
+      (Math.hypot(u - 0.14, v - 0.14) < 0.06 ||
+        Math.hypot(u - 0.86, v - 0.14) < 0.06 ||
+        Math.hypot(u - 0.14, v - 0.86) < 0.06 ||
+        Math.hypot(u - 0.86, v - 0.86) < 0.06)
+        ? 22
+        : 0;
+    return {
+      r: 196 + brush * 24 + bevel + micro * 0.4 + rivet,
+      g: 204 + brush * 24 + bevel + micro * 0.4 + rivet,
+      b: 216 + brush * 26 + bevel + micro * 0.5 + rivet,
+      rough: clamp(0.24 + brush * 0.12 - bevel * 0.003, 0.12, 0.44),
+      metal: clamp(0.92 - brush * 0.05, 0.78, 0.96),
+      h: 0.58 + brush * 0.18 + bevel * 0.006 + rivet * 0.01,
+    };
+  });
+
   // Parchment scroll texture with X mark for Treasure Map
   const parchmentMaps = makeProceduralPBRMaps(32, (u, v) => {
     const fiber = fbm2D(u * 9, v * 9, 3, 2, 0.5, 1907);
@@ -662,6 +684,15 @@ function buildSharedMaterialLib() {
     armorStick: makeMaterialFromMaps(armorStickMaps),
     armorLeather: makeMaterialFromMaps(armorLeatherMaps),
     armorStone: makeMaterialFromMaps(armorStoneMaps),
+    armorIron: makeMaterialFromMaps(armorIronMaps, { envMapIntensity: 1.25 }),
+    bucketWater: new THREE.MeshStandardMaterial({
+      color: 0x2694d4,
+      emissive: 0x0b3a5c,
+      emissiveIntensity: 0.25,
+      roughness: 0.12,
+      metalness: 0.08,
+      envMapIntensity: 1.3,
+    }),
     parchment: makeMaterialFromMaps(parchmentMaps),
     flint: makeMaterialFromMaps(flintMaps),
     skeletonBone: makeMaterialFromMaps(skeletonBoneMaps),
@@ -937,11 +968,18 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       break;
     }
     case 'wooden_pickaxe':
-    case 'pickaxe': {
-      const headMat = itemId === 'wooden_pickaxe' ? lib.toolWoodBlade : lib.toolMetal;
+    case 'pickaxe':
+    case 'iron_pickaxe': {
+      const headMat =
+        itemId === 'wooden_pickaxe'
+          ? lib.toolWoodBlade
+          : itemId === 'iron_pickaxe'
+          ? lib.armorIron
+          : lib.toolMetal;
+      const collarMat = itemId === 'iron_pickaxe' ? lib.toolMetal : lib.leather;
       // Handle + grip + pick head aligned along Z so prongs face forward (-Z) when held
       addPart(0.058, 0.54, 0.058, 0, -0.04, 0, lib.toolWood);
-      addPart(0.08, 0.075, 0.08, 0, 0.21, 0, lib.leather);
+      addPart(0.08, 0.075, 0.08, 0, 0.21, 0, collarMat);
       addPart(0.092, 0.095, 0.092, 0, 0.23, 0, headMat);
       addPart(0.068, 0.068, 0.21, 0, 0.21, -0.12, headMat, -0.24, 0, 0);
       addPart(0.068, 0.068, 0.21, 0, 0.21, 0.12, headMat, 0.24, 0, 0);
@@ -950,8 +988,14 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       break;
     }
     case 'wooden_axe':
-    case 'axe': {
-      const headMat = itemId === 'wooden_axe' ? lib.toolWoodBlade : lib.toolMetal;
+    case 'axe':
+    case 'iron_axe': {
+      const headMat =
+        itemId === 'wooden_axe'
+          ? lib.toolWoodBlade
+          : itemId === 'iron_axe'
+          ? lib.armorIron
+          : lib.toolMetal;
       // Cutting edge strictly points forward (-Z) away from the player toward the block!
       addPart(0.058, 0.54, 0.058, 0, -0.04, 0, lib.toolWood);
       addPart(0.078, 0.085, 0.078, 0, -0.25, 0, lib.leather);
@@ -962,8 +1006,14 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       break;
     }
     case 'wooden_shovel':
-    case 'shovel': {
-      const bladeMat = itemId === 'wooden_shovel' ? lib.toolWoodBlade : lib.toolMetal;
+    case 'shovel':
+    case 'iron_shovel': {
+      const bladeMat =
+        itemId === 'wooden_shovel'
+          ? lib.toolWoodBlade
+          : itemId === 'iron_shovel'
+          ? lib.armorIron
+          : lib.toolMetal;
       addPart(0.056, 0.52, 0.056, 0, -0.06, 0, lib.toolWood); // Shaft
       addPart(0.078, 0.08, 0.078, 0, -0.26, 0, lib.leather); // Leather grip
       addPart(0.085, 0.06, 0.085, 0, 0.14, 0, bladeMat); // Socket collar
@@ -973,13 +1023,51 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       break;
     }
     case 'wooden_sword':
-    case 'sword': {
-      const bladeMat = itemId === 'wooden_sword' ? lib.toolWoodBlade : lib.toolMetal;
+    case 'sword':
+    case 'iron_sword': {
+      const bladeMat =
+        itemId === 'wooden_sword'
+          ? lib.toolWoodBlade
+          : itemId === 'iron_sword'
+          ? lib.armorIron
+          : lib.toolMetal;
+      const guardMat = itemId === 'iron_sword' ? lib.toolMetal : bladeMat;
       addPart(0.058, 0.16, 0.058, 0, -0.22, 0, lib.leather); // Grip
-      addPart(0.088, 0.05, 0.088, 0, -0.31, 0, bladeMat); // Pommel
-      addPart(0.078, 0.048, 0.23, 0, -0.13, 0, bladeMat); // Crossguard
+      addPart(0.088, 0.05, 0.088, 0, -0.31, 0, guardMat); // Pommel
+      addPart(0.078, 0.048, 0.23, 0, -0.13, 0, guardMat); // Crossguard
       addPart(0.034, 0.37, 0.084, 0, 0.08, 0, bladeMat); // Blade body facing forward/back
       addPart(0.024, 0.11, 0.052, 0, 0.30, 0, bladeMat); // Tapered tip
+      break;
+    }
+    case 'iron_ingot': {
+      // Beveled forged steel ingot bar with stepped top sheen
+      addPart(0.36, 0.09, 0.19, 0, -0.04, 0, lib.armorIron, 0.05, 0.24, 0.03);
+      addPart(0.30, 0.06, 0.145, 0, 0.035, 0, lib.armorIron, 0.05, 0.24, 0.03);
+      addPart(0.24, 0.025, 0.10, 0, 0.075, 0, lib.toolMetal, 0.05, 0.24, 0.03);
+      break;
+    }
+    case 'bucket':
+    case 'water_bucket': {
+      const hasWater = itemId === 'water_bucket';
+      // Forged iron pail: tapered bottom, 4 walls, rolled top rim & arched bail handle
+      addPart(0.22, 0.035, 0.22, 0, -0.145, 0, lib.toolMetal); // Base plate
+      addPart(0.26, 0.26, 0.03, 0, -0.01, -0.125, lib.armorIron, -0.08, 0, 0); // Front wall
+      addPart(0.26, 0.26, 0.03, 0, -0.01, 0.125, lib.armorIron, 0.08, 0, 0); // Back wall
+      addPart(0.03, 0.26, 0.26, -0.125, -0.01, 0, lib.armorIron, 0, 0, 0.08); // Left wall
+      addPart(0.03, 0.26, 0.26, 0.125, -0.01, 0, lib.armorIron, 0, 0, -0.08); // Right wall
+      // Rolled steel rim + hoop band
+      addPart(0.30, 0.035, 0.04, 0, 0.125, -0.14, lib.toolMetal);
+      addPart(0.30, 0.035, 0.04, 0, 0.125, 0.14, lib.toolMetal);
+      addPart(0.04, 0.035, 0.30, -0.14, 0.125, 0, lib.toolMetal);
+      addPart(0.04, 0.035, 0.30, 0.14, 0.125, 0, lib.toolMetal);
+      // Bail handle arch
+      addPart(0.022, 0.12, 0.022, -0.145, 0.18, 0, lib.toolMetal, 0, 0, -0.15);
+      addPart(0.022, 0.12, 0.022, 0.145, 0.18, 0, lib.toolMetal, 0, 0, 0.15);
+      addPart(0.27, 0.024, 0.024, 0, 0.24, 0, lib.toolMetal);
+      if (hasWater) {
+        // Shimmering aqua water fill inside bucket
+        addPart(0.23, 0.21, 0.23, 0, -0.005, 0, lib.bucketWater);
+      }
       break;
     }
     case 'bow': {
@@ -1198,6 +1286,8 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
             ? lib.armorStick
             : def.armorTier === 'leather'
             ? lib.armorLeather
+            : def.armorTier === 'iron'
+            ? lib.armorIron
             : lib.armorStone;
         const trimMat =
           def.armorTier === 'leaf'
@@ -1205,6 +1295,8 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
             : def.armorTier === 'stick'
             ? lib.leather
             : def.armorTier === 'leather'
+            ? lib.gold
+            : def.armorTier === 'iron'
             ? lib.gold
             : lib.toolMetal;
 
@@ -1215,8 +1307,11 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
           addPart(0.06, 0.14, 0.24, 0.16, -0.06, 0.02, tierMat); // Cheek R
           if (def.armorTier === 'leaf') {
             addPart(0.14, 0.10, 0.04, 0.10, 0.16, 0.04, tierMat, 0.2, 0.2, -0.4); // Sprout leaf crest
-          } else if (def.armorTier === 'stone') {
+          } else if (def.armorTier === 'stone' || def.armorTier === 'iron') {
             addPart(0.06, 0.16, 0.05, 0, -0.04, -0.17, trimMat); // Nose guard
+            if (def.armorTier === 'iron') {
+              addPart(0.08, 0.09, 0.28, 0, 0.16, 0, trimMat); // Forged knight crest ridge
+            }
           }
         } else if (def.armorSlot === 'chestplate') {
           addPart(0.30, 0.34, 0.18, 0, -0.01, 0, tierMat); // Torso plate
@@ -2522,6 +2617,7 @@ export interface ArmorTierMeshes {
   stick: THREE.Group;
   leather: THREE.Group;
   stone: THREE.Group;
+  iron: THREE.Group;
 }
 
 export interface PlayerCharacterRig {
@@ -2655,6 +2751,8 @@ export function createPlayerCharacterRig(): PlayerCharacterRig {
           ? lib.armorStick
           : tier === 'leather'
           ? lib.armorLeather
+          : tier === 'iron'
+          ? lib.armorIron
           : lib.armorStone;
       const trimMat =
         tier === 'leaf'
@@ -2662,6 +2760,8 @@ export function createPlayerCharacterRig(): PlayerCharacterRig {
           : tier === 'stick'
           ? lib.leather
           : tier === 'leather'
+          ? lib.gold
+          : tier === 'iron'
           ? lib.gold
           : lib.toolMetal;
       builder(tier, tierMat, trimMat, g);
@@ -2672,6 +2772,7 @@ export function createPlayerCharacterRig(): PlayerCharacterRig {
       stick: buildOne('stick'),
       leather: buildOne('leather'),
       stone: buildOne('stone'),
+      iron: buildOne('iron'),
     };
   };
 
@@ -2692,6 +2793,11 @@ export function createPlayerCharacterRig(): PlayerCharacterRig {
     } else if (tier === 'leather') {
       box(g, 0.44, 0.04, 0.14, 0, 0.29, -0.24, mat); // Ranger cap brim
       box(g, 0.08, 0.06, 0.03, 0, 0.29, -0.235, trim); // Brass buckle crest
+    } else if (tier === 'iron') {
+      // Polished steel knight helm with T-visor nasal guard & gold-trimmed crest
+      box(g, 0.065, 0.20, 0.055, 0, 0.20, -0.228, mat); // Forged nasal guard
+      box(g, 0.46, 0.04, 0.10, 0, 0.275, -0.215, trim); // Steel brow visor lip
+      box(g, 0.10, 0.12, 0.40, 0, 0.46, 0.01, trim); // Knightly comb crest
     } else {
       // Stone visored knight helm
       box(g, 0.07, 0.18, 0.05, 0, 0.21, -0.225, trim); // Center nasal guard
@@ -2713,6 +2819,10 @@ export function createPlayerCharacterRig(): PlayerCharacterRig {
       }
     } else if (tier === 'leather') {
       box(g, 0.08, 0.52, 0.29, 0.04, 0.36, 0, trim, 0, 0, 0.46); // Diagonal brass-buckled bandolier
+    } else if (tier === 'iron') {
+      box(g, 0.40, 0.28, 0.305, 0, 0.43, 0, mat); // Layered steel breastplate
+      box(g, 0.46, 0.06, 0.30, 0, 0.54, 0, trim); // Forged gorget collar
+      box(g, 0.14, 0.13, 0.045, 0, 0.44, -0.16, trim); // Knight crest emblem
     } else {
       box(g, 0.36, 0.26, 0.30, 0, 0.43, 0, mat); // Extra heavy upper granite pectoral
       box(g, 0.14, 0.12, 0.04, 0, 0.44, -0.155, trim); // Iron chest emblem
@@ -2725,8 +2835,8 @@ export function createPlayerCharacterRig(): PlayerCharacterRig {
       box(g, 0.21, 0.17, 0.22, side * 0.015, -0.06, 0, mat, 0, 0, side * -0.08); // Shoulder pauldron
       box(g, 0.22, 0.045, 0.23, side * 0.015, -0.14, 0, trim); // Pauldron rim
       box(g, 0.185, 0.16, 0.19, 0, -0.38, 0, mat); // Forearm bracer
-      if (tier === 'stone') {
-        box(g, 0.23, 0.09, 0.24, side * 0.025, -0.02, 0, trim); // Heavy stone shoulder ridge
+      if (tier === 'stone' || tier === 'iron') {
+        box(g, 0.23, 0.09, 0.24, side * 0.025, -0.02, 0, trim); // Heavy armored shoulder ridge
       }
     });
   const leftPauldron = makePauldron(leftArm, -1);
@@ -2783,7 +2893,7 @@ export function updatePlayerArmorVisuals(
     boots: { itemId: string } | null;
   }
 ): void {
-  const tiers: ArmorTier[] = ['leaf', 'stick', 'leather', 'stone'];
+  const tiers: ArmorTier[] = ['leaf', 'stick', 'leather', 'stone', 'iron'];
   const getTier = (slot: { itemId: string } | null): ArmorTier | null => {
     if (!slot) return null;
     return ITEMS[slot.itemId]?.armorTier ?? null;

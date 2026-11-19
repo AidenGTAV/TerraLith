@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import type { GameMode, Language } from '../game/constants';
 import { getUI } from '../game/i18n';
 import {
@@ -18,6 +18,8 @@ interface WorldManagerModalProps {
   onCreateWorld: (params: { name: string; seedInput: string; mode: GameMode }) => void;
   onEditWorld: (worldId: string, patch: { name: string; mode: GameMode }) => void;
   onDeleteWorld: (worldId: string) => void;
+  onExportWorldJson?: (world: WorldRecord) => void;
+  onImportWorldJson?: (file: File) => Promise<{ ok: boolean; error?: string }>;
   onCopySeed?: (seedText: string) => void;
   onClose: () => void;
 }
@@ -30,6 +32,8 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
   onCreateWorld,
   onEditWorld,
   onDeleteWorld,
+  onExportWorldJson,
+  onImportWorldJson,
   onCopySeed,
   onClose,
 }) => {
@@ -37,6 +41,9 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
 
   const [view, setView] = useState<'list' | 'create' | 'edit'>(initialView);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importingJson, setImportingJson] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   // Create form state
   const [createName, setCreateName] = useState('');
@@ -105,9 +112,37 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
     onCopySeed?.(seedText);
   };
 
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportWorldJson) return;
+    setImportError(null);
+    setImportingJson(true);
+    try {
+      const res = await onImportWorldJson(file);
+      if (!res.ok) {
+        setImportError(
+          res.error ??
+            (language === 'en' ? 'Invalid world JSON file.' : 'Ungültige Welt-JSON-Datei.')
+        );
+      }
+    } finally {
+      setImportingJson(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 pointer-events-auto">
-      <div className="glass-panel rounded-xl p-6 w-full max-w-2xl text-slate-100 max-h-[90vh] flex flex-col">
+      <div className="glass-panel rounded-xl p-6 w-full max-w-3xl text-slate-100 max-h-[90vh] flex flex-col">
+        <input
+          ref={importInputRef}
+          type="file"
+          accept=".json,application/json"
+          aria-label={ui.worldImportJsonBtn}
+          data-testid="world-import-json-input"
+          className="hidden"
+          onChange={handleImportFileChange}
+        />
         {/* Header */}
         <div className="flex items-center justify-between gap-3 mb-5">
           <div className="flex items-center gap-2.5">
@@ -124,7 +159,20 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            {view === 'list' && onImportWorldJson && (
+              <button
+                type="button"
+                disabled={importingJson}
+                onClick={() => {
+                  setImportError(null);
+                  importInputRef.current?.click();
+                }}
+                className="game-btn px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              >
+                {ui.worldImportJsonBtn}
+              </button>
+            )}
             {view === 'list' && (
               <button
                 type="button"
@@ -154,32 +202,105 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
         {/* LIST VIEW */}
         {view === 'list' && (
           <div className="flex-1 overflow-y-auto pr-1 space-y-2.5 min-h-[220px]">
+            {importError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/40 bg-rose-950/55 px-3.5 py-2 text-xs text-rose-200 flex items-center justify-between gap-2"
+              >
+                <span>{importError}</span>
+                <button
+                  type="button"
+                  onClick={() => setImportError(null)}
+                  className="text-rose-200/80 hover:text-white text-xs px-1 cursor-pointer"
+                  aria-label={ui.close}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
             {worlds.length === 0 ? (
               <div className="rounded-xl border border-white/10 bg-slate-900/55 p-8 text-center flex flex-col items-center justify-center gap-3">
                 <div className="text-lg font-display font-semibold text-amber-100">
                   {ui.worldsEmptyTitle}
                 </div>
                 <p className="text-xs text-slate-300 max-w-sm">{ui.worldsEmptyDesc}</p>
-                <button
-                  type="button"
-                  onClick={() => openCreateForm()}
-                  className="game-btn game-btn-primary px-5 py-2.5 text-sm font-semibold mt-1"
-                >
-                  + {ui.createWorldButton}
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2 mt-1">
+                  <button
+                    type="button"
+                    onClick={() => openCreateForm()}
+                    className="game-btn game-btn-primary px-5 py-2.5 text-sm font-semibold"
+                  >
+                    + {ui.createWorldButton}
+                  </button>
+                  {onImportWorldJson && (
+                    <button
+                      type="button"
+                      disabled={importingJson}
+                      onClick={() => {
+                        setImportError(null);
+                        importInputRef.current?.click();
+                      }}
+                      className="game-btn px-4 py-2.5 text-sm font-medium"
+                    >
+                      {ui.worldImportJsonBtn}
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               worlds.map((world) => {
                 const isConfirming = confirmDeleteId === world.id;
                 const isCreative = world.mode === 'creative';
                 const showNumericHint = world.seedInput !== String(world.seed);
+                const thumbSrc = world.thumbnail ?? world.save?.thumbnail;
 
                 return (
                   <div
                     key={world.id}
-                    className="rounded-xl border border-white/12 bg-slate-900/65 hover:bg-slate-900/80 transition-colors p-3.5"
+                    className="rounded-xl border border-white/12 bg-slate-900/65 hover:bg-slate-900/80 transition-colors p-3"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                      {/* 16:9 World Preview Thumbnail */}
+                      <div className="relative w-full sm:w-32 h-24 sm:h-[72px] shrink-0 rounded-lg overflow-hidden border border-white/12 bg-slate-950/85">
+                        {thumbSrc ? (
+                          <img
+                            src={thumbSrc}
+                            alt={`${ui.worldThumbAlt}: ${world.name}`}
+                            className="w-full h-full object-cover"
+                            loading="lazy"
+                          />
+                        ) : (
+                          <div
+                            className={`w-full h-full flex flex-col items-center justify-center gap-1 px-2 text-center ${
+                              isCreative
+                                ? 'bg-gradient-to-br from-amber-950/75 via-slate-900 to-slate-950'
+                                : 'bg-gradient-to-br from-emerald-950/75 via-slate-900 to-slate-950'
+                            }`}
+                          >
+                            <svg
+                              width="24"
+                              height="16"
+                              viewBox="0 0 24 16"
+                              fill="none"
+                              aria-hidden="true"
+                              className="opacity-65"
+                            >
+                              <path
+                                d="M1 14L7.5 6L12.5 11.5L16.5 7.5L23 14H1Z"
+                                fill={isCreative ? '#fbbf24' : '#34d399'}
+                                fillOpacity="0.45"
+                              />
+                              <circle cx="18.5" cy="4" r="2" fill="#fde68a" fillOpacity="0.6" />
+                            </svg>
+                            <span className="text-[10px] text-slate-400 leading-tight">
+                              {ui.worldNoPreview}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* World Metadata */}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-display text-base font-bold text-amber-50 truncate">
@@ -208,7 +329,8 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      {/* Actions */}
+                      <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
                         <button
                           type="button"
                           onClick={() => onPlayWorld(world)}
@@ -216,6 +338,17 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
                         >
                           {ui.worldPlayBtn}
                         </button>
+                        {onExportWorldJson && (
+                          <button
+                            type="button"
+                            onClick={() => onExportWorldJson(world)}
+                            aria-label={`${ui.worldExportJsonBtn}: ${world.name}`}
+                            title={ui.worldExportJsonBtn}
+                            className="game-btn px-2.5 py-1.5 text-xs font-mono-tabular"
+                          >
+                            {ui.worldExportJsonBtn}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openEditForm(world)}

@@ -6,6 +6,7 @@ import {
   BLOCKS,
   ITEMS,
   RECIPES,
+  type AudioCategory,
   type ItemCategory,
   type KeyAction,
   type Language,
@@ -74,6 +75,8 @@ export interface UIStrings {
   hintChest: string;
   hintBoatBoard: string;
   hintBoatWater: string;
+  hintBucketScoop: string;
+  hintBucketPlace: string;
   toastBoatExit: string;
   toastBoatWaterOnly: string;
   toastBoatNoSpace: string;
@@ -202,19 +205,34 @@ export interface UIStrings {
   worldPlayBtn: string;
   worldEditBtn: string;
   worldDeleteBtn: string;
+  worldExportJsonBtn: string;
+  worldImportJsonBtn: string;
   worldDeleteConfirm: string;
   worldDeleteYes: string;
   worldCancelBtn: string;
   worldCreateSubmit: string;
   worldSaveChanges: string;
   worldValidationHint: string;
+  worldThumbAlt: string;
+  worldNoPreview: string;
   toastWorldCreated: string;
   toastWorldUpdated: string;
   toastWorldDeleted: string;
+  toastWorldExported: string;
+  toastWorldImported: string;
 
-  // Keybindings Settings
+  // Keybindings & Audio Settings
   settingsTabGeneral: string;
+  settingsTabAudio: string;
   settingsTabKeybindings: string;
+  audioMixerHint: string;
+  audioOpenMixerBtn: string;
+  audioResetBtn: string;
+  audioMuteChannel: string;
+  audioUnmuteChannel: string;
+  audioMasterDesc: string;
+  audioCategoryLabels: Record<AudioCategory, string>;
+  audioCategoryDescriptions: Record<AudioCategory, string>;
   keybindingsHint: string;
   keybindingsPressKey: string;
   keybindingsResetBtn: string;
@@ -282,6 +300,8 @@ const DE_STRINGS: UIStrings = {
   hintChest: '[Rechtsklick] Schatztruhe öffnen',
   hintBoatBoard: '[Rechtsklick] Ins Boot einsteigen',
   hintBoatWater: '[Rechtsklick aufs Wasser] Holzboot einsetzen',
+  hintBucketScoop: '[Rechtsklick aufs Wasser] Wasser schöpfen',
+  hintBucketPlace: '[Rechtsklick] Wasserquelle ausgießen',
   toastBoatExit: 'Aus dem Boot ausgestiegen.',
   toastBoatWaterOnly: 'Boote können nur auf Wasser platziert werden.',
   toastBoatNoSpace: 'Kein Platz zum Aussteigen neben dem Boot.',
@@ -322,7 +342,7 @@ const DE_STRINGS: UIStrings = {
   ctrlMove: 'Bewegen',
   ctrlJump: 'Springen / Auftauchen',
   ctrlSprint: 'Sprinten',
-  ctrlSneak: 'Schleichen / Abtauchen',
+  ctrlSneak: 'Schleichen (Kantenschutz) / Abtauchen',
   ctrlMine: 'Block abbauen / Angreifen',
   ctrlPlace: 'Block setzen / Interagieren / Essen / Bogen',
   ctrlHotbar: 'Hotbar-Slot wählen',
@@ -370,8 +390,8 @@ const DE_STRINGS: UIStrings = {
 
   furnaceTitle: 'Schmelz- & Bratofen',
   furnaceLit: 'Feuer brennt aktiv',
-  furnaceIdle: 'Bereit — Fleisch & Brennstoff einlegen',
-  furnaceInput: 'Zutat (Rohfleisch / Holz)',
+  furnaceIdle: 'Bereit — Erz, Fleisch & Brennstoff einlegen',
+  furnaceInput: 'Zutat (Erz / Rohfleisch / Holz)',
   furnaceFuel: 'Brennstoff',
   furnaceResult: 'Fertig',
   furnaceGuide: 'Anleitung',
@@ -402,18 +422,51 @@ const DE_STRINGS: UIStrings = {
   worldPlayBtn: 'Spielen',
   worldEditBtn: 'Bearbeiten',
   worldDeleteBtn: 'Löschen',
+  worldExportJsonBtn: 'JSON',
+  worldImportJsonBtn: 'JSON importieren',
   worldDeleteConfirm: 'Diese Welt und ihr gesamter Fortschritt werden unwiderruflich gelöscht.',
   worldDeleteYes: 'Ja, löschen',
   worldCancelBtn: 'Abbrechen',
   worldCreateSubmit: 'Welt erstellen & starten',
   worldSaveChanges: 'Änderungen speichern',
   worldValidationHint: 'Bitte gib einen Weltnamen und einen Seed ein.',
+  worldThumbAlt: 'Vorschau der Welt',
+  worldNoPreview: 'Noch keine Vorschau',
   toastWorldCreated: 'Welt erstellt!',
   toastWorldUpdated: 'Welt aktualisiert!',
   toastWorldDeleted: 'Welt gelöscht',
+  toastWorldExported: 'Welt als JSON exportiert!',
+  toastWorldImported: 'Welt erfolgreich importiert!',
 
-  settingsTabGeneral: 'Allgemein & Grafik',
+  settingsTabGeneral: 'Grafik & Welt',
+  settingsTabAudio: 'Audio',
   settingsTabKeybindings: 'Tastenbelegung',
+  audioMixerHint: 'Kanäle unabhängig voneinander regeln.',
+  audioOpenMixerBtn: 'Alle Kanäle →',
+  audioResetBtn: 'Standard wiederherstellen',
+  audioMuteChannel: 'Stummschalten',
+  audioUnmuteChannel: 'Stummschaltung aufheben',
+  audioMasterDesc: 'Steuert die gesamte Spiellautstärke aller Kanäle.',
+  audioCategoryLabels: {
+    music: 'Musik',
+    animals: 'Tiere & Wildtiere',
+    hostiles: 'Monster & Gegner',
+    ambience: 'Umgebung & Natur',
+    weather: 'Wetter',
+    blocks: 'Blöcke & Abbau',
+    player: 'Spieler & Kampf',
+    ui: 'Menüs & Oberfläche',
+  },
+  audioCategoryDescriptions: {
+    music: 'Sanfte Klavier- & Ambient-Hintergrundmusik',
+    animals: 'Nutztiere, Vögel, Delfine, Schildkröten, Grillen, Eulen & Frösche',
+    hostiles: 'Zombies, Skelette & brennende Untote',
+    ambience: 'Meeresrauschen, See, Waldlaub, Wiesenwind & Unterwasser',
+    weather: 'Regen, Windböen, Hagel & Gewitterdonner',
+    blocks: 'Abbauen, Zerbrechen & Platzieren von Blöcken',
+    player: 'Schritte, Schwimmen, Essen, Bogen, Schaden & Werkzeuge',
+    ui: 'Klicks, Crafting-Klänge & Truhen-Benachrichtigungen',
+  },
   keybindingsHint: 'Klicke auf eine Taste und drücke die gewünschte neue Taste (ESC bricht ab).',
   keybindingsPressKey: 'Taste drücken…',
   keybindingsResetBtn: 'Standard wiederherstellen',
@@ -427,7 +480,7 @@ const DE_STRINGS: UIStrings = {
     moveRight: 'Nach rechts bewegen',
     jump: 'Springen / Auftauchen',
     sprint: 'Sprinten',
-    sneak: 'Schleichen (Sneaken) / Abtauchen',
+    sneak: 'Schleichen (Kantenschutz) / Abtauchen',
     inventory: 'Inventar & Crafting',
     togglePerspective: 'Kamera-Perspektive wechseln',
     toggleMute: 'Audio stummschalten',
@@ -497,6 +550,8 @@ const EN_STRINGS: UIStrings = {
   hintChest: '[Right Click] Open Treasure Chest',
   hintBoatBoard: '[Right Click] Board Boat',
   hintBoatWater: '[Right Click Water] Place Wooden Boat',
+  hintBucketScoop: '[Right Click Water] Scoop Water',
+  hintBucketPlace: '[Right Click] Pour Water Source',
   toastBoatExit: 'Stepped out of the boat.',
   toastBoatWaterOnly: 'Boats can only be placed on water.',
   toastBoatNoSpace: 'No safe spot to exit next to the boat.',
@@ -537,7 +592,7 @@ const EN_STRINGS: UIStrings = {
   ctrlMove: 'Move',
   ctrlJump: 'Jump / Swim Up',
   ctrlSprint: 'Sprint',
-  ctrlSneak: 'Sneak / Dive Down',
+  ctrlSneak: 'Sneak (Edge Guard) / Dive Down',
   ctrlMine: 'Mine Block / Attack',
   ctrlPlace: 'Place Block / Interact / Eat / Bow',
   ctrlHotbar: 'Select Hotbar Slot',
@@ -617,18 +672,51 @@ const EN_STRINGS: UIStrings = {
   worldPlayBtn: 'Play',
   worldEditBtn: 'Edit',
   worldDeleteBtn: 'Delete',
+  worldExportJsonBtn: 'JSON',
+  worldImportJsonBtn: 'Import JSON',
   worldDeleteConfirm: 'This world and all of its progress will be permanently deleted.',
   worldDeleteYes: 'Yes, delete',
   worldCancelBtn: 'Cancel',
   worldCreateSubmit: 'Create & Play World',
   worldSaveChanges: 'Save Changes',
   worldValidationHint: 'Please enter both a world name and a seed.',
+  worldThumbAlt: 'World preview',
+  worldNoPreview: 'No preview yet',
   toastWorldCreated: 'World created!',
   toastWorldUpdated: 'World updated!',
   toastWorldDeleted: 'World deleted',
+  toastWorldExported: 'World exported as JSON!',
+  toastWorldImported: 'World imported successfully!',
 
-  settingsTabGeneral: 'General & Graphics',
+  settingsTabGeneral: 'General & Video',
+  settingsTabAudio: 'Audio',
   settingsTabKeybindings: 'Keybindings',
+  audioMixerHint: 'Adjust each sound channel independently.',
+  audioOpenMixerBtn: 'All Channels →',
+  audioResetBtn: 'Reset to Defaults',
+  audioMuteChannel: 'Mute',
+  audioUnmuteChannel: 'Unmute',
+  audioMasterDesc: 'Controls the overall output volume across all audio channels.',
+  audioCategoryLabels: {
+    music: 'Music',
+    animals: 'Animals & Wildlife',
+    hostiles: 'Hostile Creatures',
+    ambience: 'Environment & Nature',
+    weather: 'Weather',
+    blocks: 'Blocks & Mining',
+    player: 'Player & Combat',
+    ui: 'UI & Menus',
+  },
+  audioCategoryDescriptions: {
+    music: 'Gentle felt-piano & ambient background score',
+    animals: 'Farm animals, birds, dolphins, turtles, crickets, owls & frogs',
+    hostiles: 'Zombies, skeletons & burning undead',
+    ambience: 'Ocean surf, lake lapping, forest canopy, breeze & underwater',
+    weather: 'Rain, wind gusts, hail & rolling thunder',
+    blocks: 'Mining, breaking & placing blocks',
+    player: 'Footsteps, swimming, eating, bow, damage & tool breaks',
+    ui: 'Button clicks, crafting chimes & loot pickups',
+  },
   keybindingsHint: 'Click a key button, then press any new key (ESC cancels).',
   keybindingsPressKey: 'Press a key…',
   keybindingsResetBtn: 'Reset to Defaults',
@@ -642,7 +730,7 @@ const EN_STRINGS: UIStrings = {
     moveRight: 'Move Right',
     jump: 'Jump / Swim Up',
     sprint: 'Sprint',
-    sneak: 'Sneak / Dive Down',
+    sneak: 'Sneak (Edge Guard) / Dive Down',
     inventory: 'Inventory & Crafting',
     togglePerspective: 'Toggle Camera Perspective',
     toggleMute: 'Toggle Audio Mute',
@@ -755,15 +843,23 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   charcoal: { name: 'Charcoal', description: 'Long-burning furnace fuel from charred logs (40s); can craft torches.' },
   coal_ore: { name: 'Coal Ore', description: 'Dark coal seams embedded in granite. Mine with a pickaxe for coal.' },
   coal: { name: 'Coal', description: 'Rich mineral coal mined from Coal Ore (burns 50s in furnace; crafts torches).' },
+  iron_ore: { name: 'Iron Ore', description: 'Rare metallic ore deep underground. Mine with a Stone or Iron Pickaxe; smelt in a furnace.' },
+  iron_ingot: { name: 'Iron Ingot', description: 'Smelted forged iron bar used for iron tools, armor, and buckets.' },
   torch: { name: 'Torch', description: 'Warm flickering light source for nights & caves. Placeable on floors or walls.' },
   wooden_pickaxe: { name: 'Wooden Pickaxe', description: 'Starter oak pickaxe allowing stone mining.' },
   wooden_axe: { name: 'Wooden Axe', description: 'Light wooden axe for felling trees faster.' },
   wooden_shovel: { name: 'Wooden Shovel', description: 'Oak shovel speeding up dirt, sand & gravel.' },
   wooden_sword: { name: 'Wooden Sword', description: 'Carved training blade for early defense.' },
-  pickaxe: { name: 'Stone Pickaxe', description: 'Efficient granite pickaxe for rock excavation.' },
+  pickaxe: { name: 'Stone Pickaxe', description: 'Efficient granite pickaxe for rock & iron ore excavation.' },
   axe: { name: 'Stone Axe', description: 'Heavy stone axe that chops timber swiftly.' },
   shovel: { name: 'Stone Shovel', description: 'Sharpened shovel for digging sand & buried chests.' },
   sword: { name: 'Stone Sword', description: 'Honed stone blade dealing heavy damage to zombies & skeletons.' },
+  iron_pickaxe: { name: 'Iron Pickaxe', description: 'Forged iron pickaxe with high durability and rapid stone & ore mining.' },
+  iron_axe: { name: 'Iron Axe', description: 'Keen forged iron axe for swift timber chopping and strong blows.' },
+  iron_shovel: { name: 'Iron Shovel', description: 'Sturdy iron shovel for fast dirt, sand, gravel & snow excavation.' },
+  iron_sword: { name: 'Iron Sword', description: 'Balanced forged steel blade dealing devastating damage to hostiles.' },
+  bucket: { name: 'Bucket', description: 'Forged iron bucket. Right-click a water source to scoop water.' },
+  water_bucket: { name: 'Water Bucket', description: 'Iron bucket filled with water. Right-click to pour a flowing water source.' },
   bow: { name: 'Bow', description: 'Handcrafted hunting bow. Hold Right Click to draw, release to shoot (uses arrows).' },
   flint: { name: 'Flint', description: 'Sharp chipped flint from mining gravel. Essential for arrow tips.' },
   arrow: { name: 'Arrow', description: 'Fletched flint-tipped arrow used as ammunition for the bow.' },
@@ -817,6 +913,11 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   stone_chestplate: { name: 'Stone Chestplate', description: 'Heavy carved granite breastplate with shoulder plates (+5 Armor).' },
   stone_leggings: { name: 'Stone Leggings', description: 'Solid stone leg armor (+4 Armor).' },
   stone_boots: { name: 'Stone Boots', description: 'Heavy armored granite sabatons (+2 Armor).' },
+
+  iron_helmet: { name: 'Iron Helmet', description: 'Forged tempered-iron plate helm (+3 Armor).' },
+  iron_chestplate: { name: 'Iron Chestplate', description: 'Polished forged steel cuirass for maximum protection (+6 Armor).' },
+  iron_leggings: { name: 'Iron Leggings', description: 'Articulated iron greaves for reliable defense (+5 Armor).' },
+  iron_boots: { name: 'Iron Boots', description: 'Reinforced forged iron sabatons (+4 Armor).' },
 };
 
 export function getItemName(itemId: string, lang: Language): string {

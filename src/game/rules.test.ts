@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   BLOCK_IDS,
   BLOCKS,
+  DEFAULT_AUDIO_VOLUMES,
   DEFAULT_KEY_BINDINGS,
   DEFAULT_SETTINGS,
   FLOWER_BLOCK_IDS,
@@ -28,6 +29,7 @@ import {
   canPlaceBlockAt,
   canSprintWithHunger,
   clampWeatherIntensity,
+  computeAnimalWaterMotion,
   computeArmorDamageReductionPercent,
   computeArmorDefense,
   computeBowShotParams,
@@ -35,6 +37,8 @@ import {
   computeHostileNightCap,
   computeSunDirection,
   consumeItemById,
+  SNOW_SWEEP_ORDER,
+  UNDERWATER_BREATH_DURATION_SEC,
   countInventoryItems,
   countItemById,
   craftFromGrid,
@@ -65,6 +69,7 @@ import {
   getWeatherIntensityFactor,
   handleArmorSlotClick,
   handleSlotInteraction,
+  hasSneakGroundSupport,
   HUNGER_BASE_DRAIN_PER_SEC,
   isCactusSupportedOn,
   isEdibleNow,
@@ -76,6 +81,7 @@ import {
   MAX_AIR,
   matchCraftingRecipe,
   pickWeatherIntensity,
+  resolveSneakAxisMove,
   returnGridItemsToInventory,
   scaleWeatherParamsByIntensity,
   SNOW_MAX_LAYERS,
@@ -100,6 +106,7 @@ import {
   getWeatherLabel,
 } from './i18n';
 import {
+  buildWorldJsonFilename,
   computePreferredStyle,
   createDefaultDirectorStats,
   createDefaultProfile,
@@ -109,11 +116,15 @@ import {
   loadGameFromStorage,
   loadGlobalSettings,
   loadWorldsFromStorage,
+  parseImportedWorldJson,
   parseWorldSeed,
   saveGameToStorage,
   saveGlobalSettings,
+  serializeWorldToJson,
   updateWorldMetadata,
   upsertWorldInStorage,
+  type SavedBoat,
+  type SavedMob,
   type SaveGameData,
 } from './storage';
 import {
@@ -384,6 +395,7 @@ test('storage round-trips save data cleanly using in-memory Storage mock', () =>
       cloudQuality: 'medium',
       cameraShake: true,
       masterVolume: 0.7,
+      audioVolumes: { ...DEFAULT_AUDIO_VOLUMES },
       language: 'de',
       keyBindings: { ...DEFAULT_KEY_BINDINGS },
     },
@@ -519,6 +531,7 @@ test('injectSaveIntoStandaloneHtml strips runtime external scripts like /_aistud
       cloudQuality: 'medium',
       cameraShake: true,
       masterVolume: 0.65,
+      audioVolumes: { ...DEFAULT_AUDIO_VOLUMES },
       language: 'de',
       keyBindings: { ...DEFAULT_KEY_BINDINGS },
     },
@@ -588,12 +601,13 @@ test('injectSaveIntoStandaloneHtml strips runtime external scripts like /_aistud
   assert.equal(cookedSalmon.state.output?.itemId, 'cooked_salmon');
 });
 
-test('stepDrowningVitals drains oxygen underwater, deals lethal drowning ticks, and recovers above water', () => {
+test('stepDrowningVitals drains oxygen underwater over 24s, deals lethal drowning ticks, and recovers above water', () => {
   // Drain breath from MAX_AIR while submerged
   let air = MAX_AIR;
   let drownTimer = 0;
   let health = 20;
 
+  // After 12s underwater, player still has ~half their breath remaining
   for (let i = 0; i < 12; i++) {
     const res = stepDrowningVitals({
       air,
@@ -608,7 +622,25 @@ test('stepDrowningVitals drains oxygen underwater, deals lethal drowning ticks, 
     health = res.health;
     assert.equal(res.drownedHit, false);
   }
-  assert.ok(air <= 0.01, `Expected air depleted after 12s underwater, got ${air}`);
+  assert.ok(air >= 4.8 && air <= 5.2, `Expected ~half air after 12s underwater, got ${air}`);
+  assert.equal(health, 20);
+
+  // Remaining 12s (total UNDERWATER_BREATH_DURATION_SEC = 24s) depletes oxygen cleanly
+  for (let i = 12; i < UNDERWATER_BREATH_DURATION_SEC; i++) {
+    const res = stepDrowningVitals({
+      air,
+      drownTimer,
+      health,
+      eyesUnderwater: true,
+      isCreative: false,
+      dt: 1.0,
+    });
+    air = res.air;
+    drownTimer = res.drownTimer;
+    health = res.health;
+    assert.equal(res.drownedHit, false);
+  }
+  assert.ok(air <= 0.01, `Expected air depleted after ${UNDERWATER_BREATH_DURATION_SEC}s underwater, got ${air}`);
   assert.equal(health, 20);
 
   // Next 1.1s underwater out of air deals 2 HP drowning damage
@@ -1388,12 +1420,13 @@ test('inventory aggregation, craft-grid return, and armor damage reduction perce
   assert.equal(blocked.returnedAny, false);
   assert.equal(blocked.grid[0]?.count, 3);
 
-  // Damage reduction percentage matches applyArmorDamageReduction formula (4% per point, capped at 68%)
+  // Damage reduction percentage matches applyArmorDamageReduction formula (4% per point, capped at 72% for Iron Armor)
   assert.equal(computeArmorDamageReductionPercent(0), 0);
   assert.equal(computeArmorDamageReductionPercent(5), 20);
   assert.equal(computeArmorDamageReductionPercent(10), 40);
   assert.equal(computeArmorDamageReductionPercent(14), 56);
-  assert.equal(computeArmorDamageReductionPercent(20), 68);
+  assert.equal(computeArmorDamageReductionPercent(18), 72);
+  assert.equal(computeArmorDamageReductionPercent(20), 72);
 });
 
 test('flowers and land plants cannot be built on flowers, tall grass, air, or invalid surfaces', async () => {
@@ -1861,6 +1894,457 @@ test('keybindings default to ControlLeft for sneak and ShiftLeft for sprint, sup
   assert.equal(reloaded.keyBindings.sneak, 'KeyC');
   assert.equal(reloaded.keyBindings.sprint, 'ShiftLeft');
 });
+
+test('sneak edge guard stops player at block ledges, supports crouch-bridging overhang, and allows parallel edge sliding', () => {
+  // Single elevated bridge strip: blocks at x in [0, 1], y = 20, z in [0, 2]
+  const bridgeTop = (bx: number, by: number, bz: number): number | null => {
+    if (by === 20 && bx >= 0 && bx <= 1 && bz >= 0 && bz <= 2) return 21.0;
+    return null;
+  };
+  const radius = 0.32;
+
+  // Standing in center of bridge (x=1.5, y=21.0, z=1.5) is supported
+  assert.equal(hasSneakGroundSupport(1.5, 21.0, 1.5, radius, bridgeTop), true);
+
+  // Moving far past the east ledge (+X beyond 2.0 + radius) must be clamped & blocked
+  const eastMove = resolveSneakAxisMove({
+    curX: 1.5,
+    curY: 21.0,
+    curZ: 1.5,
+    targetX: 2.7,
+    targetZ: 1.5,
+    radius,
+    sampleSolidTopY: bridgeTop,
+  });
+  assert.equal(eastMove.blocked, true);
+  assert.ok(eastMove.x > 2.0, `Expected crouch overhang beyond x=2.0, got ${eastMove.x}`);
+  assert.equal(hasSneakGroundSupport(eastMove.x, 21.0, 1.5, radius, bridgeTop), true);
+
+  // Even while leaning over the east edge, sliding parallel along Z stays allowed until Z hits the north/south edge
+  const parallelSlide = resolveSneakAxisMove({
+    curX: eastMove.x,
+    curY: 21.0,
+    curZ: 1.5,
+    targetX: eastMove.x,
+    targetZ: 1.9,
+    radius,
+    sampleSolidTopY: bridgeTop,
+  });
+  assert.equal(parallelSlide.blocked, false);
+  assert.ok(Math.abs(parallelSlide.z - 1.9) < 1e-6);
+
+  // Pushing past the south ledge (+Z beyond 3.0 + radius) blocks cleanly
+  const southBlock = resolveSneakAxisMove({
+    curX: eastMove.x,
+    curY: 21.0,
+    curZ: 2.8,
+    targetX: eastMove.x,
+    targetZ: 3.7,
+    radius,
+    sampleSolidTopY: bridgeTop,
+  });
+  assert.equal(southBlock.blocked, true);
+  assert.equal(hasSneakGroundSupport(eastMove.x, 21.0, southBlock.z, radius, bridgeTop), true);
+
+  // Fractional snow layer support (e.g., 4 layers = 0.5m high at y=21 -> top at 21.5)
+  const snowBridgeTop = (bx: number, by: number, bz: number): number | null => {
+    if (by === 20 && bx === 0 && bz === 0) return 21.0;
+    if (by === 21 && bx === 0 && bz === 0) return 21.5;
+    return null;
+  };
+  assert.equal(hasSneakGroundSupport(0.5, 21.5, 0.5, radius, snowBridgeTop), true);
+  const snowLedge = resolveSneakAxisMove({
+    curX: 0.5,
+    curY: 21.5,
+    curZ: 0.5,
+    targetX: 1.5,
+    targetZ: 0.5,
+    radius,
+    sampleSolidTopY: snowBridgeTop,
+  });
+  assert.equal(snowLedge.blocked, true);
+  assert.equal(hasSneakGroundSupport(snowLedge.x, 21.5, 0.5, radius, snowBridgeTop), true);
+
+  // If already unsupported (mid-air edge case), edge guard does not freeze the player
+  const airMove = resolveSneakAxisMove({
+    curX: 10.5,
+    curY: 25.0,
+    curZ: 10.5,
+    targetX: 11.0,
+    targetZ: 10.5,
+    radius,
+    sampleSolidTopY: bridgeTop,
+  });
+  assert.equal(airMove.blocked, false);
+  assert.equal(airMove.x, 11.0);
+});
+
+test('boats, mobs, world thumbnails, and JSON world export/import round-trip cleanly with quota fallback', () => {
+  const store = new Map<string, string>();
+  let quotaFailFirst = false;
+  const mockStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      if (quotaFailFirst && v.includes('data:image/jpeg;base64,')) {
+        quotaFailFirst = false;
+        throw new Error('QuotaExceededError');
+      }
+      store.set(k, v);
+    },
+  };
+
+  const sampleThumb = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+  const boats: SavedBoat[] = [
+    { x: 18.5, y: 24.1, z: 12.25, yaw: 1.57 },
+    { x: -4.2, y: 24.0, z: 8.75, yaw: -0.5 },
+  ];
+  const mobs: SavedMob[] = [
+    { kind: 'animal', species: 'cow', x: 6.5, y: 28, z: 4.5, yaw: 0.9, hp: 11, age: 84, playerFamiliarity: 0.45 },
+    { kind: 'skeleton', species: 'skeleton', x: -12, y: 27, z: 9, yaw: 2.1, hp: 14, skeletonWeapon: 'bow' },
+    {
+      kind: 'turtle',
+      species: 'turtle',
+      x: 24,
+      y: 25,
+      z: 19,
+      yaw: 0.2,
+      hp: 16,
+      homeBeach: [24, 25, 19],
+      hasEggClutch: true,
+    },
+    { kind: 'bird', species: 'seagull', x: 15, y: 38, z: 10, yaw: 1.1, hp: 6 },
+  ];
+
+  const baseSave: SaveGameData = {
+    version: 1,
+    worldId: 'world_alpha',
+    worldName: 'Nordküste',
+    seedInput: 'NORD-2026',
+    savedAt: '2026-11-18T12:00:00.000Z',
+    seed: 123456,
+    mode: 'survival',
+    player: { x: 2.5, y: 29, z: -3.5, yaw: 0.4, pitch: -0.1, health: 18, hunger: 17, flying: false },
+    hotbarIndex: 2,
+    inventory: createInitialInventory(),
+    armor: createInitialArmorSlots(),
+    timeOfDay: 0.35,
+    weather: { current: 'sunny', next: 'sunny', transition: 0, wetness: 0, snowAmount: 0 },
+    settings: DEFAULT_SETTINGS,
+    chunkDiffs: [['0,0', [[10, BLOCK_IDS.WOOD]]]],
+    boats,
+    mobs,
+    playerProfile: createDefaultProfile(),
+    directorStats: createDefaultDirectorStats(),
+  };
+
+  const record = createWorldRecord({
+    id: 'world_alpha',
+    name: 'Nordküste',
+    seedInput: 'NORD-2026',
+    mode: 'survival',
+    thumbnail: sampleThumb,
+    save: baseSave,
+  });
+
+  // Persist & reload from storage
+  upsertWorldInStorage(record, mockStorage);
+  const loaded = loadWorldsFromStorage(mockStorage, 'de');
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].thumbnail, sampleThumb);
+  assert.equal(loaded[0].save?.boats?.length, 2);
+  assert.equal(loaded[0].save?.boats?.[0].x, 18.5);
+  assert.equal(loaded[0].save?.mobs?.length, 4);
+  assert.equal(loaded[0].save?.mobs?.[1].skeletonWeapon, 'bow');
+  assert.equal(loaded[0].save?.mobs?.[2].hasEggClutch, true);
+  assert.deepEqual(loaded[0].save?.mobs?.[2].homeBeach, [24, 25, 19]);
+
+  // JSON export -> import produces fresh world ID and preserves boats, mobs, diffs, and thumbnail
+  const filename = buildWorldJsonFilename(loaded[0].name);
+  assert.ok(filename.endsWith('.terralith.json'));
+  const jsonText = serializeWorldToJson(loaded[0]);
+  const imported = parseImportedWorldJson(jsonText, 'de');
+  assert.equal(imported.ok, true);
+  assert.ok(imported.world);
+  assert.notEqual(imported.world.id, loaded[0].id);
+  assert.equal(imported.world.name, 'Nordküste');
+  assert.equal(imported.world.seed, loaded[0].seed);
+  assert.equal(imported.world.thumbnail, sampleThumb);
+  assert.equal(imported.world.save?.boats?.length, 2);
+  assert.equal(imported.world.save?.mobs?.length, 4);
+
+  // Invalid JSON is rejected cleanly
+  assert.equal(parseImportedWorldJson('{bad json', 'en').ok, false);
+  assert.equal(parseImportedWorldJson('{"hello":"world"}', 'en').ok, false);
+
+  // QuotaExceededError fallback strips thumbnails so saving still succeeds
+  quotaFailFirst = true;
+  const afterQuota = upsertWorldInStorage(imported.world, mockStorage);
+  assert.equal(afterQuota.length, 2);
+});
+
+test('chunkCore and VoxelWorld WebWorker pipeline generate, mesh, and discard stale worker results', async () => {
+  const { generateChunkBlocks, buildChunkMeshBuffers } = await import('./chunkCore');
+  const { VoxelWorld } = await import('./world');
+
+  // Pure worker generation produces deterministic terrain & sky heights
+  const genA = generateChunkBlocks(0, 0, 424242, []);
+  const genB = generateChunkBlocks(0, 0, 424242, []);
+  assert.equal(genA.blocks.length, 16 * 128 * 16);
+  assert.equal(genA.skyTop.length, 16 * 16);
+  assert.deepEqual(genA.blocks, genB.blocks);
+
+  // Mock worker pool that queues requests so we can drive async completions deterministically
+  const pendingGen: Array<{ cx: number; cz: number; seed: number; diffs?: Array<[number, number]> }> = [];
+  const pendingMesh: Array<{ input: import('./chunkCore').ChunkMeshInput; chunkVersion: number }> = [];
+  let callbacks: import('./chunkWorkerClient').ChunkWorkerCallbacks = {
+    onGenerated: () => {},
+    onMeshed: () => {},
+  };
+
+  const mockPool: import('./chunkWorkerClient').ChunkWorkerPoolLike = {
+    isActive: true,
+    get totalInflight() {
+      return pendingGen.length + pendingMesh.length;
+    },
+    setCallbacks(cb) {
+      callbacks = cb;
+    },
+    submitGenerate(cx, cz, seed, diffs) {
+      pendingGen.push({ cx, cz, seed, diffs });
+      return true;
+    },
+    submitMesh(input, chunkVersion) {
+      pendingMesh.push({ input, chunkVersion });
+      return true;
+    },
+    dispose() {},
+  };
+
+  const fakeAtlas = { tileSize: 256, pad: 4, gridCols: 6, atlasPx: 1584 } as never;
+  const world = new VoxelWorld(424242, fakeAtlas, null as never, null as never, null as never, mockPool);
+  assert.equal(world.isWorkerEnabled, true);
+
+  // Stream around (0, 0) with radius 1 -> schedules async worker generation
+  world.updateStreaming(0.5, 0.5, 1, 20);
+  assert.ok(pendingGen.length > 0, 'Expected worker generate requests to be queued');
+
+  let jobId = 1;
+  // Complete all queued generation jobs
+  while (pendingGen.length > 0) {
+    const req = pendingGen.shift()!;
+    const res = generateChunkBlocks(req.cx, req.cz, req.seed, req.diffs);
+    callbacks.onGenerated({
+      type: 'generated',
+      jobId: jobId++,
+      cx: req.cx,
+      cz: req.cz,
+      seed: req.seed,
+      blocks: res.blocks,
+      skyTop: res.skyTop,
+      generatedChests: res.generatedChests,
+    });
+  }
+
+  // Next streaming tick queues off-thread mesh builds
+  world.updateStreaming(0.5, 0.5, 1, 20);
+  assert.ok(pendingMesh.length > 0, 'Expected worker mesh requests to be queued');
+
+  // Take first mesh request, mutate its chunk before worker responds -> stale response must be ignored!
+  const staleJob = pendingMesh.shift()!;
+  const staleRes = buildChunkMeshBuffers(staleJob.input);
+  const wx = staleJob.input.cx * 16 + 4;
+  const wz = staleJob.input.cz * 16 + 4;
+  world.setBlock(wx, 45, wz, BLOCK_IDS.STONE, true, false);
+  const chunk = world.getChunk(staleJob.input.cx, staleJob.input.cz)!;
+  const versionAfterEdit = chunk.version;
+  assert.ok(versionAfterEdit > staleJob.chunkVersion);
+
+  // Deliver stale mesh result -> chunk stays dirty because version is outdated
+  callbacks.onMeshed({
+    type: 'meshed',
+    jobId: jobId++,
+    cx: staleJob.input.cx,
+    cz: staleJob.input.cz,
+    chunkVersion: staleJob.chunkVersion,
+    result: staleRes,
+  });
+  assert.equal(chunk.dirty, true);
+
+  // Complete a fresh mesh request cleanly
+  const freshJob = pendingMesh.shift();
+  assert.ok(freshJob, 'Expected another queued chunk mesh job');
+  const freshRes = buildChunkMeshBuffers(freshJob.input);
+  assert.ok(freshRes.opaque && freshRes.opaque.pos.length > 0, 'Expected non-empty terrain geometry buffers');
+  callbacks.onMeshed({
+    type: 'meshed',
+    jobId: jobId++,
+    cx: freshJob.input.cx,
+    cz: freshJob.input.cz,
+    chunkVersion: freshJob.chunkVersion,
+    result: freshRes,
+  });
+  const freshChunk = world.getChunk(freshJob.input.cx, freshJob.input.cz)!;
+  assert.equal(freshChunk.dirty, false);
+  assert.ok(freshChunk.opaqueMesh !== null);
+});
+
+test('computeAnimalWaterMotion stabilizes buoyancy, swims actively, and preserves water knockback', () => {
+  // 1. Knockback preservation: hitting an animal in water pushes it clearly across the water
+  let velX = 6.8;
+  let velY = 2.4;
+  let velZ = 0;
+  let posX = 0;
+  let posY = WATER_LEVEL + 0.35;
+  let kbTimer = 0.52;
+  for (let i = 0; i < 15; i++) {
+    const step = computeAnimalWaterMotion({
+      posY,
+      waterSurfaceY: WATER_LEVEL + 0.88,
+      velX,
+      velY,
+      velZ,
+      desiredVx: -1.5,
+      desiredVz: 0,
+      knockbackTimer: kbTimer,
+      dt: 0.033,
+    });
+    velX = step.velX;
+    velY = step.velY;
+    velZ = step.velZ;
+    kbTimer = step.knockbackTimer;
+    posX += velX * 0.033;
+    posY += velY * 0.033;
+  }
+  assert.ok(posX > 1.4, `Expected visible water knockback travel > 1.4m, got ${posX.toFixed(2)}m`);
+  assert.ok(kbTimer < 0.05, `Expected knockback timer to decay smoothly, got ${kbTimer}`);
+
+  // 2. Active swimming & damped buoyancy: after knockback ends, animal converges to swim speed & steady float height
+  for (let i = 0; i < 60; i++) {
+    const step = computeAnimalWaterMotion({
+      posY,
+      waterSurfaceY: WATER_LEVEL + 0.88,
+      velX,
+      velY,
+      velZ,
+      desiredVx: 0,
+      desiredVz: 2.0,
+      knockbackTimer: 0,
+      submergeOffset: 0.44,
+      dt: 0.033,
+    });
+    velX = step.velX;
+    velY = step.velY;
+    velZ = step.velZ;
+    posY += velY * 0.033;
+  }
+  assert.ok(velZ > 1.85, `Expected animal to actively swim toward desiredVz=2.0, got ${velZ.toFixed(2)}`);
+  assert.ok(
+    Math.abs(posY - (WATER_LEVEL + 0.44)) < 0.08,
+    `Expected damped buoyancy near waterline ${WATER_LEVEL + 0.44}, got ${posY.toFixed(3)}`
+  );
+  assert.ok(Math.abs(velY) < 0.25, `Expected no violent vertical splashing/bobbing, got velY=${velY.toFixed(3)}`);
+});
+
+test('snow covers flowers and tall grass, accumulates uniformly across distant loaded chunks, and restores plants on melt', async () => {
+  // Verify Bayer sweep permutation visits every 0..255 column exactly once
+  assert.equal(SNOW_SWEEP_ORDER.length, 256);
+  const seenCols = new Set<number>(SNOW_SWEEP_ORDER);
+  assert.equal(seenCols.size, 256);
+
+  // Pure rule: snow can land on TALL_GRASS and flowers
+  const grassStep = stepSnowLayerGrowth(BLOCK_IDS.TALL_GRASS, 0, BLOCK_IDS.GRASS_BLOCK, 0);
+  assert.equal(grassStep.changed, true);
+  assert.equal(grassStep.nextBlockId, BLOCK_IDS.SNOW_LAYER);
+  assert.equal(grassStep.nextLayers, 1);
+
+  const roseStep = stepSnowLayerGrowth(BLOCK_IDS.ROSE, 0, BLOCK_IDS.GRASS_BLOCK, 0);
+  assert.equal(roseStep.changed, true);
+  assert.equal(roseStep.nextBlockId, BLOCK_IDS.SNOW_LAYER);
+  assert.equal(roseStep.nextLayers, 1);
+
+  // World-wide uniform accumulation across both near chunk (0,0) and distant chunk (4,4) (64+ blocks away!)
+  const { VoxelWorld } = await import('./world');
+  const world = new VoxelWorld(424242, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+  world.generateChunkData(4, 4);
+
+  // Place tall grass and flower in open sky in chunk (0,0) and flat grass in distant chunk (4,4)
+  const testY = 30;
+  for (let y = testY + 1; y <= testY + 12; y++) {
+    world.setBlock(4, y, 4, BLOCK_IDS.AIR, true, false);
+    world.setBlock(5, y, 4, BLOCK_IDS.AIR, true, false);
+    world.setBlock(68, y, 68, BLOCK_IDS.AIR, true, false);
+    world.setBlock(69, y, 68, BLOCK_IDS.AIR, true, false);
+  }
+  world.setBlock(4, testY, 4, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(4, testY + 1, 4, BLOCK_IDS.TALL_GRASS, true, false);
+  world.setBlock(5, testY, 4, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(5, testY + 1, 4, BLOCK_IDS.ROSE, true, false);
+  world.setBlock(68, testY, 68, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(69, testY, 68, BLOCK_IDS.GRASS_BLOCK, true, false);
+
+  // Sweep 256 columns (1 complete uniform pass) with player at (0, 0)
+  for (let i = 0; i < 32; i++) {
+    world.stepSnowAccumulation(0, 0, 8);
+  }
+
+  // Both near plants AND distant chunk (68, 68) must have exactly layer 1 snow!
+  assert.equal(world.getBlock(4, testY + 1, 4), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(4, testY + 1, 4), 1);
+  assert.equal(world.getBlock(5, testY + 1, 4), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(5, testY + 1, 4), 1);
+  assert.equal(world.getBlock(68, testY + 1, 68), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(68, testY + 1, 68), 1);
+  assert.equal(world.getBlock(69, testY + 1, 68), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getSnowLayers(69, testY + 1, 68), 1);
+
+  // Melting 1 full sweep restores the buried TALL_GRASS and ROSE underneath cleanly!
+  for (let i = 0; i < 32; i++) {
+    world.stepSnowMelting(0, 0, 8);
+  }
+  assert.equal(world.getBlock(4, testY + 1, 4), BLOCK_IDS.TALL_GRASS);
+  assert.equal(world.getBlock(5, testY + 1, 4), BLOCK_IDS.ROSE);
+  assert.equal(world.getBlock(68, testY + 1, 68), BLOCK_IDS.AIR);
+});
+
+test('treasure map cartographic projection bounds, clamping, and compass heading alignment are accurate', async () => {
+  const {
+    computeTreasureMapBounds,
+    projectWorldToMapUv,
+    playerYawToMapRotationRad,
+  } = await import('./treasureMap');
+
+  const bounds = computeTreasureMapBounds(120, -84, 224);
+  assert.equal(bounds.maxX - bounds.minX, 224);
+  assert.equal(bounds.maxZ - bounds.minZ, 224);
+
+  // Target X sits comfortably inside the inner map area
+  const tProj = projectWorldToMapUv(120.5, -83.5, bounds);
+  assert.equal(tProj.outOfBounds, false);
+  assert.ok(tProj.u > 0.2 && tProj.u < 0.8, `Expected target U inside map, got ${tProj.u}`);
+  assert.ok(tProj.v > 0.2 && tProj.v < 0.8, `Expected target V inside map, got ${tProj.v}`);
+
+  // Player far outside map bounds gets flagged and clamped cleanly to the chart border
+  const farProj = projectWorldToMapUv(bounds.maxX + 400, bounds.minZ - 300, bounds);
+  assert.equal(farProj.outOfBounds, true);
+  assert.ok(farProj.clampedU >= 0.9 && farProj.clampedU <= 0.96);
+  assert.ok(farProj.clampedV >= 0.04 && farProj.clampedV <= 0.1);
+
+  // Cardinal compass headings match North-up map coordinates
+  assert.equal(playerYawToMapRotationRad(0), 0); // Facing North (-Z) -> Up
+  assert.ok(Math.abs(playerYawToMapRotationRad(-Math.PI / 2) - Math.PI / 2) < 1e-6); // Facing East (+X) -> Right
+  assert.ok(Math.abs(playerYawToMapRotationRad(Math.PI / 2) + Math.PI / 2) < 1e-6); // Facing West (-X) -> Left
+});
+
+
 
 
 

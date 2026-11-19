@@ -10,10 +10,11 @@ import {
 } from '../game/constants';
 import { getQualityLabel, getUI } from '../game/i18n';
 import { formatKeyCode, KEY_ACTION_ORDER, rebindAction } from '../game/keybindings';
+import { AudioSettingsTab } from './AudioSettingsTab';
 
 interface SettingsModalProps {
   settings: GameSettings;
-  initialTab?: 'general' | 'keybindings';
+  initialTab?: 'general' | 'audio' | 'keybindings';
   onChange: (next: GameSettings) => void;
   onClose: () => void;
 }
@@ -26,7 +27,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const lang = settings.language;
   const ui = getUI(lang);
-  const [tab, setTab] = useState<'general' | 'keybindings'>(initialTab);
+  const [tab, setTab] = useState<'general' | 'audio' | 'keybindings'>(initialTab);
   const [capturingAction, setCapturingAction] = useState<KeyAction | null>(null);
   const [rebindNotice, setRebindNotice] = useState<string | null>(null);
 
@@ -70,14 +71,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Settings Tab Switcher */}
-        <div className="grid grid-cols-2 gap-1.5 mb-4 p-1 rounded-lg bg-[#0b1017]/80 border border-white/10">
+        <div
+          role="tablist"
+          aria-label={ui.settingsTitle}
+          className="grid grid-cols-3 gap-1.5 mb-4 p-1 rounded-lg bg-[#0b1017]/80 border border-white/10"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'general'}
             onClick={() => {
               setCapturingAction(null);
               setTab('general');
             }}
-            className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+            className={`py-2 px-2.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
               tab === 'general'
                 ? 'bg-amber-600/90 text-amber-50'
                 : 'text-slate-300 hover:text-white'
@@ -87,11 +94,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'audio'}
+            onClick={() => {
+              setCapturingAction(null);
+              setTab('audio');
+            }}
+            className={`py-2 px-2.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              tab === 'audio'
+                ? 'bg-amber-600/90 text-amber-50'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            {ui.settingsTabAudio}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'keybindings'}
             onClick={() => {
               setCapturingAction(null);
               setTab('keybindings');
             }}
-            className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+            className={`py-2 px-2.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
               tab === 'keybindings'
                 ? 'bg-amber-600/90 text-amber-50'
                 : 'text-slate-300 hover:text-white'
@@ -102,7 +127,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {tab === 'general' && (
-          <div className="space-y-4 text-sm overflow-y-auto pr-1">
+          <div className="space-y-4 text-sm overflow-y-auto voxel-scroll pr-1">
           {/* Language Toggle */}
           <div>
             <div className="text-xs font-semibold text-slate-300 mb-1.5">{ui.languageSetting}</div>
@@ -209,13 +234,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </label>
 
-          {/* Master Volume */}
-          <label className="block">
-            <div className="flex justify-between text-xs mb-1">
-              <span>{ui.volumeLabel}</span>
-              <span className="font-mono-tabular text-amber-300">{Math.round(settings.masterVolume * 100)}%</span>
+          {/* Master Volume + Audio Mixer Shortcut */}
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <label htmlFor="general-slider-master">{ui.volumeLabel}</label>
+              <div className="flex items-center gap-2.5">
+                <span className="font-mono-tabular text-amber-300">{Math.round(settings.masterVolume * 100)}%</span>
+                <button
+                  type="button"
+                  onClick={() => setTab('audio')}
+                  className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                >
+                  {ui.audioOpenMixerBtn}
+                </button>
+              </div>
             </div>
             <input
+              id="general-slider-master"
               type="range"
               min={0}
               max={1}
@@ -224,7 +259,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onChange={(e) => onChange({ ...settings, masterVolume: Number(e.target.value) })}
               className="voxel-range w-full"
             />
-          </label>
+          </div>
 
           {/* Toggles */}
           <div className="grid grid-cols-2 gap-2 pt-1">
@@ -246,6 +281,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
         )}
+
+        {tab === 'audio' && <AudioSettingsTab settings={settings} onChange={onChange} />}
 
         {tab === 'keybindings' && (
           <div className="flex flex-col min-h-0 flex-1">

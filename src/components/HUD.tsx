@@ -4,6 +4,7 @@ import { type EngineTelemetry } from '../game/engine';
 import { getItemDescription, getItemName, getQualityLabel, getUI } from '../game/i18n';
 import { getDurabilityInfo, getVitalIconState } from '../game/rules';
 import { AirBubbleIcon, ArmorIcon, DirectorSectorRadar, HeartIcon, HungerIcon } from './HudIcons';
+import { TreasureMapSheet } from './TreasureMapSheet';
 
 interface HUDProps {
   telemetry: EngineTelemetry;
@@ -137,50 +138,19 @@ export const HUD: React.FC<HUDProps> = ({
         </div>
       )}
 
-      {/* Active Treasure Map Compass HUD (shown when holding treasure_map) */}
-      {treasure && (
-        <aside
-          aria-label={ui.treasureCompassTitle}
-          className="glass-hud absolute top-16 left-3 rounded-xl px-3.5 py-2.5 border border-amber-400/40 bg-amber-950/55 text-amber-100 flex items-center gap-3 shadow-lg"
-        >
-          <div
-            className={`w-10 h-10 rounded-full border flex items-center justify-center shrink-0 ${
-              treasure.nearTarget
-                ? 'border-rose-400 bg-rose-950/60 animate-pulse'
-                : 'border-amber-400/60 bg-slate-950/70'
-            }`}
-          >
-            {treasure.nearTarget ? (
-              <span className="text-sm font-black text-rose-400">✕</span>
-            ) : (
-              <svg
-                width="22"
-                height="22"
-                viewBox="0 0 24 24"
-                style={{ transform: `rotate(${treasure.relativeAngleDeg.toFixed(1)}deg)` }}
-                className="transition-transform duration-150"
-              >
-                <polygon points="12,2 17,20 12,16 7,20" fill="#fbbf24" stroke="#78350f" strokeWidth="1.2" />
-              </svg>
-            )}
-          </div>
-          <div className="text-xs leading-tight">
-            <div className="font-semibold text-amber-200 flex items-center gap-2">
-              <span>{ui.treasureCompassTitle}</span>
-              <span className="font-mono-tabular text-[10px] text-amber-300/80">
-                X:{treasure.x} Z:{treasure.z}
-              </span>
-            </div>
-            {treasure.nearTarget ? (
-              <div className="text-rose-300 font-semibold text-[11px] mt-0.5">{ui.treasureHere}</div>
-            ) : (
-              <div className="text-slate-200 font-mono-tabular text-[11px] mt-0.5">
-                {ui.treasureDistance}: {Math.round(treasure.distance)}m
-              </div>
-            )}
-            <div className="text-[10px] text-amber-200/70 mt-0.5">{ui.treasureDigHint}</div>
-          </div>
-        </aside>
+      {/* Real Cartographic Parchment Treasure Map (in 3rd-person, since 1st-person holds the live 3D parchment map in hand) */}
+      {treasure && telemetry.cameraMode !== 0 && (
+        <TreasureMapSheet
+          seed={telemetry.seed}
+          targetX={treasure.x}
+          targetZ={treasure.z}
+          playerX={telemetry.pos[0]}
+          playerZ={telemetry.pos[2]}
+          playerYaw={treasure.playerYaw}
+          nearTarget={treasure.nearTarget}
+          language={language}
+          expanded={treasure.inspectOpen}
+        />
       )}
 
       {/* Subtle Top-Right Environment + Quick Menu Controls */}

@@ -12,6 +12,7 @@ import {
   type Language,
   type WeatherId,
 } from './constants';
+import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './audioMix';
 import { normalizeKeyBindings } from './keybindings';
 import { createInitialArmorSlots, type ArmorSlots, type FurnaceState, type SlotArray } from './rules';
 
@@ -36,6 +37,29 @@ export interface DirectorSavedStats {
   totalSpawns: number;
   lastFightAgoSec: number;
   sectorHeat: number[]; // 8 directional sectors around player
+}
+
+export interface SavedBoat {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
+export interface SavedMob {
+  kind: 'animal' | 'zombie' | 'skeleton' | 'fish' | 'dolphin' | 'turtle' | 'bird';
+  species: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  hp: number;
+  isBaby?: boolean;
+  skeletonWeapon?: 'bow' | 'sword';
+  age?: number;
+  playerFamiliarity?: number;
+  homeBeach?: [number, number, number];
+  hasEggClutch?: boolean;
 }
 
 export interface SaveGameData {
@@ -74,8 +98,12 @@ export interface SaveGameData {
   chunkDiffs: Array<[string, Array<[number, number]>]>;
   snowLayers?: Array<[string, number]>;
   torchFacings?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>;
+  waterLevels?: Array<[string, number]>;
   furnaces?: Record<string, FurnaceState>;
   chests?: Record<string, SlotArray>;
+  boats?: SavedBoat[];
+  mobs?: SavedMob[];
+  thumbnail?: string;
   playerProfile: PlayerProfileStats;
   directorStats: DirectorSavedStats;
 }
@@ -159,6 +187,8 @@ export function loadGameFromStorage(storage?: Storage | null): SaveGameData | nu
     parsed.settings = {
       ...DEFAULT_SETTINGS,
       ...(parsed.settings || {}),
+      masterVolume: clampVolume(parsed.settings?.masterVolume, DEFAULT_MASTER_VOLUME),
+      audioVolumes: normalizeAudioVolumes(parsed.settings?.audioVolumes),
       keyBindings: normalizeKeyBindings(parsed.settings?.keyBindings),
     };
     parsed.armor = { ...createInitialArmorSlots(), ...(parsed.armor || {}) };
@@ -207,6 +237,7 @@ export interface WorldRecord {
   mode: GameMode;
   createdAt: string;
   updatedAt: string;
+  thumbnail?: string;
   save: SaveGameData | null;
 }
 
@@ -251,11 +282,13 @@ export function createWorldRecord(params: {
   seedInput: string;
   mode: GameMode;
   id?: string;
+  thumbnail?: string;
   save?: SaveGameData | null;
 }): WorldRecord {
   const now = new Date().toISOString();
   const parsed = parseWorldSeed(params.seedInput);
   const cleanName = params.name.trim() || 'TerraLith';
+  const thumb = sanitizeThumbnail(params.thumbnail ?? params.save?.thumbnail);
   return {
     id: params.id ?? createWorldId(),
     name: cleanName,
@@ -264,22 +297,117 @@ export function createWorldRecord(params: {
     mode: params.mode,
     createdAt: now,
     updatedAt: params.save?.savedAt ?? now,
+    ...(thumb ? { thumbnail: thumb } : {}),
     save: params.save ?? null,
   };
 }
 
+function sanitizeThumbnail(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (
+    trimmed.startsWith('data:image/jpeg;base64,') ||
+    trimmed.startsWith('data:image/webp;base64,') ||
+    trimmed.startsWith('data:image/png;base64,')
+  ) {
+    // Reject absurdly oversized strings (> 180 KB) to keep localStorage responsive
+    if (trimmed.length <= 180_000) return trimmed;
+  }
+  return undefined;
+}
+
+function sanitizeSavedBoats(raw: unknown): SavedBoat[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: SavedBoat[] = [];
+  for (const b of raw) {
+    if (
+      b &&
+      typeof b === 'object' &&
+      Number.isFinite((b as SavedBoat).x) &&
+      Number.isFinite((b as SavedBoat).y) &&
+      Number.isFinite((b as SavedBoat).z) &&
+      Number.isFinite((b as SavedBoat).yaw)
+    ) {
+      out.push({
+        x: (b as SavedBoat).x,
+        y: (b as SavedBoat).y,
+        z: (b as SavedBoat).z,
+        yaw: (b as SavedBoat).yaw,
+      });
+    }
+  }
+  return out;
+}
+
+const VALID_MOB_KINDS = new Set(['animal', 'zombie', 'skeleton', 'fish', 'dolphin', 'turtle', 'bird']);
+
+function sanitizeSavedMobs(raw: unknown): SavedMob[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: SavedMob[] = [];
+  for (const m of raw) {
+    if (!m || typeof m !== 'object') continue;
+    const item = m as SavedMob;
+    if (
+      !VALID_MOB_KINDS.has(item.kind) ||
+      typeof item.species !== 'string' ||
+      !Number.isFinite(item.x) ||
+      !Number.isFinite(item.y) ||
+      !Number.isFinite(item.z) ||
+      !Number.isFinite(item.yaw) ||
+      !Number.isFinite(item.hp)
+    ) {
+      continue;
+    }
+    const clean: SavedMob = {
+      kind: item.kind,
+      species: item.species,
+      x: item.x,
+      y: item.y,
+      z: item.z,
+      yaw: item.yaw,
+      hp: Math.max(1, item.hp),
+    };
+    if (typeof item.isBaby === 'boolean') clean.isBaby = item.isBaby;
+    if (item.skeletonWeapon === 'bow' || item.skeletonWeapon === 'sword') {
+      clean.skeletonWeapon = item.skeletonWeapon;
+    }
+    if (typeof item.age === 'number' && Number.isFinite(item.age)) clean.age = item.age;
+    if (typeof item.playerFamiliarity === 'number' && Number.isFinite(item.playerFamiliarity)) {
+      clean.playerFamiliarity = item.playerFamiliarity;
+    }
+    if (
+      Array.isArray(item.homeBeach) &&
+      item.homeBeach.length === 3 &&
+      item.homeBeach.every((n) => typeof n === 'number' && Number.isFinite(n))
+    ) {
+      clean.homeBeach = [item.homeBeach[0], item.homeBeach[1], item.homeBeach[2]];
+    }
+    if (typeof item.hasEggClutch === 'boolean') clean.hasEggClutch = item.hasEggClutch;
+    out.push(clean);
+  }
+  return out;
+}
+
 function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData | null {
   if (!parsed || typeof parsed.seed !== 'number' || !parsed.player) return null;
+  const thumb = sanitizeThumbnail(parsed.thumbnail);
+  const boats = sanitizeSavedBoats(parsed.boats);
+  const mobs = sanitizeSavedMobs(parsed.mobs);
   return {
     ...parsed,
     settings: {
       ...DEFAULT_SETTINGS,
       ...(parsed.settings || {}),
+      masterVolume: clampVolume(parsed.settings?.masterVolume, DEFAULT_MASTER_VOLUME),
+      audioVolumes: normalizeAudioVolumes(parsed.settings?.audioVolumes),
       keyBindings: normalizeKeyBindings(parsed.settings?.keyBindings),
     },
     armor: { ...createInitialArmorSlots(), ...(parsed.armor || {}) },
     playerProfile: { ...createDefaultProfile(), ...(parsed.playerProfile || {}) },
     directorStats: { ...createDefaultDirectorStats(), ...(parsed.directorStats || {}) },
+    ...(boats !== undefined ? { boats } : {}),
+    ...(mobs !== undefined ? { mobs } : {}),
+    ...(thumb ? { thumbnail: thumb } : {}),
   };
 }
 
@@ -304,6 +432,8 @@ export function loadGlobalSettings(storage?: Storage | null): GameSettings | nul
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      masterVolume: clampVolume(parsed?.masterVolume, DEFAULT_MASTER_VOLUME),
+      audioVolumes: normalizeAudioVolumes(parsed?.audioVolumes),
       keyBindings: normalizeKeyBindings(parsed?.keyBindings),
     };
   } catch {
@@ -320,13 +450,50 @@ function sortWorldsByUpdatedDesc(worlds: WorldRecord[]): WorldRecord[] {
 }
 
 export function saveWorldsToStorage(worlds: WorldRecord[], storage?: Storage | null): boolean {
+  const target = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!target) return false;
+
+  // Avoid duplicating thumbnail inside both world.thumbnail and world.save.thumbnail
+  const compact = worlds.map((w) => {
+    const thumb = sanitizeThumbnail(w.thumbnail ?? w.save?.thumbnail);
+    const cleanSave = w.save ? { ...w.save } : null;
+    if (cleanSave && 'thumbnail' in cleanSave) {
+      delete cleanSave.thumbnail;
+    }
+    return {
+      ...w,
+      ...(thumb ? { thumbnail: thumb } : {}),
+      save: cleanSave,
+    };
+  });
+
   try {
-    const target = storage === undefined ? getSafeLocalStorage() : storage;
-    if (!target) return false;
-    target.setItem(WORLDS_STORAGE_KEY, JSON.stringify(worlds));
+    target.setItem(WORLDS_STORAGE_KEY, JSON.stringify(compact));
     return true;
   } catch {
-    return false;
+    // Quota fallback: keep thumbnail only on the 3 most recent worlds, then strip all if still over quota
+    try {
+      const trimmed = compact.map((w, idx) => {
+        if (idx < 3) return w;
+        const copy = { ...w };
+        delete copy.thumbnail;
+        return copy;
+      });
+      target.setItem(WORLDS_STORAGE_KEY, JSON.stringify(trimmed));
+      return true;
+    } catch {
+      try {
+        const noThumbs = compact.map((w) => {
+          const copy = { ...w };
+          delete copy.thumbnail;
+          return copy;
+        });
+        target.setItem(WORLDS_STORAGE_KEY, JSON.stringify(noThumbs));
+        return true;
+      } catch {
+        return false;
+      }
+    }
   }
 }
 
@@ -347,6 +514,8 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
         const valid: WorldRecord[] = [];
         for (const item of parsed) {
           if (!item || typeof item.id !== 'string' || typeof item.seed !== 'number') continue;
+          const hydratedSave = hydrateSaveData(item.save);
+          const thumb = sanitizeThumbnail(item.thumbnail ?? hydratedSave?.thumbnail);
           valid.push({
             id: item.id,
             name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'TerraLith',
@@ -355,7 +524,8 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
             mode: item.mode === 'creative' ? 'creative' : 'survival',
             createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
             updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
-            save: hydrateSaveData(item.save),
+            ...(thumb ? { thumbnail: thumb } : {}),
+            save: hydratedSave,
           });
         }
         return sortWorldsByUpdatedDesc(valid);
@@ -365,6 +535,8 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
     // Legacy single-save & embedded standalone HTML migration
     const legacy = loadGameFromStorage(storage);
     if (legacy) {
+      const hydrated = hydrateSaveData(legacy);
+      const thumb = sanitizeThumbnail(hydrated?.thumbnail);
       const migrated: WorldRecord = {
         id: legacy.worldId || createWorldId(),
         name:
@@ -375,7 +547,8 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
         mode: legacy.mode === 'creative' ? 'creative' : 'survival',
         createdAt: legacy.savedAt || new Date().toISOString(),
         updatedAt: legacy.savedAt || new Date().toISOString(),
-        save: hydrateSaveData(legacy),
+        ...(thumb ? { thumbnail: thumb } : {}),
+        save: hydrated,
       };
       saveWorldsToStorage([migrated], storage);
       return [migrated];
@@ -443,3 +616,144 @@ export function deleteWorldFromStorage(worldId: string, storage?: Storage | null
   }
   return remaining;
 }
+
+// ============================================================================
+// WORLD JSON EXPORT / IMPORT
+// ============================================================================
+
+export interface ExportedWorldFile {
+  format: 'terralith-world';
+  version: number;
+  exportedAt: string;
+  world: WorldRecord;
+}
+
+export function buildWorldJsonFilename(worldName: string): string {
+  const slug = worldName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9äöüß_-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return `${slug || 'terralith-welt'}.terralith.json`;
+}
+
+export function serializeWorldToJson(world: WorldRecord): string {
+  const thumb = sanitizeThumbnail(world.thumbnail ?? world.save?.thumbnail);
+  const payload: ExportedWorldFile = {
+    format: 'terralith-world',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    world: {
+      ...world,
+      ...(thumb ? { thumbnail: thumb } : {}),
+    },
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function parseImportedWorldJson(
+  rawText: string,
+  defaultLang: Language = 'de'
+): { ok: true; world: WorldRecord } | { ok: false; error: string } {
+  const errInvalid =
+    defaultLang === 'en'
+      ? 'Invalid TerraLith world JSON file.'
+      : 'Ungültige TerraLith-Welt-JSON-Datei.';
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      error: defaultLang === 'en' ? 'File is not valid JSON.' : 'Datei enthält kein gültiges JSON.',
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: false, error: errInvalid };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  let candidateWorld: Record<string, unknown> | null = null;
+  let candidateSave: SaveGameData | null = null;
+
+  if (obj.format === 'terralith-world' && obj.world && typeof obj.world === 'object') {
+    candidateWorld = obj.world as Record<string, unknown>;
+    candidateSave = hydrateSaveData(candidateWorld.save as SaveGameData | null | undefined);
+  } else if (typeof obj.seed === 'number' && obj.player && typeof obj.player === 'object') {
+    // Also accept raw SaveGameData JSON exports
+    candidateSave = hydrateSaveData(obj as unknown as SaveGameData);
+  } else if (typeof obj.seed === 'number' && typeof obj.name === 'string') {
+    candidateWorld = obj;
+    candidateSave = hydrateSaveData(obj.save as SaveGameData | null | undefined);
+  } else {
+    return { ok: false, error: errInvalid };
+  }
+
+  const seedNum = candidateWorld
+    ? Number(candidateWorld.seed)
+    : candidateSave
+    ? Number(candidateSave.seed)
+    : NaN;
+  if (!Number.isFinite(seedNum)) {
+    return { ok: false, error: errInvalid };
+  }
+
+  const rawPlayer = candidateSave?.player;
+  if (
+    candidateSave &&
+    (!rawPlayer ||
+      !Number.isFinite(rawPlayer.x) ||
+      !Number.isFinite(rawPlayer.y) ||
+      !Number.isFinite(rawPlayer.z))
+  ) {
+    return { ok: false, error: errInvalid };
+  }
+
+  const now = new Date().toISOString();
+  const newId = createWorldId();
+  const rawName =
+    (typeof candidateWorld?.name === 'string' && candidateWorld.name.trim()) ||
+    candidateSave?.worldName?.trim() ||
+    (defaultLang === 'en' ? 'Imported World' : 'Importierte Welt');
+  const rawSeedInput =
+    (typeof candidateWorld?.seedInput === 'string' && candidateWorld.seedInput.trim()) ||
+    candidateSave?.seedInput?.trim() ||
+    String(Math.trunc(Math.abs(seedNum)) || 1);
+  const mode: GameMode =
+    (candidateWorld?.mode ?? candidateSave?.mode) === 'creative' ? 'creative' : 'survival';
+  const normalizedSeed = Math.max(1, Math.trunc(Math.abs(seedNum)) % 2147483647 || 1);
+  const thumb = sanitizeThumbnail(candidateWorld?.thumbnail ?? candidateSave?.thumbnail);
+
+  const normalizedSave: SaveGameData | null = candidateSave
+    ? {
+        ...candidateSave,
+        worldId: newId,
+        worldName: rawName,
+        seedInput: rawSeedInput,
+        seed: normalizedSeed,
+        mode,
+        savedAt: candidateSave.savedAt || now,
+      }
+    : null;
+
+  const world: WorldRecord = {
+    id: newId,
+    name: rawName.slice(0, 48),
+    seedInput: rawSeedInput.slice(0, 48),
+    seed: normalizedSeed,
+    mode,
+    createdAt:
+      typeof candidateWorld?.createdAt === 'string' && candidateWorld.createdAt
+        ? candidateWorld.createdAt
+        : now,
+    updatedAt: now,
+    ...(thumb ? { thumbnail: thumb } : {}),
+    save: normalizedSave,
+  };
+
+  return { ok: true, world };
+}
+

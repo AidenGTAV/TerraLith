@@ -223,12 +223,14 @@ export function createTerrainMaterials(
           #include <common>
           attribute float aAO;
           attribute float aSkyOcc;
+          attribute float aBlockLight;
           attribute vec3 aTint;
           attribute float aSway;
           attribute float aSnowWeight;
           attribute vec4 aUvRect;
           varying float vAO;
           varying float vSkyOcc;
+          varying float vBlockLight;
           varying vec3 vTint;
           varying float vSnowWeight;
           varying vec3 vWorldPos;
@@ -244,6 +246,7 @@ export function createTerrainMaterials(
           #include <begin_vertex>
           vAO = aAO;
           vSkyOcc = aSkyOcc;
+          vBlockLight = aBlockLight;
           vTint = aTint;
           vSnowWeight = aSnowWeight;
           vUvRect = aUvRect;
@@ -267,6 +270,7 @@ export function createTerrainMaterials(
           #include <common>
           varying float vAO;
           varying float vSkyOcc;
+          varying float vBlockLight;
           varying vec3 vTint;
           varying float vSnowWeight;
           varying vec3 vWorldPos;
@@ -387,6 +391,16 @@ export function createTerrainMaterials(
           float downFacing = clamp(-vWorldNorm.y * 0.5 + 0.5, 0.0, 1.0);
           reflectedLight.indirectDiffuse += diffuseColor.rgb * uBounceColor * downFacing * 0.35 * vAO;
 
+          // True Voxel Block-Light (Flood-Fill): warm torch/lantern/furnace illumination independent of sunlight
+          if (vBlockLight > 0.002) {
+            float flicker = 1.0 + 0.026 * sin(uTime * 7.4 + vWorldPos.x * 1.9 + vWorldPos.z * 2.3)
+                                + 0.014 * cos(uTime * 13.1 + vWorldPos.y * 3.1);
+            vec3 warmBlockCol = mix(vec3(1.0, 0.64, 0.30), vec3(1.0, 0.86, 0.62), vBlockLight) * flicker;
+            float blockAO = 0.58 + 0.42 * vAO;
+            reflectedLight.indirectDiffuse += diffuseColor.rgb * warmBlockCol * vBlockLight * 1.48 * blockAO;
+            reflectedLight.indirectSpecular += warmBlockCol * vBlockLight * 0.14 * (1.0 - roughnessFactor * 0.65);
+          }
+
           // Submerged terrain shoreline wet darkening + animated underwater caustics
           float subDepth = uWaterLevel - vWorldPos.y;
           if (subDepth > -0.25 && subDepth <= 0.25) {
@@ -492,6 +506,7 @@ export function createWaterMaterial(): {
       attribute float aDepth;
       attribute float aFoam;
       attribute float aWaveMask;
+      attribute float aBlockLight;
 
       uniform float uTime;
       uniform vec2 uWindVec;
@@ -502,6 +517,7 @@ export function createWaterMaterial(): {
       varying float vDepth;
       varying float vFoam;
       varying float vWaveMask;
+      varying float vBlockLight;
       varying float vFogDepth;
 
       void main() {
@@ -517,6 +533,7 @@ export function createWaterMaterial(): {
         vDepth = aDepth;
         vFoam = aFoam;
         vWaveMask = aWaveMask;
+        vBlockLight = aBlockLight;
 
         vec4 mvPos = viewMatrix * wp;
         vFogDepth = -mvPos.z;
@@ -542,6 +559,7 @@ export function createWaterMaterial(): {
       varying float vDepth;
       varying float vFoam;
       varying float vWaveMask;
+      varying float vBlockLight;
       varying float vFogDepth;
 
       float waterHash(vec2 p) {
@@ -667,6 +685,13 @@ export function createWaterMaterial(): {
         alpha = mix(alpha, 0.92, foamFactor * 0.75);
         if (uCameraUnderwater > 0.5) {
           alpha *= 0.62;
+        }
+
+        // Warm voxel block-light reflection & underwater glow in caves and at night
+        if (vBlockLight > 0.002) {
+          float wFlicker = 1.0 + 0.025 * sin(uTime * 7.2 + vWorldPos.x * 1.6 + vWorldPos.z * 2.1);
+          vec3 torchWaterCol = vec3(0.98, 0.72, 0.40) * vBlockLight * wFlicker;
+          col += torchWaterCol * (0.28 + 0.34 * fresnel);
         }
 
         // Exponential Fog matching scene.fog (THREE.FogExp2)

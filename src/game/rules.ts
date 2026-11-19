@@ -497,6 +497,12 @@ export function getMiningDuration(blockId: BlockId, heldItemId: string | null, i
 export const GRAVEL_FLINT_CHANCE_BASE = 0.35;
 export const GRAVEL_FLINT_CHANCE_SHOVEL = 0.5;
 
+const TOOL_TIER_RANK: Record<'wood' | 'stone' | 'iron', number> = {
+  wood: 1,
+  stone: 2,
+  iron: 3,
+};
+
 export function getBlockDrop(
   blockId: BlockId,
   heldItemId: string | null,
@@ -507,6 +513,10 @@ export function getBlockDrop(
   const tool = heldItemId ? ITEMS[heldItemId] : null;
   if (block.requiredTool === 'pickaxe') {
     if (tool?.toolKind !== 'pickaxe') return null;
+    if (block.requiredToolTier) {
+      const heldRank = tool.toolTier ? TOOL_TIER_RANK[tool.toolTier] : 0;
+      if (heldRank < TOOL_TIER_RANK[block.requiredToolTier]) return null;
+    }
   }
   if (blockId === BLOCK_IDS.GRAVEL) {
     const flintChance = tool?.toolKind === 'shovel' ? GRAVEL_FLINT_CHANCE_SHOVEL : GRAVEL_FLINT_CHANCE_BASE;
@@ -609,6 +619,7 @@ export interface DrowningTickResult {
 }
 
 export const MAX_AIR = 10;
+export const UNDERWATER_BREATH_DURATION_SEC = 24;
 
 export function stepDrowningVitals(state: DrowningTickInput): DrowningTickResult {
   let { air, drownTimer, health } = state;
@@ -622,8 +633,8 @@ export function stepDrowningVitals(state: DrowningTickInput): DrowningTickResult
   }
 
   if (air > 0) {
-    // ~12 seconds of breath underwater (10 bubbles / 0.833 per sec)
-    air = Math.max(0, air - 0.8333333 * state.dt);
+    // 24 seconds of breath underwater (10 bubbles over UNDERWATER_BREATH_DURATION_SEC)
+    air = Math.max(0, air - (MAX_AIR / UNDERWATER_BREATH_DURATION_SEC) * state.dt);
     drownTimer = 0;
   } else {
     drownTimer += state.dt;
@@ -956,14 +967,14 @@ export function computeArmorDefense(armor: ArmorSlots): number {
 
 export function computeArmorDamageReductionPercent(defensePoints: number): number {
   const clampedDef = Math.max(0, Math.min(20, defensePoints));
-  return Math.round(Math.min(0.68, clampedDef * 0.04) * 100);
+  return Math.round(Math.min(0.72, clampedDef * 0.04) * 100);
 }
 
 export function applyArmorDamageReduction(rawDamage: number, defensePoints: number): number {
   if (rawDamage <= 0) return 0;
   const clampedDef = Math.max(0, Math.min(20, defensePoints));
-  // 4% reduction per defense point up to 68% max (Leaf=20%, Stick=28%, Leather=40%, Stone=56%)
-  const reduction = Math.min(0.68, clampedDef * 0.04);
+  // 4% reduction per defense point up to 72% max (Leaf=20%, Stick=28%, Leather=40%, Stone=56%, Iron=72%)
+  const reduction = Math.min(0.72, clampedDef * 0.04);
   return Math.max(0.25, Number((rawDamage * (1 - reduction)).toFixed(2)));
 }
 
@@ -1373,6 +1384,31 @@ export function isSnowLayerSupportedOn(belowBlockId: number, biomeBlend = 0): bo
   return canSnowAccumulateOn(belowBlockId, biomeBlend);
 }
 
+// 16x16 Bayer-ordered column permutation (indices 0..255 => lx = idx & 15, lz = idx >> 4)
+// Used to sweep snow accumulation and melting uniformly across every loaded chunk
+function buildBayerSweepOrder16(): Uint8Array {
+  const bayer4 = [
+    0, 8, 2, 10,
+    12, 4, 14, 6,
+    3, 11, 1, 9,
+    15, 7, 13, 5,
+  ];
+  const entries: Array<{ idx: number; rank: number }> = [];
+  for (let z = 0; z < 16; z++) {
+    for (let x = 0; x < 16; x++) {
+      const coarse = bayer4[(z & 3) * 4 + (x & 3)];
+      const fine = bayer4[((z >> 2) & 3) * 4 + ((x >> 2) & 3)];
+      entries.push({ idx: z * 16 + x, rank: coarse * 16 + fine });
+    }
+  }
+  entries.sort((a, b) => a.rank - b.rank);
+  const out = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) out[i] = entries[i].idx;
+  return out;
+}
+
+export const SNOW_SWEEP_ORDER: Readonly<Uint8Array> = buildBayerSweepOrder16();
+
 export function stepSnowLayerGrowth(
   topBlockId: number,
   currentLayers: number,
@@ -1391,10 +1427,73 @@ export function stepSnowLayerGrowth(
       changed: true,
     };
   }
-  if (topBlockId === BLOCK_IDS.AIR && canSnowAccumulateOn(belowBlockId, biomeBlend)) {
+  if (
+    (topBlockId === BLOCK_IDS.AIR || isLandPlant(topBlockId)) &&
+    canSnowAccumulateOn(belowBlockId, biomeBlend)
+  ) {
     return { nextBlockId: BLOCK_IDS.SNOW_LAYER, nextLayers: 1, changed: true };
   }
   return { nextBlockId: topBlockId, nextLayers: currentLayers, changed: false };
+}
+
+// ============================================================================
+// ANIMAL / LAND MOB WATER SWIMMING & KNOCKBACK PHYSICS (PURE)
+// ============================================================================
+
+export interface AnimalWaterMotionInput {
+  posY: number;
+  waterSurfaceY: number;
+  velX: number;
+  velY: number;
+  velZ: number;
+  desiredVx: number;
+  desiredVz: number;
+  knockbackTimer: number;
+  submergeOffset?: number;
+  dt: number;
+}
+
+export interface AnimalWaterMotionResult {
+  velX: number;
+  velY: number;
+  velZ: number;
+  knockbackTimer: number;
+}
+
+export function computeAnimalWaterMotion(input: AnimalWaterMotionInput): AnimalWaterMotionResult {
+  const dt = Math.max(0.001, Math.min(0.1, input.dt));
+  const submergeOffset = input.submergeOffset ?? 0.42;
+  const targetFloatY = input.waterSurfaceY - submergeOffset;
+  const nextKnockbackTimer = Math.max(0, input.knockbackTimer - dt);
+
+  // Horizontal swimming velocity: preserve knockback impulse cleanly while knocked back,
+  // otherwise steer smoothly toward desired swim velocity
+  let velX = input.velX;
+  let velZ = input.velZ;
+  if (input.knockbackTimer > 0) {
+    const kbDrag = Math.exp(-2.0 * dt);
+    const steerBlend = Math.min(1, dt * 0.9);
+    velX = velX * kbDrag + (input.desiredVx * 0.4 - velX * kbDrag) * steerBlend;
+    velZ = velZ * kbDrag + (input.desiredVz * 0.4 - velZ * kbDrag) * steerBlend;
+  } else {
+    const swimBlend = Math.min(1, dt * 6.5);
+    velX = velX + (input.desiredVx - velX) * swimBlend;
+    velZ = velZ + (input.desiredVz - velZ) * swimBlend;
+  }
+
+  // Smooth spring-damped buoyancy so animals float with their head above the waterline
+  // instead of oscillating wildly up and down in place
+  const depthError = targetFloatY - input.posY;
+  const springAccel = depthError * 26.0 - input.velY * 7.2;
+  const rawVelY = input.velY + springAccel * dt;
+  const velY = Math.max(-3.6, Math.min(4.2, rawVelY));
+
+  return {
+    velX,
+    velY,
+    velZ,
+    knockbackTimer: nextKnockbackTimer,
+  };
 }
 
 export function stepSnowLayerMelt(
@@ -1646,6 +1745,95 @@ export function computeHostileNightCap(
   }
   // Moderated simultaneous cap: 3..7 hostiles at full GPU scale (down from 9..14)
   return Math.max(2, Math.min(AI_CONFIG.maxHostiles, Math.round((2 + agg * 5) * scale)));
+}
+
+// ============================================================================
+// SNEAK EDGE PROTECTION (CROUCH-BRIDGING SAFE GUARD)
+// ============================================================================
+
+export type SolidTopSampler = (bx: number, by: number, bz: number) => number | null;
+
+/**
+ * Checks whether the player's horizontal AABB footprint at (x, y, z) has at
+ * least one solid block top surface within [y - maxDrop, y + 0.08].
+ * Allows natural crouch-bridging overhang up to the player hitbox edge without
+ * letting the player step off ledges or high scaffolds.
+ */
+export function hasSneakGroundSupport(
+  x: number,
+  y: number,
+  z: number,
+  radius: number,
+  sampleSolidTopY: SolidTopSampler,
+  maxDrop = 0.65
+): boolean {
+  const safeR = Math.max(0.05, radius - 0.02);
+  const minX = Math.floor(x - safeR);
+  const maxX = Math.floor(x + safeR);
+  const minZ = Math.floor(z - safeR);
+  const maxZ = Math.floor(z + safeR);
+  const minCheckY = Math.floor(y - maxDrop - 0.05);
+  const maxCheckY = Math.floor(y + 0.05);
+
+  for (let bx = minX; bx <= maxX; bx++) {
+    for (let bz = minZ; bz <= maxZ; bz++) {
+      for (let by = maxCheckY; by >= minCheckY; by--) {
+        const topY = sampleSolidTopY(bx, by, bz);
+        if (topY === null) continue;
+        if (topY >= y - maxDrop && topY <= y + 0.08) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Clamps a single-axis horizontal move (from curPos to targetPos along X or Z)
+ * so a sneaking player stops cleanly right at a ledge edge rather than falling.
+ */
+export function resolveSneakAxisMove(params: {
+  curX: number;
+  curY: number;
+  curZ: number;
+  targetX: number;
+  targetZ: number;
+  radius: number;
+  sampleSolidTopY: SolidTopSampler;
+  maxDrop?: number;
+}): { x: number; z: number; blocked: boolean } {
+  const { curX, curY, curZ, targetX, targetZ, radius, sampleSolidTopY, maxDrop = 0.65 } = params;
+
+  if (hasSneakGroundSupport(targetX, curY, targetZ, radius, sampleSolidTopY, maxDrop)) {
+    return { x: targetX, z: targetZ, blocked: false };
+  }
+
+  // If the player is already unsupported (e.g., pushed or standing mid-air), don't freeze them
+  if (!hasSneakGroundSupport(curX, curY, curZ, radius, sampleSolidTopY, maxDrop)) {
+    return { x: targetX, z: targetZ, blocked: false };
+  }
+
+  // Bisect between current supported position and unsupported target to stop snugly at the edge
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 6; i++) {
+    const mid = (lo + hi) * 0.5;
+    const mx = curX + (targetX - curX) * mid;
+    const mz = curZ + (targetZ - curZ) * mid;
+    if (hasSneakGroundSupport(mx, curY, mz, radius, sampleSolidTopY, maxDrop)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const safeFrac = lo * 0.96;
+  return {
+    x: curX + (targetX - curX) * safeFrac,
+    z: curZ + (targetZ - curZ) * safeFrac,
+    blocked: true,
+  };
 }
 
 

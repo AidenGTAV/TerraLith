@@ -1,15 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_SETTINGS,
   type GameMode,
   type GameSettings,
   type Language,
 } from './game/constants';
-import {
+import type {
+  EngineSignal,
+  EngineTelemetry,
+  PlayState,
   TerraLithEngine,
-  type EngineSignal,
-  type EngineTelemetry,
-  type PlayState,
 } from './game/engine';
 import { getQualityLabel, getUI } from './game/i18n';
 import {
@@ -21,27 +21,51 @@ import {
   type SlotArray,
 } from './game/rules';
 import {
+  buildWorldJsonFilename,
   createWorldRecord,
   deleteWorldFromStorage,
   loadGameFromStorage,
   loadGlobalSettings,
   loadWorldsFromStorage,
+  parseImportedWorldJson,
   saveGameToStorage,
   saveGlobalSettings,
+  serializeWorldToJson,
   updateWorldMetadata,
   upsertWorldInStorage,
   type SaveGameData,
   type WorldRecord,
 } from './game/storage';
+import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './game/audioMix';
 import { matchesAction, normalizeKeyBindings } from './game/keybindings';
-import { exportStandaloneHtml } from './game/exportHtml';
 import { MainMenu } from './components/MainMenu';
-import { WorldManagerModal, type WorldManagerInitialView } from './components/WorldManagerModal';
-import { HUD } from './components/HUD';
-import { InventoryModal } from './components/InventoryModal';
-import { FurnaceModal } from './components/FurnaceModal';
-import { ChestModal } from './components/ChestModal';
-import { ControlsModal, DeathModal, PauseModal, SettingsModal } from './components/Modals';
+import type { WorldManagerInitialView } from './components/WorldManagerModal';
+
+const WorldManagerModal = lazy(() =>
+  import('./components/WorldManagerModal').then((m) => ({ default: m.WorldManagerModal }))
+);
+const HUD = lazy(() => import('./components/HUD').then((m) => ({ default: m.HUD })));
+const InventoryModal = lazy(() =>
+  import('./components/InventoryModal').then((m) => ({ default: m.InventoryModal }))
+);
+const FurnaceModal = lazy(() =>
+  import('./components/FurnaceModal').then((m) => ({ default: m.FurnaceModal }))
+);
+const ChestModal = lazy(() =>
+  import('./components/ChestModal').then((m) => ({ default: m.ChestModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.SettingsModal }))
+);
+const ControlsModal = lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.ControlsModal }))
+);
+const PauseModal = lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.PauseModal }))
+);
+const DeathModal = lazy(() =>
+  import('./components/Modals').then((m) => ({ default: m.DeathModal }))
+);
 
 const LANG_PREF_KEY = 'terralith_lang_v1';
 
@@ -101,6 +125,7 @@ export default function App() {
 function TerraLithShell() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<TerraLithEngine | null>(null);
+  const engineReadyPromiseRef = useRef<Promise<TerraLithEngine | null> | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
 
   const [playState, setPlayState] = useState<PlayState>('title');
@@ -108,7 +133,7 @@ function TerraLithShell() {
     'none' | 'worlds' | 'settings' | 'controls' | 'inventory' | 'crafting_table' | 'furnace' | 'chest'
   >('none');
   const [worldModalInitialView, setWorldModalInitialView] = useState<WorldManagerInitialView>('list');
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'keybindings'>('general');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'audio' | 'keybindings'>('general');
   const [activeFurnaceKey, setActiveFurnaceKey] = useState<string | null>(null);
   const activeFurnaceKeyRef = useRef<string | null>(null);
   const [activeFurnaceState, setActiveFurnaceState] = useState<FurnaceState | null>(null);
@@ -135,6 +160,8 @@ function TerraLithShell() {
       ...DEFAULT_SETTINGS,
       ...base,
       language: loadInitialLanguage(),
+      masterVolume: clampVolume(base.masterVolume, DEFAULT_MASTER_VOLUME),
+      audioVolumes: normalizeAudioVolumes(base.audioVolumes),
       keyBindings: normalizeKeyBindings(base.keyBindings),
     };
   });
@@ -170,14 +197,17 @@ function TerraLithShell() {
     const engine = engineRef.current;
     if (!engine || engine.playState === 'title') return;
     const data = engine.buildSaveData();
+    const capturedThumb = engine.captureThumbnailDataUrl() ?? undefined;
     const curId = activeWorldIdRef.current ?? data.worldId;
     if (curId) {
       const existing = worldsRef.current.find((w) => w.id === curId);
+      const thumb = capturedThumb ?? existing?.thumbnail;
       const updatedRecord: WorldRecord = existing
         ? {
             ...existing,
             mode: data.mode,
             updatedAt: data.savedAt,
+            thumbnail: thumb,
             save: {
               ...data,
               worldId: existing.id,
@@ -192,6 +222,7 @@ function TerraLithShell() {
               (settingsRef.current.language === 'en' ? 'TerraLith World' : 'TerraLith Welt'),
             seedInput: data.seedInput ?? String(data.seed),
             mode: data.mode,
+            thumbnail: thumb,
             save: data,
           });
       const nextWorlds = upsertWorldInStorage(updatedRecord);
@@ -202,9 +233,17 @@ function TerraLithShell() {
     }
   }, []);
 
+  const ensureEngineReady = useCallback(async (): Promise<TerraLithEngine | null> => {
+    if (engineRef.current) return engineRef.current;
+    if (engineReadyPromiseRef.current) {
+      return engineReadyPromiseRef.current;
+    }
+    return null;
+  }, []);
+
   const handleCreateWorld = useCallback(
-    (params: { name: string; seedInput: string; mode: GameMode }) => {
-      const engine = engineRef.current;
+    async (params: { name: string; seedInput: string; mode: GameMode }) => {
+      const engine = await ensureEngineReady();
       if (!engine) return;
       const record = createWorldRecord(params);
       activeWorldIdRef.current = record.id;
@@ -218,9 +257,11 @@ function TerraLithShell() {
         seedInput: record.seedInput,
       });
       const initialSave = engine.buildSaveData();
+      const thumb = engine.captureThumbnailDataUrl() ?? undefined;
       const persisted: WorldRecord = {
         ...record,
         updatedAt: initialSave.savedAt,
+        thumbnail: thumb,
         save: initialSave,
       };
       const nextWorlds = upsertWorldInStorage(persisted);
@@ -229,54 +270,61 @@ function TerraLithShell() {
       setPlayState('playing');
       showToast(getUI(settingsRef.current.language).toastWorldCreated);
     },
-    [showToast]
+    [ensureEngineReady, showToast]
   );
 
-  const handlePlayWorld = useCallback((world: WorldRecord) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    activeWorldIdRef.current = world.id;
-    setActiveWorldId(world.id);
-    setSubModal('none');
-    if (world.save) {
-      const mergedSettings: GameSettings = {
-        ...world.save.settings,
-        language: settingsRef.current.language,
-        keyBindings: settingsRef.current.keyBindings,
-      };
-      setSettings(mergedSettings);
-      engine.loadSavedGame({
-        ...world.save,
-        worldId: world.id,
-        worldName: world.name,
-        seedInput: world.seedInput,
-        mode: world.mode,
-        settings: mergedSettings,
-      });
-    } else {
-      engine.updateSettings(settingsRef.current);
-      engine.startNewGame(world.mode, {
-        seed: world.seed,
-        worldId: world.id,
-        worldName: world.name,
-        seedInput: world.seedInput,
-      });
-      const initialSave = engine.buildSaveData();
-      const nextWorlds = upsertWorldInStorage({
-        ...world,
-        updatedAt: initialSave.savedAt,
-        save: initialSave,
-      });
-      setWorlds(nextWorlds);
-      saveGameToStorage(initialSave);
-    }
-    setPlayState('playing');
-  }, []);
+  const handlePlayWorld = useCallback(
+    async (world: WorldRecord) => {
+      const engine = await ensureEngineReady();
+      if (!engine) return;
+      activeWorldIdRef.current = world.id;
+      setActiveWorldId(world.id);
+      setSubModal('none');
+      if (world.save) {
+        const mergedSettings: GameSettings = {
+          ...world.save.settings,
+          language: settingsRef.current.language,
+          masterVolume: settingsRef.current.masterVolume,
+          audioVolumes: normalizeAudioVolumes(settingsRef.current.audioVolumes),
+          keyBindings: settingsRef.current.keyBindings,
+        };
+        setSettings(mergedSettings);
+        engine.loadSavedGame({
+          ...world.save,
+          worldId: world.id,
+          worldName: world.name,
+          seedInput: world.seedInput,
+          mode: world.mode,
+          settings: mergedSettings,
+        });
+      } else {
+        engine.updateSettings(settingsRef.current);
+        engine.startNewGame(world.mode, {
+          seed: world.seed,
+          worldId: world.id,
+          worldName: world.name,
+          seedInput: world.seedInput,
+        });
+        const initialSave = engine.buildSaveData();
+        const thumb = engine.captureThumbnailDataUrl() ?? world.thumbnail;
+        const nextWorlds = upsertWorldInStorage({
+          ...world,
+          updatedAt: initialSave.savedAt,
+          thumbnail: thumb,
+          save: initialSave,
+        });
+        setWorlds(nextWorlds);
+        saveGameToStorage(initialSave);
+      }
+      setPlayState('playing');
+    },
+    [ensureEngineReady]
+  );
 
   const handleContinueLatest = useCallback(() => {
     const latest = worldsRef.current[0];
     if (latest) {
-      handlePlayWorld(latest);
+      void handlePlayWorld(latest);
     }
   }, [handlePlayWorld]);
 
@@ -302,6 +350,62 @@ function TerraLithShell() {
     [showToast]
   );
 
+  const handleExportWorldJson = useCallback(
+    (world: WorldRecord) => {
+      try {
+        const json = serializeWorldToJson(world);
+        const filename = buildWorldJsonFilename(world.name);
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        showToast(getUI(settingsRef.current.language).toastWorldExported);
+      } catch {
+        showToast(
+          settingsRef.current.language === 'en' ? 'JSON export failed' : 'JSON-Export fehlgeschlagen'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleImportWorldJson = useCallback(
+    async (file: File): Promise<{ ok: boolean; error?: string }> => {
+      const lang = settingsRef.current.language;
+      try {
+        const rawText = await file.text();
+        const parsed = parseImportedWorldJson(rawText, lang);
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            error:
+              lang === 'en'
+                ? parsed.error || 'Invalid world JSON file.'
+                : 'Ungültige oder beschädigte TerraLith-JSON-Datei.',
+          };
+        }
+        const nextWorlds = upsertWorldInStorage(parsed.world);
+        setWorlds(nextWorlds);
+        showToast(getUI(lang).toastWorldImported);
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          error:
+            lang === 'en'
+              ? 'Could not read the selected JSON file.'
+              : 'Ausgewählte JSON-Datei konnte nicht gelesen werden.',
+        };
+      }
+    },
+    [showToast]
+  );
+
   const handleExportHtml = useCallback(async () => {
     if (exportingHtml) return;
     setExportingHtml(true);
@@ -312,6 +416,7 @@ function TerraLithShell() {
         persistCurrentGame();
         saveData = engine.buildSaveData();
       }
+      const { exportStandaloneHtml } = await import('./game/exportHtml');
       const res = await exportStandaloneHtml(saveData);
       if (res.ok) {
         showToast(
@@ -334,6 +439,8 @@ function TerraLithShell() {
     (next: GameSettings) => {
       const normalized: GameSettings = {
         ...next,
+        masterVolume: clampVolume(next.masterVolume, DEFAULT_MASTER_VOLUME),
+        audioVolumes: normalizeAudioVolumes(next.audioVolumes),
         keyBindings: normalizeKeyBindings(next.keyBindings),
       };
       try {
@@ -349,130 +456,176 @@ function TerraLithShell() {
     [persistCurrentGame]
   );
 
-  // Mount WebGL Engine once
+  // Mount WebGL Engine once (dynamically code-split so initial Title Screen paints faster)
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    let engine: TerraLithEngine;
-    try {
-      engine = new TerraLithEngine({
-        container,
-        onTelemetry: (t) => setTelemetry(t),
-        onIconsReady: (iconMap) => setIcons(iconMap),
-        onStateSignal: (sig: EngineSignal) => {
-          const ui = getUI(settingsRef.current.language);
-          if (sig.type === 'death') {
-            activeFurnaceKeyRef.current = null;
-            setActiveFurnaceKey(null);
-            setActiveFurnaceState(null);
-            engine.closeActiveFurnace();
-            activeChestKeyRef.current = null;
-            setActiveChestKey(null);
-            setActiveChestSlots(null);
-            engine.closeActiveChest();
-            setSubModal('none');
-            setDeathCause(sig.cause ?? 'generic');
-            setPlayState('gameover');
-          } else if (sig.type === 'inventoryChanged') {
-            setTelemetry((prev) =>
-              prev ? { ...prev, slots: sig.slots, hotbarIndex: sig.hotbarIndex } : prev
-            );
-          } else if (sig.type === 'armorChanged') {
-            setTelemetry((prev) =>
-              prev ? { ...prev, armor: sig.armor, armorDefense: sig.defense } : prev
-            );
-          } else if (sig.type === 'pointerLockChanged') {
-            setTelemetry((prev) => (prev ? { ...prev, pointerLocked: sig.locked } : prev));
-          } else if (sig.type === 'toolBroken') {
-            showToast(`${sig.itemName}: ${ui.toastToolBroken}!`);
-          } else if (sig.type === 'armorBroken') {
-            showToast(`${sig.itemName}: ${ui.toastArmorBroken}!`);
-          } else if (sig.type === 'noArrows') {
-            showToast(ui.toastNoArrows);
-          } else if (sig.type === 'openCraftingTable') {
-            activeFurnaceKeyRef.current = null;
-            setActiveFurnaceKey(null);
-            setActiveFurnaceState(null);
-            activeChestKeyRef.current = null;
-            setActiveChestKey(null);
-            setActiveChestSlots(null);
-            setSubModal('crafting_table');
-          } else if (sig.type === 'openFurnace') {
-            const fState = engine.getFurnaceState(sig.posKey);
-            if (fState) {
-              activeFurnaceKeyRef.current = sig.posKey;
-              setActiveFurnaceKey(sig.posKey);
-              setActiveFurnaceState(fState);
-              setSubModal('furnace');
-            }
-          } else if (sig.type === 'furnaceUpdated') {
-            if (activeFurnaceKeyRef.current === sig.posKey) {
-              setActiveFurnaceState(sig.state);
-            }
-          } else if (sig.type === 'openChest') {
-            activeChestKeyRef.current = sig.posKey;
-            setActiveChestKey(sig.posKey);
-            setActiveChestSlots(sig.slots);
-            setSubModal('chest');
-          } else if (sig.type === 'chestUpdated') {
-            if (activeChestKeyRef.current === sig.posKey) {
-              setActiveChestSlots(sig.slots);
-            }
+    let cancelled = false;
+    let mountedEngine: TerraLithEngine | null = null;
+
+    const loadPromise = import('./game/engine')
+      .then(({ TerraLithEngine: EngineClass }) => {
+        if (cancelled) return null;
+        let engine: TerraLithEngine;
+        try {
+          engine = new EngineClass({
+            container,
+            onTelemetry: (t) => setTelemetry(t),
+            onIconsReady: (iconMap) => setIcons(iconMap),
+            onStateSignal: (sig: EngineSignal) => {
+              const ui = getUI(settingsRef.current.language);
+              if (sig.type === 'death') {
+                activeFurnaceKeyRef.current = null;
+                setActiveFurnaceKey(null);
+                setActiveFurnaceState(null);
+                engine.closeActiveFurnace();
+                activeChestKeyRef.current = null;
+                setActiveChestKey(null);
+                setActiveChestSlots(null);
+                engine.closeActiveChest();
+                setSubModal('none');
+                setDeathCause(sig.cause ?? 'generic');
+                setPlayState('gameover');
+              } else if (sig.type === 'inventoryChanged') {
+                setTelemetry((prev) =>
+                  prev ? { ...prev, slots: sig.slots, hotbarIndex: sig.hotbarIndex } : prev
+                );
+              } else if (sig.type === 'armorChanged') {
+                setTelemetry((prev) =>
+                  prev ? { ...prev, armor: sig.armor, armorDefense: sig.defense } : prev
+                );
+              } else if (sig.type === 'pointerLockChanged') {
+                setTelemetry((prev) => (prev ? { ...prev, pointerLocked: sig.locked } : prev));
+              } else if (sig.type === 'toolBroken') {
+                showToast(`${sig.itemName}: ${ui.toastToolBroken}!`);
+              } else if (sig.type === 'armorBroken') {
+                showToast(`${sig.itemName}: ${ui.toastArmorBroken}!`);
+              } else if (sig.type === 'noArrows') {
+                showToast(ui.toastNoArrows);
+              } else if (sig.type === 'openCraftingTable') {
+                activeFurnaceKeyRef.current = null;
+                setActiveFurnaceKey(null);
+                setActiveFurnaceState(null);
+                activeChestKeyRef.current = null;
+                setActiveChestKey(null);
+                setActiveChestSlots(null);
+                setSubModal('crafting_table');
+              } else if (sig.type === 'openFurnace') {
+                const fState = engine.getFurnaceState(sig.posKey);
+                if (fState) {
+                  activeFurnaceKeyRef.current = sig.posKey;
+                  setActiveFurnaceKey(sig.posKey);
+                  setActiveFurnaceState(fState);
+                  setSubModal('furnace');
+                }
+              } else if (sig.type === 'furnaceUpdated') {
+                if (activeFurnaceKeyRef.current === sig.posKey) {
+                  setActiveFurnaceState(sig.state);
+                }
+              } else if (sig.type === 'openChest') {
+                activeChestKeyRef.current = sig.posKey;
+                setActiveChestKey(sig.posKey);
+                setActiveChestSlots(sig.slots);
+                setSubModal('chest');
+              } else if (sig.type === 'chestUpdated') {
+                if (activeChestKeyRef.current === sig.posKey) {
+                  setActiveChestSlots(sig.slots);
+                }
+              }
+            },
+          });
+        } catch (err) {
+          setEngineError(err instanceof Error ? err.message : 'WebGL error');
+          return null;
+        }
+
+        mountedEngine = engine;
+        engineRef.current = engine;
+        engine.updateSettings(settingsRef.current);
+
+        const saved = loadGameFromStorage();
+        if (saved) {
+          engine.updateSettings({
+            ...saved.settings,
+            language: settingsRef.current.language,
+            masterVolume: settingsRef.current.masterVolume,
+            audioVolumes: normalizeAudioVolumes(settingsRef.current.audioVolumes),
+            keyBindings: settingsRef.current.keyBindings,
+          });
+        }
+
+        // ?autostart=1 support for direct launch
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('autostart') === '1') {
+          const modeParam = params.get('mode') === 'creative' ? 'creative' : 'survival';
+          const spawnParam = params.get('spawn');
+          engine.startNewGame(
+            modeParam,
+            spawnParam === 'ocean'
+              ? { spawnNearOcean: true }
+              : spawnParam === 'lake'
+              ? { spawnNearLake: true }
+              : spawnParam === 'desert'
+              ? { spawnNearDesert: true }
+              : undefined
+          );
+          const timeParam = Number.parseFloat(params.get('time') ?? '');
+          if (Number.isFinite(timeParam)) {
+            engine.setTimeOfDay(timeParam);
           }
-        },
+          const weatherParam = params.get('weather');
+          if (
+            weatherParam === 'sunny' ||
+            weatherParam === 'partly_cloudy' ||
+            weatherParam === 'cloudy' ||
+            weatherParam === 'rain' ||
+            weatherParam === 'thunderstorm' ||
+            weatherParam === 'snow' ||
+            weatherParam === 'hail' ||
+            weatherParam === 'windy'
+          ) {
+            engine.setWeatherForTest(weatherParam, 8);
+          }
+          const snowParam = Number.parseInt(params.get('snowLayers') ?? '', 10);
+          if (Number.isFinite(snowParam) && snowParam >= 1) {
+            engine.seedSnowLayers(snowParam);
+          }
+          const foodParam = params.get('food');
+          const itemParam = params.get('item');
+          if (foodParam || itemParam) {
+            const inv = createInitialInventory();
+            if (foodParam) {
+              inv[0] = createSlotItem(foodParam, 5);
+            } else if (itemParam) {
+              inv[0] = createSlotItem(itemParam, 1);
+            }
+            engine.setInventorySlots(inv);
+            engine.setHotbarIndex(0);
+          }
+          const hungerParam = Number.parseFloat(params.get('hunger') ?? '');
+          if (Number.isFinite(hungerParam)) {
+            engine.setHungerForTest(hungerParam);
+          }
+          setPlayState('playing');
+        }
+        return engine;
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setEngineError(err instanceof Error ? err.message : 'Engine load error');
+        }
+        return null;
       });
-    } catch (err) {
-      setEngineError(err instanceof Error ? err.message : 'WebGL error');
-      return;
-    }
-    engineRef.current = engine;
-    engine.updateSettings(settingsRef.current);
 
-    const saved = loadGameFromStorage();
-    if (saved) {
-      engine.updateSettings({ ...saved.settings, language: settingsRef.current.language });
-    }
-
-    // ?autostart=1 support for direct launch
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') {
-      const modeParam = params.get('mode') === 'creative' ? 'creative' : 'survival';
-      const spawnParam = params.get('spawn');
-      engine.startNewGame(
-        modeParam,
-        spawnParam === 'ocean'
-          ? { spawnNearOcean: true }
-          : spawnParam === 'lake'
-          ? { spawnNearLake: true }
-          : spawnParam === 'desert'
-          ? { spawnNearDesert: true }
-          : undefined
-      );
-      const timeParam = Number.parseFloat(params.get('time') ?? '');
-      if (Number.isFinite(timeParam)) {
-        engine.setTimeOfDay(timeParam);
-      }
-      const snowParam = Number.parseInt(params.get('snowLayers') ?? '', 10);
-      if (Number.isFinite(snowParam) && snowParam >= 1) {
-        engine.seedSnowLayers(snowParam);
-      }
-      const foodParam = params.get('food');
-      if (foodParam) {
-        const inv = createInitialInventory();
-        inv[0] = createSlotItem(foodParam, 5);
-        engine.setInventorySlots(inv);
-        engine.setHotbarIndex(0);
-      }
-      const hungerParam = Number.parseFloat(params.get('hunger') ?? '');
-      if (Number.isFinite(hungerParam)) {
-        engine.setHungerForTest(hungerParam);
-      }
-      setPlayState('playing');
-    }
+    engineReadyPromiseRef.current = loadPromise;
 
     return () => {
-      engine.dispose();
+      cancelled = true;
+      engineReadyPromiseRef.current = null;
+      if (mountedEngine) {
+        mountedEngine.dispose();
+      }
       engineRef.current = null;
     };
   }, []);
@@ -678,168 +831,172 @@ function TerraLithShell() {
         />
       )}
 
-      {/* World Manager Modal (List / Create / Edit / Delete Worlds) */}
-      {playState === 'title' && subModal === 'worlds' && (
-        <WorldManagerModal
-          worlds={worlds}
-          language={lang}
-          initialView={worldModalInitialView}
-          onPlayWorld={handlePlayWorld}
-          onCreateWorld={handleCreateWorld}
-          onEditWorld={handleEditWorld}
-          onDeleteWorld={handleDeleteWorld}
-          onCopySeed={() => showToast(getUI(lang).worldSeedCopiedToast)}
-          onClose={() => setSubModal('none')}
-        />
-      )}
+      <Suspense fallback={null}>
+        {/* World Manager Modal (List / Create / Edit / Delete / JSON Import-Export Worlds) */}
+        {playState === 'title' && subModal === 'worlds' && (
+          <WorldManagerModal
+            worlds={worlds}
+            language={lang}
+            initialView={worldModalInitialView}
+            onPlayWorld={handlePlayWorld}
+            onCreateWorld={handleCreateWorld}
+            onEditWorld={handleEditWorld}
+            onDeleteWorld={handleDeleteWorld}
+            onExportWorldJson={handleExportWorldJson}
+            onImportWorldJson={handleImportWorldJson}
+            onCopySeed={() => showToast(getUI(lang).worldSeedCopiedToast)}
+            onClose={() => setSubModal('none')}
+          />
+        )}
 
-      {/* Active Gameplay HUD */}
-      {playState === 'playing' && telemetry && (
-        <HUD
-          telemetry={telemetry}
-          icons={icons}
-          language={lang}
-          hudHidden={hudHidden || subModal !== 'none'}
-          showF3={showF3}
-          showF6={showF6}
-          onSelectHotbar={(idx) => engineRef.current?.setHotbarIndex(idx)}
-          onRequestLock={() => engineRef.current?.requestPointerLock()}
-          onOpenPause={handleOpenPause}
-          onOpenInventory={() => {
-            engineRef.current?.exitPointerLock();
-            setSubModal('inventory');
-          }}
-        />
-      )}
+        {/* Active Gameplay HUD */}
+        {playState === 'playing' && telemetry && (
+          <HUD
+            telemetry={telemetry}
+            icons={icons}
+            language={lang}
+            hudHidden={hudHidden || subModal !== 'none'}
+            showF3={showF3}
+            showF6={showF6}
+            onSelectHotbar={(idx) => engineRef.current?.setHotbarIndex(idx)}
+            onRequestLock={() => engineRef.current?.requestPointerLock()}
+            onOpenPause={handleOpenPause}
+            onOpenInventory={() => {
+              engineRef.current?.exitPointerLock();
+              setSubModal('inventory');
+            }}
+          />
+        )}
 
-      {/* Inventory (2x2) & Crafting Table (3x3) Modal */}
-      {playState === 'playing' && (subModal === 'inventory' || subModal === 'crafting_table') && telemetry && (
-        <InventoryModal
-          slots={currentSlots}
-          armor={currentArmor}
-          icons={icons}
-          mode={telemetry.mode}
-          language={lang}
-          gridSize={subModal === 'crafting_table' ? 3 : 2}
-          activeHotbarIndex={telemetry.hotbarIndex}
-          inventoryKeyCode={settings.keyBindings.inventory}
-          onRenderCharacterPreview={(canvas, opts) => engineRef.current?.renderPlayerPreview(canvas, opts)}
-          onUpdateSlots={handleUpdateSlots}
-          onUpdateArmor={handleUpdateArmor}
-          onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
-          onClose={() => {
-            persistCurrentGame();
-            setSubModal('none');
-          }}
-        />
-      )}
-
-      {/* Furnace Smelting & Cooking Modal */}
-      {playState === 'playing' &&
-        subModal === 'furnace' &&
-        telemetry &&
-        activeFurnaceKey &&
-        activeFurnaceState && (
-          <FurnaceModal
+        {/* Inventory (2x2) & Crafting Table (3x3) Modal */}
+        {playState === 'playing' && (subModal === 'inventory' || subModal === 'crafting_table') && telemetry && (
+          <InventoryModal
             slots={currentSlots}
-            furnace={activeFurnaceState}
+            armor={currentArmor}
             icons={icons}
             mode={telemetry.mode}
             language={lang}
+            gridSize={subModal === 'crafting_table' ? 3 : 2}
             activeHotbarIndex={telemetry.hotbarIndex}
             inventoryKeyCode={settings.keyBindings.inventory}
+            onRenderCharacterPreview={(canvas, opts) => engineRef.current?.renderPlayerPreview(canvas, opts)}
             onUpdateSlots={handleUpdateSlots}
-            onUpdateFurnace={(next) => {
-              setActiveFurnaceState(next);
-              engineRef.current?.setFurnaceState(activeFurnaceKey, next);
-            }}
+            onUpdateArmor={handleUpdateArmor}
             onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
             onClose={() => {
-              activeFurnaceKeyRef.current = null;
-              setActiveFurnaceKey(null);
-              setActiveFurnaceState(null);
-              engineRef.current?.closeActiveFurnace();
               persistCurrentGame();
               setSubModal('none');
             }}
           />
         )}
 
-      {/* Treasure Chest Modal */}
-      {playState === 'playing' &&
-        subModal === 'chest' &&
-        telemetry &&
-        activeChestKey &&
-        activeChestSlots && (
-          <ChestModal
-            chestSlots={activeChestSlots}
-            playerSlots={currentSlots}
-            icons={icons}
-            mode={telemetry.mode}
+        {/* Furnace Smelting & Cooking Modal */}
+        {playState === 'playing' &&
+          subModal === 'furnace' &&
+          telemetry &&
+          activeFurnaceKey &&
+          activeFurnaceState && (
+            <FurnaceModal
+              slots={currentSlots}
+              furnace={activeFurnaceState}
+              icons={icons}
+              mode={telemetry.mode}
+              language={lang}
+              activeHotbarIndex={telemetry.hotbarIndex}
+              inventoryKeyCode={settings.keyBindings.inventory}
+              onUpdateSlots={handleUpdateSlots}
+              onUpdateFurnace={(next) => {
+                setActiveFurnaceState(next);
+                engineRef.current?.setFurnaceState(activeFurnaceKey, next);
+              }}
+              onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
+              onClose={() => {
+                activeFurnaceKeyRef.current = null;
+                setActiveFurnaceKey(null);
+                setActiveFurnaceState(null);
+                engineRef.current?.closeActiveFurnace();
+                persistCurrentGame();
+                setSubModal('none');
+              }}
+            />
+          )}
+
+        {/* Treasure Chest Modal */}
+        {playState === 'playing' &&
+          subModal === 'chest' &&
+          telemetry &&
+          activeChestKey &&
+          activeChestSlots && (
+            <ChestModal
+              chestSlots={activeChestSlots}
+              playerSlots={currentSlots}
+              icons={icons}
+              mode={telemetry.mode}
+              language={lang}
+              activeHotbarIndex={telemetry.hotbarIndex}
+              inventoryKeyCode={settings.keyBindings.inventory}
+              onUpdateChest={(next) => {
+                setActiveChestSlots(next);
+                engineRef.current?.setChestSlots(activeChestKey, next);
+              }}
+              onUpdatePlayerSlots={handleUpdateSlots}
+              onPlayLootSound={() => engineRef.current?.audio.playUIClick(1)}
+              onClose={() => {
+                activeChestKeyRef.current = null;
+                setActiveChestKey(null);
+                setActiveChestSlots(null);
+                engineRef.current?.closeActiveChest();
+                persistCurrentGame();
+                setSubModal('none');
+              }}
+            />
+          )}
+
+        {/* Pause Modal */}
+        {playState === 'paused' && subModal === 'none' && (
+          <PauseModal
+            worldName={activeWorld?.name}
+            worldSeed={activeWorld?.seedInput}
+            exportingHtml={exportingHtml}
             language={lang}
-            activeHotbarIndex={telemetry.hotbarIndex}
-            inventoryKeyCode={settings.keyBindings.inventory}
-            onUpdateChest={(next) => {
-              setActiveChestSlots(next);
-              engineRef.current?.setChestSlots(activeChestKey, next);
+            onResume={handleResume}
+            onOpenSettings={() => {
+              setSettingsInitialTab('general');
+              setSubModal('settings');
             }}
-            onUpdatePlayerSlots={handleUpdateSlots}
-            onPlayLootSound={() => engineRef.current?.audio.playUIClick(1)}
-            onClose={() => {
-              activeChestKeyRef.current = null;
-              setActiveChestKey(null);
-              setActiveChestSlots(null);
-              engineRef.current?.closeActiveChest();
-              persistCurrentGame();
-              setSubModal('none');
-            }}
+            onOpenControls={() => setSubModal('controls')}
+            onExportHtml={handleExportHtml}
+            onMainMenu={handleBackToTitle}
           />
         )}
 
-      {/* Pause Modal */}
-      {playState === 'paused' && subModal === 'none' && (
-        <PauseModal
-          worldName={activeWorld?.name}
-          worldSeed={activeWorld?.seedInput}
-          exportingHtml={exportingHtml}
-          language={lang}
-          onResume={handleResume}
-          onOpenSettings={() => {
-            setSettingsInitialTab('general');
-            setSubModal('settings');
-          }}
-          onOpenControls={() => setSubModal('controls')}
-          onExportHtml={handleExportHtml}
-          onMainMenu={handleBackToTitle}
-        />
-      )}
+        {/* Settings & Controls Sub-Modals */}
+        {subModal === 'settings' && (
+          <SettingsModal
+            settings={settings}
+            initialTab={settingsInitialTab}
+            onChange={handleSettingsChange}
+            onClose={() => setSubModal('none')}
+          />
+        )}
 
-      {/* Settings & Controls Sub-Modals */}
-      {subModal === 'settings' && (
-        <SettingsModal
-          settings={settings}
-          initialTab={settingsInitialTab}
-          onChange={handleSettingsChange}
-          onClose={() => setSubModal('none')}
-        />
-      )}
+        {subModal === 'controls' && (
+          <ControlsModal
+            language={lang}
+            keyBindings={settings.keyBindings}
+            onOpenKeybindings={() => {
+              setSettingsInitialTab('keybindings');
+              setSubModal('settings');
+            }}
+            onClose={() => setSubModal('none')}
+          />
+        )}
 
-      {subModal === 'controls' && (
-        <ControlsModal
-          language={lang}
-          keyBindings={settings.keyBindings}
-          onOpenKeybindings={() => {
-            setSettingsInitialTab('keybindings');
-            setSubModal('settings');
-          }}
-          onClose={() => setSubModal('none')}
-        />
-      )}
-
-      {/* Death Modal */}
-      {playState === 'gameover' && (
-        <DeathModal cause={deathCause} language={lang} onRespawn={handleRespawn} onMainMenu={handleBackToTitle} />
-      )}
+        {/* Death Modal */}
+        {playState === 'gameover' && (
+          <DeathModal cause={deathCause} language={lang} onRespawn={handleRespawn} onMainMenu={handleBackToTitle} />
+        )}
+      </Suspense>
 
       {/* WebGL / Engine Error Banner */}
       {engineError && (

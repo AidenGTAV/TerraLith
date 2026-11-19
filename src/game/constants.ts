@@ -2,6 +2,16 @@
 // CONSTANTS & CONFIGURATION
 // ============================================================================
 
+import {
+  DEFAULT_AUDIO_VOLUMES,
+  DEFAULT_MASTER_VOLUME,
+  type AudioCategory,
+  type AudioVolumes,
+} from './audioMix';
+
+export type { AudioCategory, AudioVolumes };
+export { DEFAULT_AUDIO_VOLUMES, DEFAULT_MASTER_VOLUME };
+
 export const CHUNK_SIZE = 16;
 export const CHUNK_HEIGHT = 128;
 export const WATER_LEVEL = 22;
@@ -92,9 +102,11 @@ export const BLOCK_IDS = {
   SNOW_LAYER: 28,
   COAL_ORE: 29,
   TORCH: 30,
+  IRON_ORE: 31,
 } as const;
 
 export type BlockId = (typeof BLOCK_IDS)[keyof typeof BLOCK_IDS];
+export type ToolTier = 'wood' | 'stone' | 'iron';
 
 export interface BlockDef {
   id: BlockId;
@@ -103,6 +115,7 @@ export interface BlockDef {
   description: string;
   hardness: number; // seconds to break with bare hand
   requiredTool: 'none' | 'pickaxe';
+  requiredToolTier?: ToolTier;
   drop: string | null; // itemId or null
   transparent: boolean;
   crossBillboard: boolean;
@@ -160,6 +173,7 @@ export const TILE_INDEX = {
   SNOW: 36,
   COAL_ORE: 37,
   TORCH: 38,
+  IRON_ORE: 39,
 } as const;
 
 export const BLOCKS: Record<number, BlockDef> = {
@@ -715,6 +729,25 @@ export const BLOCKS: Record<number, BlockDef> = {
     tileSide: TILE_INDEX.TORCH,
     tileBottom: TILE_INDEX.TORCH,
   },
+  [BLOCK_IDS.IRON_ORE]: {
+    id: BLOCK_IDS.IRON_ORE,
+    key: 'iron_ore',
+    name: 'Eisenerz',
+    description: 'Seltene eisenhaltige Felsader tief im Gestein. Benötigt eine Stein- oder Eisenspitzhacke; im Ofen zu Eisenbarren schmelzbar.',
+    hardness: 3.4,
+    requiredTool: 'pickaxe',
+    requiredToolTier: 'stone',
+    drop: 'iron_ore',
+    transparent: false,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'stone',
+    placeable: true,
+    tileTop: TILE_INDEX.IRON_ORE,
+    tileSide: TILE_INDEX.IRON_ORE,
+    tileBottom: TILE_INDEX.IRON_ORE,
+  },
 };
 
 export const FLOWER_BLOCK_IDS: BlockId[] = [
@@ -760,9 +793,9 @@ export const PLACEABLE_BLOCK_IDS: BlockId[] = [
 ];
 
 export type ItemCategory = 'block' | 'material' | 'tool' | 'armor' | 'food' | 'vehicle';
-export type ToolKind = 'pickaxe' | 'axe' | 'sword' | 'shovel' | 'bow';
+export type ToolKind = 'pickaxe' | 'axe' | 'sword' | 'shovel' | 'bow' | 'bucket';
 export type ArmorSlot = 'helmet' | 'chestplate' | 'leggings' | 'boots';
-export type ArmorTier = 'leaf' | 'stick' | 'leather' | 'stone';
+export type ArmorTier = 'leaf' | 'stick' | 'leather' | 'stone' | 'iron';
 
 export interface ItemDef {
   id: string;
@@ -771,6 +804,7 @@ export interface ItemDef {
   category: ItemCategory;
   blockId?: BlockId;
   toolKind?: ToolKind;
+  toolTier?: ToolTier;
   armorSlot?: ArmorSlot;
   armorTier?: ArmorTier;
   armorDefense?: number;
@@ -972,6 +1006,22 @@ export const ITEMS: Record<string, ItemDef> = {
     category: 'material',
     maxStack: 64,
   },
+  iron_ore: {
+    id: 'iron_ore',
+    name: 'Eisenerz',
+    description: 'Metallreiches Erz aus tiefen Gesteinsschichten. Im Ofen zu Eisenbarren schmelzen.',
+    category: 'block',
+    blockId: BLOCK_IDS.IRON_ORE,
+    maxStack: 64,
+  },
+  iron_ingot: {
+    id: 'iron_ingot',
+    name: 'Eisenbarren',
+    description: 'Geschmiedeter Stahl-Eisenbarren für Eisenwerkzeuge, Rüstung und Eimer.',
+    category: 'material',
+    maxStack: 64,
+    rareGlow: true,
+  },
   torch: {
     id: 'torch',
     name: 'Fackel',
@@ -987,6 +1037,7 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Erste Spitzhacke aus Eichenholz; ermöglicht den Steinabbau.',
     category: 'tool',
     toolKind: 'pickaxe',
+    toolTier: 'wood',
     maxStack: 1,
     attackDamage: 2,
     miningMultiplier: 2.35,
@@ -998,6 +1049,7 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Leichte Holzaxt zum schnelleren Fällen von Bäumen.',
     category: 'tool',
     toolKind: 'axe',
+    toolTier: 'wood',
     maxStack: 1,
     attackDamage: 3,
     miningMultiplier: 2.1,
@@ -1009,6 +1061,7 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Schaufel aus Eichenholz; beschleunigt Erde, Gras, Sand und Gravel.',
     category: 'tool',
     toolKind: 'shovel',
+    toolTier: 'wood',
     maxStack: 1,
     attackDamage: 1.5,
     miningMultiplier: 2.4,
@@ -1020,6 +1073,7 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Geschnitzte Übungsklinge zur ersten Verteidigung.',
     category: 'tool',
     toolKind: 'sword',
+    toolTier: 'wood',
     maxStack: 1,
     attackDamage: 5,
     miningMultiplier: 1.15,
@@ -1028,9 +1082,10 @@ export const ITEMS: Record<string, ItemDef> = {
   pickaxe: {
     id: 'pickaxe',
     name: 'Steinspitzhacke',
-    description: 'Erlaubt Steinabbau und beschleunigt Gestein stark.',
+    description: 'Erlaubt Stein- und Eisenerzabbau; beschleunigt Gestein stark.',
     category: 'tool',
     toolKind: 'pickaxe',
+    toolTier: 'stone',
     maxStack: 1,
     attackDamage: 3,
     miningMultiplier: 4.5,
@@ -1043,6 +1098,7 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Fällt Holz deutlich schneller; solider Hiebschaden.',
     category: 'tool',
     toolKind: 'axe',
+    toolTier: 'stone',
     maxStack: 1,
     attackDamage: 4,
     miningMultiplier: 3.4,
@@ -1055,6 +1111,7 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Geschliffene Schaufel für rasanten Aushub von Erde, Sand und Gravel.',
     category: 'tool',
     toolKind: 'shovel',
+    toolTier: 'stone',
     maxStack: 1,
     attackDamage: 2.5,
     miningMultiplier: 4.6,
@@ -1067,10 +1124,80 @@ export const ITEMS: Record<string, ItemDef> = {
     description: 'Geschliffene Klinge mit erhöhtem Schaden gegen Zombies und Skelette.',
     category: 'tool',
     toolKind: 'sword',
+    toolTier: 'stone',
     maxStack: 1,
     attackDamage: 7,
     miningMultiplier: 1.3,
     maxDurability: 132,
+    rareGlow: true,
+  },
+  iron_pickaxe: {
+    id: 'iron_pickaxe',
+    name: 'Eisenspitzhacke',
+    description: 'Geschmiedete Spitzhacke mit hoher Haltbarkeit und schnellem Erz- & Steinabbau.',
+    category: 'tool',
+    toolKind: 'pickaxe',
+    toolTier: 'iron',
+    maxStack: 1,
+    attackDamage: 4,
+    miningMultiplier: 6.8,
+    maxDurability: 250,
+    rareGlow: true,
+  },
+  iron_axe: {
+    id: 'iron_axe',
+    name: 'Eisenaxt',
+    description: 'Scharfe geschmiedete Axt zum blitzschnellen Holzfällen und kraftvollen Hieben.',
+    category: 'tool',
+    toolKind: 'axe',
+    toolTier: 'iron',
+    maxStack: 1,
+    attackDamage: 5.5,
+    miningMultiplier: 5.2,
+    maxDurability: 250,
+    rareGlow: true,
+  },
+  iron_shovel: {
+    id: 'iron_shovel',
+    name: 'Eisenschaufel',
+    description: 'Robuste Eisenschaufel für raschen Aushub von Erde, Sand, Kies und Schnee.',
+    category: 'tool',
+    toolKind: 'shovel',
+    toolTier: 'iron',
+    maxStack: 1,
+    attackDamage: 3.5,
+    miningMultiplier: 6.8,
+    maxDurability: 250,
+    rareGlow: true,
+  },
+  iron_sword: {
+    id: 'iron_sword',
+    name: 'Eisenschwert',
+    description: 'Ausbalancierte Stahlklinge mit verheerendem Schaden gegen Untote.',
+    category: 'tool',
+    toolKind: 'sword',
+    toolTier: 'iron',
+    maxStack: 1,
+    attackDamage: 9.5,
+    miningMultiplier: 1.5,
+    maxDurability: 250,
+    rareGlow: true,
+  },
+  bucket: {
+    id: 'bucket',
+    name: 'Eimer',
+    description: 'Geschmiedeter Eiseneimer. Rechtsklick auf eine Wasserquelle zum Schöpfen.',
+    category: 'tool',
+    toolKind: 'bucket',
+    maxStack: 16,
+  },
+  water_bucket: {
+    id: 'water_bucket',
+    name: 'Wassereimer',
+    description: 'Gefüllter Eiseneimer. Rechtsklick platziert eine fließende Wasserquelle.',
+    category: 'tool',
+    toolKind: 'bucket',
+    maxStack: 1,
     rareGlow: true,
   },
   bow: {
@@ -1529,6 +1656,54 @@ export const ITEMS: Record<string, ItemDef> = {
     maxDurability: 175,
     rareGlow: true,
   },
+  iron_helmet: {
+    id: 'iron_helmet',
+    name: 'Eisenhelm',
+    description: 'Geschmiedeter Plattenhelm aus gehärtetem Eisen (+3 Schutz).',
+    category: 'armor',
+    armorSlot: 'helmet',
+    armorTier: 'iron',
+    armorDefense: 3,
+    maxStack: 1,
+    maxDurability: 240,
+    rareGlow: true,
+  },
+  iron_chestplate: {
+    id: 'iron_chestplate',
+    name: 'Eisenbrustpanzer',
+    description: 'Polierter Stahlkürass mit maximalem Schutz im Kampf (+6 Schutz).',
+    category: 'armor',
+    armorSlot: 'chestplate',
+    armorTier: 'iron',
+    armorDefense: 6,
+    maxStack: 1,
+    maxDurability: 240,
+    rareGlow: true,
+  },
+  iron_leggings: {
+    id: 'iron_leggings',
+    name: 'Eisenbeinschutz',
+    description: 'Gelenkige Eisen-Beinschienen für zuverlässige Abwehr (+5 Schutz).',
+    category: 'armor',
+    armorSlot: 'leggings',
+    armorTier: 'iron',
+    armorDefense: 5,
+    maxStack: 1,
+    maxDurability: 240,
+    rareGlow: true,
+  },
+  iron_boots: {
+    id: 'iron_boots',
+    name: 'Eisenstiefel',
+    description: 'Schwere geschmiedete Eisenstiefel mit verstärkter Kappe (+4 Schutz).',
+    category: 'armor',
+    armorSlot: 'boots',
+    armorTier: 'iron',
+    armorDefense: 4,
+    maxStack: 1,
+    maxDurability: 240,
+    rareGlow: true,
+  },
 };
 
 export interface RecipeDef {
@@ -1728,6 +1903,72 @@ export const RECIPES: RecipeDef[] = [
     output: { itemId: 'sword', count: 1 },
   },
   {
+    id: 'craft_iron_pickaxe',
+    name: 'Eisenspitzhacke',
+    patternCols: 3,
+    patternRows: 3,
+    pattern: [
+      'iron_ingot', 'iron_ingot', 'iron_ingot',
+      null, 'sticks', null,
+      null, 'sticks', null,
+    ],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { iron_ingot: 3, sticks: 2 },
+    output: { itemId: 'iron_pickaxe', count: 1 },
+  },
+  {
+    id: 'craft_iron_axe',
+    name: 'Eisenaxt',
+    patternCols: 2,
+    patternRows: 3,
+    pattern: [
+      'iron_ingot', 'iron_ingot',
+      'iron_ingot', 'sticks',
+      null, 'sticks',
+    ],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { iron_ingot: 3, sticks: 2 },
+    output: { itemId: 'iron_axe', count: 1 },
+  },
+  {
+    id: 'craft_iron_shovel',
+    name: 'Eisenschaufel',
+    patternCols: 1,
+    patternRows: 3,
+    pattern: ['iron_ingot', 'sticks', 'sticks'],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { iron_ingot: 1, sticks: 2 },
+    output: { itemId: 'iron_shovel', count: 1 },
+  },
+  {
+    id: 'craft_iron_sword',
+    name: 'Eisenschwert',
+    patternCols: 1,
+    patternRows: 3,
+    pattern: ['iron_ingot', 'iron_ingot', 'sticks'],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { iron_ingot: 2, sticks: 1 },
+    output: { itemId: 'iron_sword', count: 1 },
+  },
+  {
+    id: 'craft_bucket',
+    name: 'Eimer',
+    patternCols: 3,
+    patternRows: 2,
+    pattern: [
+      'iron_ingot', null, 'iron_ingot',
+      null, 'iron_ingot', null,
+    ],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { iron_ingot: 3 },
+    output: { itemId: 'bucket', count: 1 },
+  },
+  {
     id: 'craft_bow',
     name: 'Bogen',
     patternCols: 3,
@@ -1761,6 +2002,7 @@ export const RECIPES: RecipeDef[] = [
       ['stick', 'sticks', 'Stock'],
       ['leather', 'leather', 'Leder'],
       ['stone', 'stone', 'Stein'],
+      ['iron', 'iron_ingot', 'Eisen'],
     ] as const
   ).flatMap(([tier, mat, dePrefix]): RecipeDef[] => [
     {
@@ -1826,6 +2068,7 @@ export const SMELTING_RECIPES: Record<string, SmeltingRecipe> = {
   raw_salmon: { inputItemId: 'raw_salmon', outputItemId: 'cooked_salmon', cookTimeSec: 4.0, category: 'food' },
   wood: { inputItemId: 'wood', outputItemId: 'charcoal', cookTimeSec: 4.0, category: 'charcoal' },
   coal_ore: { inputItemId: 'coal_ore', outputItemId: 'coal', cookTimeSec: 4.0, category: 'ore' },
+  iron_ore: { inputItemId: 'iron_ore', outputItemId: 'iron_ingot', cookTimeSec: 4.5, category: 'ore' },
 };
 
 // Burn durations (in seconds) per 1 fuel item in the Furnace
@@ -2070,6 +2313,7 @@ export interface GameSettings {
   cloudQuality: 'low' | 'medium' | 'high';
   cameraShake: boolean;
   masterVolume: number; // 0..1
+  audioVolumes: AudioVolumes;
   keyBindings: KeyBindings;
 }
 
@@ -2084,7 +2328,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
   shadowQuality: 'medium',
   cloudQuality: 'medium',
   cameraShake: true,
-  masterVolume: 0.65,
+  masterVolume: DEFAULT_MASTER_VOLUME,
+  audioVolumes: { ...DEFAULT_AUDIO_VOLUMES },
   keyBindings: { ...DEFAULT_KEY_BINDINGS },
 };
 
