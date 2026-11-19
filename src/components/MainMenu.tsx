@@ -1,36 +1,36 @@
-import React, { useState } from 'react';
+import React from 'react';
 import type { Language } from '../game/constants';
 import { getUI } from '../game/i18n';
-import { formatSaveTimestamp, type SaveGameData } from '../game/storage';
+import { formatSaveTimestamp, type WorldRecord } from '../game/storage';
 import { TerraLithEmblem } from './HudIcons';
 
 interface MainMenuProps {
-  existingSave: SaveGameData | null;
+  worlds: WorldRecord[];
   exportingHtml?: boolean;
   language: Language;
   onChangeLanguage: (lang: Language) => void;
-  onContinue: () => void;
-  onStartNew: (mode: 'creative' | 'survival') => void;
+  onContinueLatest: () => void;
+  onOpenWorlds: () => void;
+  onOpenCreateWorld: () => void;
   onOpenSettings: () => void;
   onOpenControls: () => void;
-  onDeleteSave: () => void;
   onExportHtml: () => void;
 }
 
 export const MainMenu: React.FC<MainMenuProps> = ({
-  existingSave,
+  worlds,
   exportingHtml = false,
   language,
   onChangeLanguage,
-  onContinue,
-  onStartNew,
+  onContinueLatest,
+  onOpenWorlds,
+  onOpenCreateWorld,
   onOpenSettings,
   onOpenControls,
-  onDeleteSave,
   onExportHtml,
 }) => {
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const ui = getUI(language);
+  const latestWorld = worlds[0] ?? null;
 
   return (
     <main className="fixed inset-0 z-30 flex items-center justify-center p-6 pointer-events-auto bg-gradient-to-b from-slate-950/35 via-slate-950/20 to-slate-950/75">
@@ -78,34 +78,42 @@ export const MainMenu: React.FC<MainMenuProps> = ({
         </div>
 
         <div className="flex flex-col gap-2.5">
-          {existingSave && (
+          {latestWorld && (
             <button
               type="button"
-              onClick={onContinue}
+              onClick={onContinueLatest}
               className="game-btn game-btn-primary w-full py-3 px-4 flex-col items-center gap-0.5"
             >
-              <span className="text-base font-bold">{ui.continueWorld}</span>
+              <span className="text-base font-bold truncate max-w-full">
+                {ui.continueWorld}: {latestWorld.name}
+              </span>
               <span className="text-[11px] font-normal text-amber-100/80 font-mono-tabular">
-                {existingSave.mode === 'creative' ? ui.modeCreativeShort : ui.modeSurvivalShort} ·{' '}
-                {formatSaveTimestamp(existingSave.savedAt, language)}
+                {latestWorld.mode === 'creative' ? ui.modeCreativeShort : ui.modeSurvivalShort} ·{' '}
+                {ui.worldSeedLabel}: {latestWorld.seedInput} ·{' '}
+                {formatSaveTimestamp(latestWorld.updatedAt, language)}
               </span>
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => onStartNew('survival')}
-            className={`game-btn w-full py-3 px-4 text-base ${!existingSave ? 'game-btn-primary' : ''}`}
+            onClick={onOpenCreateWorld}
+            className={`game-btn w-full py-3 px-4 text-base font-semibold ${!latestWorld ? 'game-btn-primary' : ''}`}
           >
-            {ui.modeSurvival}
+            + {ui.createWorldButton}
           </button>
 
           <button
             type="button"
-            onClick={() => onStartNew('creative')}
-            className="game-btn w-full py-2.5 px-4 text-sm"
+            onClick={onOpenWorlds}
+            className="game-btn w-full py-2.5 px-4 text-sm flex items-center justify-center gap-2"
           >
-            {ui.modeCreative}
+            <span>{ui.worldsMenuButton}</span>
+            {worlds.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full text-[11px] font-mono-tabular bg-amber-500/20 text-amber-200 border border-amber-400/25">
+                {worlds.length}
+              </span>
+            )}
           </button>
 
           <div className="grid grid-cols-2 gap-2.5 mt-1">
@@ -124,45 +132,6 @@ export const MainMenu: React.FC<MainMenuProps> = ({
               {ui.controls}
             </button>
           </div>
-
-          {existingSave && !confirmDelete && (
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(true)}
-              className="game-btn game-btn-danger w-full py-2 px-3 text-xs mt-1"
-            >
-              {ui.deleteSave}
-            </button>
-          )}
-
-          {existingSave && confirmDelete && (
-            <div className="rounded-lg border border-red-500/40 bg-red-950/60 p-3 mt-1 text-center">
-              <p className="text-xs text-red-100 mb-2.5">
-                {language === 'en'
-                  ? 'Permanently delete saved world and inventory?'
-                  : 'Gespeicherte Welt und Inventar unwiderruflich löschen?'}
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onDeleteSave();
-                    setConfirmDelete(false);
-                  }}
-                  className="game-btn game-btn-danger py-1.5 px-3 text-xs"
-                >
-                  {language === 'en' ? 'Yes, delete' : 'Ja, löschen'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="game-btn py-1.5 px-3 text-xs"
-                >
-                  {language === 'en' ? 'Cancel' : 'Abbrechen'}
-                </button>
-              </div>
-            </div>
-          )}
 
           <button
             type="button"

@@ -32,11 +32,14 @@ import {
   type BlockId,
   type GameMode,
   type GameSettings,
+  type KeyAction,
   type QualityPresetName,
   type WeatherId,
 } from './constants';
+import { isActionHeldInSet, matchesAction, normalizeKeyBindings } from './keybindings';
 import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, clamp } from './noise';
 import {
+  BOW_MIN_CHARGE,
   CACTUS_CONTACT_DAMAGE,
   CACTUS_DAMAGE_COOLDOWN_SEC,
   MAX_AIR,
@@ -49,9 +52,12 @@ import {
   cloneArmorSlots,
   cloneSlots,
   computeArmorDefense,
+  computeBowShotParams,
   computeDayNightAtmosphere,
   computeSunDirection,
+  consumeItemById,
   consumeItemFromSlot,
+  countItemById,
   createBoatPhysicsState,
   createEmptyChestSlots,
   createFurnaceState,
@@ -69,8 +75,10 @@ import {
   getMiningDuration,
   getSnowLayerHeight,
   isEdibleNow,
+  isTorchSupportedOn,
   pickWeatherIntensity,
   stepBoatPhysics,
+  stepBowDraw,
   stepDrowningVitals,
   stepEatingProgress,
   stepFurnace,
@@ -123,6 +131,7 @@ import {
   createPlayerCharacterRig,
   PlayerPreviewRenderer,
   renderAllItemIcons,
+  updateBowDrawVisuals,
   updatePlayerArmorVisuals,
   type BoatRig,
   type PlayerCharacterRig,
@@ -137,6 +146,7 @@ import {
 import { ParticleSystem } from './particles';
 import { WeatherSystem } from './weather';
 import { AIManager, type AIDebugSnapshot } from './ai';
+import { ProjectileManager } from './projectiles';
 
 // Pre-allocated scratch objects for zero-GC hot loops
 const _tmpVecA = new THREE.Vector3();
@@ -231,6 +241,8 @@ export interface EngineTelemetry {
   aiDebug: AIDebugSnapshot;
   miningProgress: number;
   eatProgress: number;
+  bowDrawProgress: number;
+  arrowCount: number;
   targetInteractionHint: string | null;
   activeTreasureMap: TreasureMapTelemetry | null;
 }
@@ -242,6 +254,7 @@ export type EngineSignal =
   | { type: 'armorChanged'; armor: ArmorSlots; defense: number }
   | { type: 'toolBroken'; itemName: string }
   | { type: 'armorBroken'; itemName: string }
+  | { type: 'noArrows' }
   | { type: 'openCraftingTable' }
   | { type: 'openFurnace'; posKey: string }
   | { type: 'furnaceUpdated'; posKey: string; state: FurnaceState }
@@ -307,6 +320,9 @@ export class TerraLithEngine {
   private moonLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
   private furnaceLight: THREE.PointLight;
+  private torchLights: THREE.PointLight[] = [];
+  private heldTorchLight: THREE.PointLight;
+  private torchParticleTimer = 0;
   private fog: THREE.FogExp2;
 
   // Clouds
@@ -328,11 +344,15 @@ export class TerraLithEngine {
 
   // World, Audio, Particles, Weather, AI
   private seed = Math.floor(Math.random() * 899999 + 100000);
+  private currentWorldId: string | undefined = undefined;
+  private currentWorldName: string | undefined = undefined;
+  private currentSeedInput: string | undefined = undefined;
   private world!: VoxelWorld;
   public audio: ProceduralAudioEngine;
   private particles: ParticleSystem;
   private weather: WeatherSystem;
   private aiManager!: AIManager;
+  private projectiles!: ProjectileManager;
   private playerProfile: PlayerProfileStats = createDefaultProfile();
   private directorStats: DirectorSavedStats = createDefaultDirectorStats();
 
@@ -357,6 +377,10 @@ export class TerraLithEngine {
   private eatPostDelay = 0;
   private eatSlotIndex = -1;
   private isEatingActive = false;
+  private bowDrawProgress = 0;
+  private isDrawingBow = false;
+  private bowSlotIndex = -1;
+  private bowNoArrowToastCooldown = 0;
   private walkBobPhase = 0;
   private swimAnimPhase = 0;
   private cameraShake = 0;
@@ -380,8 +404,10 @@ export class TerraLithEngine {
   private onGround = false;
   private flying = false;
   private sprinting = false;
+  private doubleTapSprinting = false;
   private health = 20;
   private hunger = 20;
+  private hungerSaturation = 2.0;
   private air = MAX_AIR;
   private drownTimer = 0;
   private cactusDamageCooldown = 0;
@@ -515,6 +541,14 @@ export class TerraLithEngine {
 
     this.furnaceLight = new THREE.PointLight(0xff8c38, 0, 14, 1.8);
     this.scene.add(this.furnaceLight);
+
+    for (let i = 0; i < 6; i++) {
+      const tl = new THREE.PointLight(0xffa64d, 0, 17, 1.65);
+      this.torchLights.push(tl);
+      this.scene.add(tl);
+    }
+    this.heldTorchLight = new THREE.PointLight(0xffae58, 0, 14, 1.65);
+    this.scene.add(this.heldTorchLight);
 
     this.sunLight = new THREE.DirectionalLight(0xfff4dc, 2.3);
     this.sunLight.castShadow = !this.isSoftwareGl;
@@ -708,12 +742,15 @@ export class TerraLithEngine {
   private initWorldAndAI(
     seed: number,
     diffs?: Array<[string, Array<[number, number]>]>,
-    snowLayers?: Array<[string, number]>
+    snowLayers?: Array<[string, number]>,
+    torchFacings?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>
   ): void {
     this.seed = seed;
     this.clearBoats();
+    if (this.projectiles) this.projectiles.dispose();
     if (this.world) this.world.dispose();
     if (this.aiManager) this.aiManager.dispose();
+    this.projectiles = new ProjectileManager(this.scene);
 
     this.world = new VoxelWorld(this.seed, this.atlas, this.opaqueMat, this.cutoutMat, this.waterMat);
     if (diffs && diffs.length > 0) {
@@ -721,6 +758,9 @@ export class TerraLithEngine {
     }
     if (snowLayers && snowLayers.length > 0) {
       this.world.loadSnowLayers(snowLayers);
+    }
+    if (torchFacings && torchFacings.length > 0) {
+      this.world.loadTorchFacings(torchFacings);
     }
     this.scene.add(this.world.sceneGroup);
 
@@ -875,13 +915,27 @@ export class TerraLithEngine {
 
   public startNewGame(
     mode: GameMode,
-    opts?: { spawnNearLake?: boolean; spawnNearOcean?: boolean; spawnNearDesert?: boolean }
+    opts?: {
+      seed?: number;
+      worldId?: string;
+      worldName?: string;
+      seedInput?: string;
+      spawnNearLake?: boolean;
+      spawnNearOcean?: boolean;
+      spawnNearDesert?: boolean;
+    }
   ): void {
     this.audio.unlock();
     this.gameMode = mode;
     this.playerProfile = createDefaultProfile();
     this.directorStats = createDefaultDirectorStats();
-    const newSeed = Math.floor(Math.random() * 899999 + 100000);
+    const newSeed =
+      opts?.seed !== undefined && Number.isFinite(opts.seed)
+        ? Math.max(1, Math.floor(Math.abs(opts.seed)))
+        : Math.floor(Math.random() * 899999 + 100000);
+    this.currentWorldId = opts?.worldId;
+    this.currentWorldName = opts?.worldName;
+    this.currentSeedInput = opts?.seedInput ?? String(newSeed);
     this.initWorldAndAI(newSeed);
 
     if (opts?.spawnNearDesert) {
@@ -1023,6 +1077,8 @@ export class TerraLithEngine {
     this.chests.clear();
     this.activeChestKey = null;
     this.furnaceLight.intensity = 0;
+    for (const tl of this.torchLights) tl.intensity = 0;
+    this.heldTorchLight.intensity = 0;
     this.syncGeneratedChests();
     if (mode === 'creative') {
       // Populate 9 exact blocks cleanly in Creative hotbar + Wooden Boat & Treasure Map in bag
@@ -1046,6 +1102,7 @@ export class TerraLithEngine {
     this.cameraMode = 0;
     this.health = 20;
     this.hunger = 20;
+    this.hungerSaturation = 2.0;
     this.air = MAX_AIR;
     this.drownTimer = 0;
     this.cactusDamageCooldown = 0;
@@ -1058,6 +1115,7 @@ export class TerraLithEngine {
     this.ambienceSampleTimer = 0;
     this.timeOfDay = 0.28;
     this.resetEatingState();
+    this.resetBowState();
     this.eatAnimTimer = 0;
     this.eatPostDelay = 0;
     this.weather.setState('sunny', 0, 0, pickWeatherIntensity('sunny'));
@@ -1076,12 +1134,15 @@ export class TerraLithEngine {
   public loadSavedGame(save: SaveGameData): void {
     this.audio.unlock();
     this.gameMode = save.mode;
+    this.currentWorldId = save.worldId;
+    this.currentWorldName = save.worldName;
+    this.currentSeedInput = save.seedInput ?? String(save.seed);
     this.settings = { ...DEFAULT_SETTINGS, ...save.settings };
     this.playerProfile = { ...createDefaultProfile(), ...save.playerProfile };
     this.directorStats = { ...createDefaultDirectorStats(), ...save.directorStats };
     this.applySettingsSideEffects();
 
-    this.initWorldAndAI(save.seed, save.chunkDiffs, save.snowLayers);
+    this.initWorldAndAI(save.seed, save.chunkDiffs, save.snowLayers, save.torchFacings);
     this.furnaces.clear();
     this.activeFurnaceKey = null;
     if (save.furnaces) {
@@ -1111,6 +1172,7 @@ export class TerraLithEngine {
     this.pitch = save.player.pitch;
     this.health = clamp(save.player.health, 1, 20);
     this.hunger = clamp(save.player.hunger, 0, 20);
+    this.hungerSaturation = this.hunger >= 19.5 ? 2.0 : 0.5;
     this.air = MAX_AIR;
     this.drownTimer = 0;
     this.cactusDamageCooldown = 0;
@@ -1127,6 +1189,7 @@ export class TerraLithEngine {
     this.armor = save.armor ? cloneArmorSlots(save.armor) : createInitialArmorSlots();
     this.timeOfDay = save.timeOfDay ?? 0.28;
     this.resetEatingState();
+    this.resetBowState();
     this.eatAnimTimer = 0;
     this.eatPostDelay = 0;
     const loadedWeather = save.weather?.current ?? 'sunny';
@@ -1170,6 +1233,9 @@ export class TerraLithEngine {
     }
     return {
       version: 1,
+      worldId: this.currentWorldId,
+      worldName: this.currentWorldName,
+      seedInput: this.currentSeedInput ?? String(this.seed),
       savedAt: new Date().toISOString(),
       seed: this.seed,
       mode: this.gameMode,
@@ -1199,6 +1265,7 @@ export class TerraLithEngine {
       settings: this.settings,
       chunkDiffs: this.world.exportDiffs(),
       snowLayers: this.world.exportSnowLayers(),
+      torchFacings: this.world.exportTorchFacings(),
       furnaces: furnacesRecord,
       chests: chestsRecord,
       playerProfile: this.playerProfile,
@@ -1213,13 +1280,63 @@ export class TerraLithEngine {
     this.isEatingActive = false;
   }
 
+  private resetBowState(): void {
+    this.bowDrawProgress = 0;
+    this.isDrawingBow = false;
+    this.bowSlotIndex = -1;
+  }
+
+  private releaseBowShot(): void {
+    const activeSlot = this.slots[this.hotbarIndex];
+    if (!activeSlot || activeSlot.itemId !== 'bow') return;
+    if (this.bowDrawProgress < BOW_MIN_CHARGE) return;
+
+    const isCreative = this.gameMode === 'creative';
+    if (!isCreative) {
+      const consumed = consumeItemById(this.slots, 'arrow', 1);
+      if (!consumed.consumed) return;
+      this.slots = consumed.slots;
+    }
+
+    const shot = computeBowShotParams(this.bowDrawProgress);
+    const origin = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    this.getAimOriginAndDir(origin, dir);
+    // Offset slightly forward and right so arrow launches cleanly from bow hand without clipping camera
+    origin.addScaledVector(dir, 0.45);
+    origin.y -= 0.05;
+
+    this.projectiles.spawnArrow({
+      origin,
+      direction: dir,
+      speed: shot.speed,
+      damage: shot.damage,
+      crit: shot.crit,
+      owner: 'player',
+      pickupable: !isCreative,
+    });
+
+    this.audio.playBowShoot(this.bowDrawProgress, origin);
+    this.aiManager.emitSound(origin, 'bow_shoot', 1.0);
+    this.swingTimer = 0.2;
+
+    if (!isCreative) {
+      this.consumeHeldToolDurability(1);
+    }
+    this.syncHeldItemModel();
+    this.emitInventorySignal();
+  }
+
   public setPlayState(state: PlayState): void {
     this.playState = state;
     if (state !== 'playing') {
       this.keys.clear();
+      this.sprinting = false;
+      this.doubleTapSprinting = false;
       this.mouseLeftDown = false;
       this.mouseRightDown = false;
       this.resetEatingState();
+      this.resetBowState();
       this.audio.updateWaterAmbience(false, false, 0);
       this.silenceBiomeAmbience();
       this.exitPointerLock();
@@ -1252,6 +1369,7 @@ export class TerraLithEngine {
     this.fallPeakY = sy;
     this.health = 20;
     this.hunger = 20;
+    this.hungerSaturation = 2.0;
     this.air = MAX_AIR;
     this.drownTimer = 0;
     this.cactusDamageCooldown = 0;
@@ -1262,6 +1380,7 @@ export class TerraLithEngine {
     this.ambienceSampleTimer = 0;
     this.damagePulse = 0;
     this.resetEatingState();
+    this.resetBowState();
     this.playState = 'playing';
     this.pushTelemetryNow();
   }
@@ -1342,7 +1461,10 @@ export class TerraLithEngine {
     const qualityChanged = next.quality !== this.settings.quality;
     const postChanged = next.postProcessing !== this.settings.postProcessing;
     const shadowChanged = next.shadowQuality !== this.settings.shadowQuality;
-    this.settings = { ...next };
+    this.settings = {
+      ...next,
+      keyBindings: normalizeKeyBindings(next.keyBindings),
+    };
     this.applySettingsSideEffects(qualityChanged, postChanged, shadowChanged);
     this.pushTelemetryNow();
   }
@@ -1396,6 +1518,7 @@ export class TerraLithEngine {
     const nextIdx = clamp(idx, 0, 8);
     if (nextIdx !== this.hotbarIndex) {
       this.resetEatingState();
+      this.resetBowState();
     }
     this.hotbarIndex = nextIdx;
     this.syncHeldItemModel();
@@ -1456,7 +1579,15 @@ export class TerraLithEngine {
       if (slot) {
         const model = createItemModel(slot.itemId, this.atlas);
         const def = ITEMS[slot.itemId];
-        if (def?.category === 'tool') {
+        if (def?.toolKind === 'bow') {
+          model.scale.setScalar(0.82);
+          this.heldItemHolder.position.set(-0.08, 0.02, -0.10);
+          this.heldItemHolder.rotation.set(-0.05, -0.44, 0.24);
+        } else if (slot.itemId === 'torch') {
+          model.scale.setScalar(0.76);
+          this.heldItemHolder.position.set(-0.04, 0.06, -0.08);
+          this.heldItemHolder.rotation.set(0.10, 0.12, 0.06);
+        } else if (def?.category === 'tool') {
           model.scale.setScalar(0.68);
           this.heldItemHolder.position.set(-0.02, 0.06, -0.08);
           this.heldItemHolder.rotation.set(-0.22, 0.14, 0.08);
@@ -1488,7 +1619,15 @@ export class TerraLithEngine {
       if (slot) {
         const rigModel = createItemModel(slot.itemId, this.atlas);
         const def = ITEMS[slot.itemId];
-        if (def?.category === 'tool') {
+        if (def?.toolKind === 'bow') {
+          rigModel.scale.setScalar(0.95);
+          rigModel.rotation.set(Math.PI * 0.46, 0, 0.06);
+          rigModel.position.set(0.02, -0.08, -0.14);
+        } else if (slot.itemId === 'torch') {
+          rigModel.scale.setScalar(0.86);
+          rigModel.rotation.set(-0.22, 0.1, 0);
+          rigModel.position.set(0, -0.04, -0.10);
+        } else if (def?.category === 'tool') {
           rigModel.scale.setScalar(0.92);
           rigModel.rotation.set(-Math.PI * 0.44, 0, 0);
           rigModel.position.set(0, -0.04, -0.14);
@@ -1524,21 +1663,43 @@ export class TerraLithEngine {
     }
   };
 
+  private isActionHeld(action: KeyAction): boolean {
+    return isActionHeldInSet(this.keys, action, this.settings.keyBindings);
+  }
+
+  private matchesKey(code: string, action: KeyAction): boolean {
+    return matchesAction(code, action, this.settings.keyBindings);
+  }
+
   private onKeyDown = (e: KeyboardEvent): void => {
     if (this.playState !== 'playing') return;
     const code = e.code;
 
-    // Double-tap W -> sprint
-    if (code === 'KeyW' && !e.repeat) {
+    // Prevent browser shortcuts (e.g. Ctrl+S, Ctrl+D, Ctrl+A, Space scroll) when playing
+    if (
+      e.ctrlKey ||
+      this.matchesKey(code, 'moveForward') ||
+      this.matchesKey(code, 'moveBackward') ||
+      this.matchesKey(code, 'moveLeft') ||
+      this.matchesKey(code, 'moveRight') ||
+      this.matchesKey(code, 'jump') ||
+      this.matchesKey(code, 'sprint') ||
+      this.matchesKey(code, 'sneak')
+    ) {
+      e.preventDefault();
+    }
+
+    // Double-tap Move Forward -> toggle sprint bonus (in addition to holding Sprint key)
+    if (this.matchesKey(code, 'moveForward') && !e.repeat) {
       const now = performance.now();
       if (now - this.lastWPressTime < 280 && canSprintWithHunger(this.hunger, this.gameMode === 'creative')) {
-        this.sprinting = true;
+        this.doubleTapSprinting = true;
       }
       this.lastWPressTime = now;
     }
 
-    // Double-tap Space in Creative -> toggle flying
-    if (code === 'Space' && !e.repeat && this.gameMode === 'creative') {
+    // Double-tap Jump in Creative -> toggle flying
+    if (this.matchesKey(code, 'jump') && !e.repeat && this.gameMode === 'creative') {
       const now = performance.now();
       if (now - this.lastSpacePressTime < 280) {
         this.flying = !this.flying;
@@ -1557,7 +1718,8 @@ export class TerraLithEngine {
 
   private onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
-    if (e.code === 'KeyW') {
+    if (this.matchesKey(e.code, 'moveForward')) {
+      this.doubleTapSprinting = false;
       this.sprinting = false;
     }
   };
@@ -1597,9 +1759,14 @@ export class TerraLithEngine {
       this.crackMesh.visible = false;
     } else if (e.button === 2) {
       const wasEating = this.isEatingActive || this.eatProgress > 0;
+      const wasDrawing = this.isDrawingBow || this.bowDrawProgress > 0;
       this.mouseRightDown = false;
+      if (wasDrawing) {
+        this.releaseBowShot();
+        this.resetBowState();
+      }
       this.resetEatingState();
-      if (wasEating) this.pushTelemetryNow();
+      if (wasEating || wasDrawing) this.pushTelemetryNow();
     }
   };
 
@@ -1622,10 +1789,17 @@ export class TerraLithEngine {
     this.onStateSignal({ type: 'pointerLockChanged', locked: this.pointerLocked });
   };
 
+  private onWindowBlur = (): void => {
+    this.keys.clear();
+    this.sprinting = false;
+    this.doubleTapSprinting = false;
+  };
+
   private bindEvents(): void {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('mousemove', this.onMouseMove);
     window.addEventListener('mousedown', this.onMouseDown);
     window.addEventListener('mouseup', this.onMouseUp);
@@ -1638,6 +1812,7 @@ export class TerraLithEngine {
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onWindowBlur);
     window.removeEventListener('mousemove', this.onMouseMove);
     window.removeEventListener('mousedown', this.onMouseDown);
     window.removeEventListener('mouseup', this.onMouseUp);
@@ -1756,9 +1931,9 @@ export class TerraLithEngine {
       this.renderer.render(this.scene, this.camera);
     }
 
-    // Throttled telemetry to React HUD (4 Hz normally, 20 Hz while actively eating for smooth bar)
+    // Throttled telemetry to React HUD (4 Hz normally, 20 Hz while actively eating or drawing bow)
     this.telemetryTimer += dt;
-    const telemetryInterval = this.isEatingActive ? 0.05 : 0.25;
+    const telemetryInterval = this.isEatingActive || this.isDrawingBow ? 0.05 : 0.25;
     if (this.telemetryTimer >= telemetryInterval) {
       this.telemetryTimer = 0;
       if (this.frameTimesMs.length > 0) {
@@ -1882,7 +2057,7 @@ export class TerraLithEngine {
     });
     this.audio.updateBiomeAmbience(dt, ambienceMix);
 
-    // 4. Particles & AI
+    // 4. Particles, AI & Projectiles
     this.particles.update(dt, this.camera, this.world);
     this.getAimOriginAndDir(_tmpVecC, _lookDir);
     this.aiManager.update(
@@ -1896,8 +2071,43 @@ export class TerraLithEngine {
       this.renderScale,
       (itemId) => createItemModel(itemId, this.atlas),
       (dmg, sourcePos) => this.damagePlayer(dmg, sourcePos),
-      this.ridingBoatId !== null
+      this.ridingBoatId !== null,
+      (origin, dir, speed, damage, agentId) => {
+        this.projectiles.spawnArrow({
+          origin,
+          direction: dir,
+          speed,
+          damage,
+          crit: false,
+          owner: 'skeleton',
+          ownerAgentId: agentId,
+          pickupable: false,
+        });
+      }
     );
+
+    this.projectiles.update(dt, {
+      world: this.world,
+      aiManager: this.aiManager,
+      playerPos: this.playerPos,
+      playerRadius: PLAYER_RADIUS,
+      playerHeight: PLAYER_HEIGHT,
+      isCreative: this.gameMode === 'creative',
+      particles: this.particles,
+      audio: this.audio,
+      onHitPlayer: (dmg, sourcePos) => this.damagePlayer(dmg, sourcePos),
+      onPickupArrow: () => {
+        if (this.gameMode === 'creative') return true;
+        const added = addItemToInventory(this.slots, 'arrow', 1);
+        if (added.remaining === 0) {
+          this.slots = added.slots;
+          this.syncHeldItemModel();
+          this.emitInventorySignal();
+          return true;
+        }
+        return false;
+      },
+    });
 
     // 5. Magnetic Dropped Item Pickup
     this.collectNearbyItems(dt);
@@ -1907,6 +2117,9 @@ export class TerraLithEngine {
 
     // 6b. Furnaces (Background smelting, lighting, embers & active UI sync)
     this.stepFurnaces(dt);
+
+    // 6c. Torches (Dynamic pooled warm point lights, held torch glow & flame embers)
+    this.stepTorches(dt);
 
     // 7. Survival Vitals (Hunger drain, HP regen/starvation, Cactus contact & Underwater Drowning)
     if (this.gameMode === 'survival') {
@@ -1931,12 +2144,14 @@ export class TerraLithEngine {
       const vitals = stepSurvivalVitals({
         health: this.health,
         hunger: this.hunger,
+        saturation: this.hungerSaturation,
         sprinting: this.sprinting,
         jumping: !this.onGround && !this.flying && !this.inWater,
         dt,
       });
       this.health = vitals.health;
       this.hunger = vitals.hunger;
+      this.hungerSaturation = vitals.saturation;
 
       const drown = stepDrowningVitals({
         air: this.air,
@@ -1990,10 +2205,7 @@ export class TerraLithEngine {
       if (!boat) {
         this.ridingBoatId = null;
       } else {
-        const dismount =
-          this.keys.has('ShiftLeft') ||
-          this.keys.has('ShiftRight') ||
-          this.keys.has('Space');
+        const dismount = this.isActionHeld('sneak') || this.isActionHeld('jump');
         if (dismount) {
           this.ridingBoatId = null;
           this.playerPos.set(boat.pos.x, WATER_LEVEL + 1.38, boat.pos.z);
@@ -2021,10 +2233,11 @@ export class TerraLithEngine {
 
     let mx = 0;
     let mz = 0;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) { mx += forwardX; mz += forwardZ; }
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) { mx -= forwardX; mz -= forwardZ; }
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) { mx += rightX; mz += rightZ; }
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) { mx -= rightX; mz -= rightZ; }
+    const movingForward = this.isActionHeld('moveForward');
+    if (movingForward) { mx += forwardX; mz += forwardZ; }
+    if (this.isActionHeld('moveBackward')) { mx -= forwardX; mz -= forwardZ; }
+    if (this.isActionHeld('moveRight')) { mx += rightX; mz += rightZ; }
+    if (this.isActionHeld('moveLeft')) { mx -= rightX; mz -= rightZ; }
 
     const moveLen = Math.hypot(mx, mz);
     if (moveLen > 0) {
@@ -2032,17 +2245,24 @@ export class TerraLithEngine {
       mz /= moveLen;
     }
 
-    if (this.sprinting && (!canSprintWithHunger(this.hunger, this.gameMode === 'creative') || moveLen === 0)) {
-      this.sprinting = false;
+    const feetInWater = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.15, this.playerPos.z);
+    const waistInWater = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.72, this.playerPos.z);
+    const inWater = feetInWater || waistInWater;
+    const sneaking = !this.flying && this.isActionHeld('sneak');
+
+    const wantSprint =
+      (this.isActionHeld('sprint') || this.doubleTapSprinting) &&
+      movingForward &&
+      !sneaking &&
+      moveLen > 0 &&
+      canSprintWithHunger(this.hunger, this.gameMode === 'creative');
+    this.sprinting = wantSprint && !this.isEatingActive && !this.isDrawingBow;
+    if (!wantSprint) {
+      this.doubleTapSprinting = false;
     }
     if (this.sprinting) {
       this.playerProfile.sprintingSeconds += dt;
     }
-
-    const feetInWater = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.15, this.playerPos.z);
-    const waistInWater = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.72, this.playerPos.z);
-    const inWater = feetInWater || waistInWater;
-    const sneaking = !this.flying && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
     const eyeHeightOffset = sneaking && !inWater ? PLAYER_EYE_HEIGHT - 0.18 : PLAYER_EYE_HEIGHT;
     const eyeWorldY = this.playerPos.y + eyeHeightOffset;
     const eyeFracY = eyeWorldY - Math.floor(eyeWorldY);
@@ -2098,13 +2318,14 @@ export class TerraLithEngine {
     this.wasInWater = inWater;
     this.wasEyesUnderwater = eyesUnderwater;
 
-    // Dynamic FOV sprint kick + slight underwater refraction zoom
-    const targetFov = this.settings.fov + (this.sprinting ? 4.5 : 0) - (eyesUnderwater ? 4.0 : 0);
+    // Dynamic FOV sprint kick + underwater refraction zoom + bow draw aim zoom
+    const bowZoom = this.isDrawingBow ? this.bowDrawProgress * 8.0 : 0;
+    const targetFov = this.settings.fov + (this.sprinting ? 4.5 : 0) - (eyesUnderwater ? 4.0 : 0) - bowZoom;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, dt * 10));
       this.camera.updateProjectionMatrix();
     }
-    if (this.isEatingActive) {
+    if (this.isEatingActive || this.isDrawingBow) {
       this.sprinting = false;
     }
     let speed = this.flying
@@ -2119,6 +2340,8 @@ export class TerraLithEngine {
     }
     if (this.isEatingActive && !this.flying) {
       speed *= 0.52;
+    } else if (this.isDrawingBow && !this.flying) {
+      speed *= 0.62;
     }
 
     this.playerVel.x = THREE.MathUtils.lerp(
@@ -2134,14 +2357,14 @@ export class TerraLithEngine {
 
     if (this.flying) {
       let vy = 0;
-      if (this.keys.has('Space')) vy += FLY_SPEED * 0.75;
-      if (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) vy -= FLY_SPEED * 0.75;
+      if (this.isActionHeld('jump')) vy += FLY_SPEED * 0.75;
+      if (this.isActionHeld('sneak')) vy -= FLY_SPEED * 0.75;
       this.playerVel.y = THREE.MathUtils.lerp(this.playerVel.y, vy, Math.min(1, dt * 10));
       this.fallPeakY = this.playerPos.y;
     } else if (inWater) {
       // Smooth swimming & buoyancy physics
       this.fallPeakY = this.playerPos.y;
-      if (this.keys.has('Space')) {
+      if (this.isActionHeld('jump')) {
         const swimUp = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.9, this.playerPos.z) ? 4.4 : 6.2;
         this.playerVel.y = THREE.MathUtils.lerp(this.playerVel.y, swimUp, Math.min(1, dt * 10));
       } else if (sneaking) {
@@ -2152,7 +2375,7 @@ export class TerraLithEngine {
         this.playerVel.y = THREE.MathUtils.lerp(this.playerVel.y, targetVy, Math.min(1, dt * 5.5));
       }
     } else {
-      if (this.keys.has('Space') && this.onGround) {
+      if (this.isActionHeld('jump') && this.onGround) {
         this.playerVel.y = JUMP_VELOCITY;
         this.onGround = false;
         this.aiManager.emitSound(this.playerPos, 'jump', 0.8);
@@ -2328,7 +2551,7 @@ export class TerraLithEngine {
         outOrigin.set(this.playerPos.x, this.playerPos.y + PLAYER_EYE_HEIGHT, this.playerPos.z);
       }
     } else {
-      const sneaking = !this.flying && !this.inWater && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+      const sneaking = !this.flying && !this.inWater && this.isActionHeld('sneak');
       const eyeOff = sneaking ? PLAYER_EYE_HEIGHT - 0.18 : PLAYER_EYE_HEIGHT;
       outOrigin.set(this.playerPos.x, this.playerPos.y + eyeOff, this.playerPos.z);
     }
@@ -2394,7 +2617,7 @@ export class TerraLithEngine {
     if (!rig) return;
 
     const ridingBoat = this.ridingBoatId !== null ? this.boats.find((b) => b.id === this.ridingBoatId) ?? null : null;
-    const sneaking = !ridingBoat && !this.flying && !this.inWater && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const sneaking = !ridingBoat && !this.flying && !this.inWater && this.isActionHeld('sneak');
     const swimming = !ridingBoat && this.inWater && !this.onGround && !this.flying;
 
     this.sneakBlend = THREE.MathUtils.lerp(this.sneakBlend, sneaking ? 1 : 0, Math.min(1, dt * 12));
@@ -2498,7 +2721,12 @@ export class TerraLithEngine {
     const eatProgressRaise = this.isEatingActive ? Math.min(1, this.eatProgress * 3.0) : 1;
     const eatAmt = eatChew * eatProgressRaise;
 
-    if (swing > 0.02) {
+    if (this.isDrawingBow) {
+      rArmX = -1.45 + this.pitch * 0.65;
+      rArmZ = -0.06;
+      lArmX = -1.35 + this.pitch * 0.55;
+      lArmZ = 0.25 + this.bowDrawProgress * 0.2;
+    } else if (swing > 0.02) {
       rArmX = -0.95 - swing * 0.92;
       rArmZ = 0.14 + swing * 0.22;
     } else if (this.isEatingActive || eatAmt > 0.05) {
@@ -2541,10 +2769,10 @@ export class TerraLithEngine {
       let fwd = 0;
       let turn = 0;
       if (isRidden) {
-        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fwd += 1;
-        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwd -= 1;
-        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) turn += 1;
-        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) turn -= 1;
+        if (this.isActionHeld('moveForward')) fwd += 1;
+        if (this.isActionHeld('moveBackward')) fwd -= 1;
+        if (this.isActionHeld('moveLeft')) turn += 1;
+        if (this.isActionHeld('moveRight')) turn -= 1;
       }
 
       const physRes = stepBoatPhysics(boat.physics, {
@@ -2706,6 +2934,7 @@ export class TerraLithEngine {
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
     this.resetEatingState();
+    this.resetBowState();
     this.audio.updateWaterAmbience(false, false, 0);
     this.silenceBiomeAmbience();
     this.exitPointerLock();
@@ -2845,7 +3074,7 @@ export class TerraLithEngine {
                 ? a.isBaby
                   ? 0.16
                   : 0.28
-                : a.species === 'zombie'
+                : a.kind === 'zombie' || a.kind === 'skeleton'
                   ? 1.0
                   : 0.48;
       _tmpVecB.set(a.pos.x, a.pos.y + yOffset, a.pos.z);
@@ -3009,8 +3238,94 @@ export class TerraLithEngine {
     }
   }
 
+  private stepTorches(dt: number): void {
+    this.torchParticleTimer += dt;
+    const emitParticles = this.torchParticleTimer >= 0.20;
+    if (emitParticles) this.torchParticleTimer = 0;
+
+    // Held torch warm illumination in hand
+    const heldId = this.slots[this.hotbarIndex]?.itemId;
+    if (heldId === 'torch' && !this.eyesUnderwater) {
+      this.getAimOriginAndDir(_tmpVecA, _lookDir);
+      this.heldTorchLight.position.set(
+        _tmpVecA.x + _lookDir.x * 0.55,
+        _tmpVecA.y + _lookDir.y * 0.35 - 0.12,
+        _tmpVecA.z + _lookDir.z * 0.55
+      );
+      this.heldTorchLight.intensity =
+        2.25 + Math.sin(this.simTime * 12.5) * 0.16 + Math.cos(this.simTime * 19.3) * 0.1;
+    } else {
+      this.heldTorchLight.intensity = 0;
+    }
+
+    // Select closest placed torches within 36m for pooled warm dynamic point lights
+    const nearest: Array<{ dSq: number; x: number; y: number; z: number; seed: number }> = [];
+    let particlesEmitted = 0;
+    const maxDistSq = 36 * 36;
+    const particleDistSq = 22 * 22;
+
+    for (const posKey of this.world.torchPositions) {
+      const [tx, ty, tz] = posKey.split(',').map(Number);
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz)) continue;
+      const dx = tx + 0.5 - this.playerPos.x;
+      const dy = ty + 0.5 - this.playerPos.y;
+      const dz = tz + 0.5 - this.playerPos.z;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq > maxDistSq) continue;
+      if (this.world.getBlock(tx, ty, tz) !== BLOCK_IDS.TORCH) continue;
+
+      const [tipX, tipY, tipZ] = this.world.getTorchTipPosition(tx, ty, tz);
+      nearest.push({ dSq, x: tipX, y: tipY, z: tipZ, seed: tx * 13.7 + ty * 7.3 + tz * 19.1 });
+
+      if (emitParticles && dSq < particleDistSq && particlesEmitted < 12) {
+        particlesEmitted++;
+        this.particles.spawn(
+          tipX + (Math.random() - 0.5) * 0.06,
+          tipY + 0.02,
+          tipZ + (Math.random() - 0.5) * 0.06,
+          (Math.random() - 0.5) * 0.18,
+          0.45 + Math.random() * 0.35,
+          (Math.random() - 0.5) * 0.18,
+          _colEmber,
+          0.055,
+          0.42 + Math.random() * 0.18,
+          -0.25
+        );
+        if (Math.random() < 0.45) {
+          this.particles.spawn(
+            tipX + (Math.random() - 0.5) * 0.05,
+            tipY + 0.07,
+            tipZ + (Math.random() - 0.5) * 0.05,
+            (Math.random() - 0.5) * 0.14,
+            0.55 + Math.random() * 0.25,
+            (Math.random() - 0.5) * 0.14,
+            _colSmoke,
+            0.075,
+            0.65 + Math.random() * 0.25,
+            -0.3
+          );
+        }
+      }
+    }
+
+    nearest.sort((a, b) => a.dSq - b.dSq);
+    for (let i = 0; i < this.torchLights.length; i++) {
+      const light = this.torchLights[i];
+      const entry = nearest[i];
+      if (entry) {
+        light.position.set(entry.x, entry.y + 0.08, entry.z);
+        light.intensity =
+          2.9 +
+          Math.sin(this.simTime * 13.2 + entry.seed) * 0.26 +
+          Math.cos(this.simTime * 21.7 + entry.seed * 0.7) * 0.16;
+      } else {
+        light.intensity = 0;
+      }
+    }
+  }
+
   private tryRightClickAction(): void {
-    const sneaking = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const sneaking = this.isActionHeld('sneak');
 
     // Board aimed Wooden Boat and align view forward over the bow
     if (this.lastTargetBoat && !sneaking && this.ridingBoatId !== this.lastTargetBoat.id) {
@@ -3036,7 +3351,9 @@ export class TerraLithEngine {
         const posKey = `${this.lastTargetHit.wx},${this.lastTargetHit.wy},${this.lastTargetHit.wz}`;
         if (!this.furnaces.has(posKey)) {
           const existingMeta = this.world.blockMeta.get(posKey);
-          this.furnaces.set(posKey, createFurnaceState(existingMeta?.facing ?? 'S'));
+          const fFacing: FurnaceFacing =
+            existingMeta?.facing && existingMeta.facing !== 'UP' ? existingMeta.facing : 'S';
+          this.furnaces.set(posKey, createFurnaceState(fFacing));
         }
         this.mouseRightDown = false;
         this.activeFurnaceKey = posKey;
@@ -3120,6 +3437,21 @@ export class TerraLithEngine {
       return;
     }
 
+    // Bow requires continuous RMB hold to draw & release to fire
+    if (def.toolKind === 'bow') {
+      const hasArrows = this.gameMode === 'creative' || countItemById(this.slots, 'arrow') > 0;
+      if (!hasArrows) {
+        this.audio.playUIClick(0);
+        if (this.bowNoArrowToastCooldown <= 0) {
+          this.bowNoArrowToastCooldown = 1.6;
+          this.onStateSignal({ type: 'noArrows' });
+        }
+      } else {
+        this.audio.playBowDraw();
+      }
+      return;
+    }
+
     // Food items require continuous RMB hold (~1.6s) inside stepInteractionAndHand
     if (def.category === 'food') {
       return;
@@ -3190,7 +3522,24 @@ export class TerraLithEngine {
 
       const prevBlock = this.world.getBlock(px, py, pz);
       const belowBlock = this.world.getBlock(px, py - 1, pz);
-      if (!canPlaceBlockAt(def.blockId, prevBlock, belowBlock, replaceThinSnow)) {
+
+      // Dedicated Torch Placement (floor & wall attachment; never hangs from ceiling)
+      let torchFacing: 'UP' | 'N' | 'S' | 'E' | 'W' | null = null;
+      if (def.blockId === BLOCK_IDS.TORCH) {
+        if (!replaceThinSnow && h.ny < 0) return;
+        const canReplaceTarget =
+          prevBlock === BLOCK_IDS.AIR ||
+          (replaceThinSnow && prevBlock === BLOCK_IDS.SNOW_LAYER);
+        if (!canReplaceTarget) return;
+
+        if (replaceThinSnow || h.ny > 0) {
+          if (!isTorchSupportedOn(belowBlock)) return;
+          torchFacing = 'UP';
+        } else {
+          if (!isTorchSupportedOn(h.blockId)) return;
+          torchFacing = h.nx > 0 ? 'E' : h.nx < 0 ? 'W' : h.nz > 0 ? 'S' : 'N';
+        }
+      } else if (!canPlaceBlockAt(def.blockId, prevBlock, belowBlock, replaceThinSnow)) {
         return;
       }
 
@@ -3218,6 +3567,9 @@ export class TerraLithEngine {
 
       if (def.blockId === BLOCK_IDS.SNOW_LAYER) {
         this.world.setSnowLayer(px, py, pz, 1, true, true);
+      } else if (def.blockId === BLOCK_IDS.TORCH && torchFacing) {
+        this.world.blockMeta.set(`${px},${py},${pz}`, { facing: torchFacing });
+        this.world.setBlock(px, py, pz, BLOCK_IDS.TORCH, true, true);
       } else {
         this.world.setBlock(px, py, pz, def.blockId, true, true);
       }
@@ -3256,6 +3608,7 @@ export class TerraLithEngine {
     this.miningHitPulse = Math.max(0, this.miningHitPulse - dt * 5.0);
     this.eatAnimTimer = Math.max(0, this.eatAnimTimer - dt);
     this.eatPostDelay = Math.max(0, this.eatPostDelay - dt);
+    this.bowNoArrowToastCooldown = Math.max(0, this.bowNoArrowToastCooldown - dt);
     this.rightClickCooldown = Math.max(0, this.rightClickCooldown - dt);
     this.damagePulse = Math.max(0, this.damagePulse - dt * 2.2);
 
@@ -3275,16 +3628,22 @@ export class TerraLithEngine {
       this.targetInteractionHint = ui.hintBoatBoard;
     } else if (hit) {
       this.highlightMesh.visible = true;
-      const hitHeightFrac =
-        hit.blockId === BLOCK_IDS.SNOW_LAYER
-          ? getSnowLayerHeight(this.world.getSnowLayers(hit.wx, hit.wy, hit.wz))
-          : 1.0;
-      this.highlightMesh.position.set(hit.wx + 0.5, hit.wy + hitHeightFrac * 0.5, hit.wz + 0.5);
       const pulse = 0.55 + 0.35 * Math.sin(this.simTime * 5.0);
       (this.highlightMesh.material as THREE.LineBasicMaterial).opacity = pulse;
       const hScale = 1.0 + this.miningHitPulse * 0.028;
-      const xzInset = hit.blockId === BLOCK_IDS.CACTUS ? 0.875 : 1.0;
-      this.highlightMesh.scale.set(hScale * xzInset, hScale * hitHeightFrac, hScale * xzInset);
+      if (hit.blockId === BLOCK_IDS.TORCH) {
+        const [tipX, tipY, tipZ] = this.world.getTorchTipPosition(hit.wx, hit.wy, hit.wz);
+        this.highlightMesh.position.set(tipX, tipY - 0.32, tipZ);
+        this.highlightMesh.scale.set(hScale * 0.28, hScale * 0.72, hScale * 0.28);
+      } else {
+        const hitHeightFrac =
+          hit.blockId === BLOCK_IDS.SNOW_LAYER
+            ? getSnowLayerHeight(this.world.getSnowLayers(hit.wx, hit.wy, hit.wz))
+            : 1.0;
+        this.highlightMesh.position.set(hit.wx + 0.5, hit.wy + hitHeightFrac * 0.5, hit.wz + 0.5);
+        const xzInset = hit.blockId === BLOCK_IDS.CACTUS ? 0.875 : 1.0;
+        this.highlightMesh.scale.set(hScale * xzInset, hScale * hitHeightFrac, hScale * xzInset);
+      }
       if (hit.blockId === BLOCK_IDS.CRAFTING_TABLE) {
         this.targetInteractionHint = ui.hintCraftingTable;
       } else if (hit.blockId === BLOCK_IDS.FURNACE) {
@@ -3358,7 +3717,7 @@ export class TerraLithEngine {
     }
 
     // Continuous Held-to-Eat Loop (~1.6s chew duration with rhythmic bites & crumbs)
-    const sneaking = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const sneaking = this.isActionHeld('sneak');
     const aimingInteractive =
       Boolean(boatHit) ||
       Boolean(
@@ -3432,6 +3791,7 @@ export class TerraLithEngine {
       const foodDef = ITEMS[activeSlot.itemId];
       if (foodDef?.hungerRestore) {
         this.hunger = Math.min(20, this.hunger + foodDef.hungerRestore);
+        this.hungerSaturation = Math.min(8, this.hungerSaturation + foodDef.hungerRestore * 0.65);
         this.health = Math.min(20, this.health + (foodDef.healRestore ?? 1));
       }
       if (this.gameMode === 'survival') {
@@ -3444,7 +3804,19 @@ export class TerraLithEngine {
       this.emitInventorySignal();
     }
 
-    // First-person Hand & Held Item Motion (substantial framing + crisp chop/swing/eat)
+    // Continuous Held-to-Draw Bow Loop (0.85s full draw; release RMB to fire)
+    const holdingBow = activeSlot?.itemId === 'bow';
+    const hasArrows = this.gameMode === 'creative' || countItemById(this.slots, 'arrow') > 0;
+    const canDrawBow = this.mouseRightDown && !aimingInteractive && holdingBow && hasArrows;
+    if (this.bowSlotIndex !== this.hotbarIndex) {
+      this.bowDrawProgress = 0;
+    }
+    this.bowSlotIndex = this.hotbarIndex;
+    const bowStep = stepBowDraw(this.bowDrawProgress, canDrawBow, hasArrows, dt);
+    this.bowDrawProgress = bowStep.progress;
+    this.isDrawingBow = canDrawBow && this.bowDrawProgress > 0;
+
+    // First-person Hand & Held Item Motion (substantial framing + crisp chop/swing/eat/bow draw)
     const speed = Math.hypot(this.playerVel.x, this.playerVel.z);
     const swayX = Math.cos(this.walkBobPhase) * 0.018 * Math.min(1, speed / WALK_SPEED);
     const swayY = Math.abs(Math.sin(this.walkBobPhase)) * -0.02 * Math.min(1, speed / WALK_SPEED);
@@ -3465,6 +3837,24 @@ export class TerraLithEngine {
       ? Math.min(1, this.eatAnimTimer / 0.12)
       : 0;
     const eatAmt = eatLift * (0.68 + 0.32 * eatChewPhase);
+    const drawAmt = this.isDrawingBow ? this.bowDrawProgress : 0;
+    const drawTremor = drawAmt >= 0.92 ? Math.sin(this.simTime * 42.0) * 0.004 : 0;
+
+    if (holdingBow) {
+      updateBowDrawVisuals(this.heldItemHolder, drawAmt, this.isDrawingBow || (hasArrows && !this.isMiningActive));
+      updateBowDrawVisuals(this.playerRig.heldItemAnchor, drawAmt, this.isDrawingBow || hasArrows);
+      // Smoothly bring bow from hero diagonal carry into upright aimed crosshair stance while drawing
+      this.heldItemHolder.rotation.set(
+        THREE.MathUtils.lerp(-0.05, -0.02, drawAmt),
+        THREE.MathUtils.lerp(-0.44, -0.04, drawAmt),
+        THREE.MathUtils.lerp(0.24, 0.03, drawAmt)
+      );
+      this.heldItemHolder.position.set(
+        THREE.MathUtils.lerp(-0.08, -0.03, drawAmt),
+        THREE.MathUtils.lerp(0.02, 0.05, drawAmt),
+        THREE.MathUtils.lerp(-0.10, -0.14, drawAmt)
+      );
+    }
 
     const isEmpty = !this.slots[this.hotbarIndex];
     const baseX = isEmpty ? 0.46 : 0.39;
@@ -3472,14 +3862,14 @@ export class TerraLithEngine {
     const baseZ = isEmpty ? -0.44 : -0.54;
 
     this.handRoot.position.set(
-      baseX + swayX - activeSwing * 0.16 - eatAmt * 0.24,
-      baseY + swayY + idleY - activeSwing * 0.09 + eatAmt * 0.17,
-      baseZ - activeSwing * 0.18 + eatAmt * 0.14
+      baseX + swayX - activeSwing * 0.16 - eatAmt * 0.24 - drawAmt * 0.14 + drawTremor,
+      baseY + swayY + idleY - activeSwing * 0.09 + eatAmt * 0.17 + drawAmt * 0.11,
+      baseZ - activeSwing * 0.18 + eatAmt * 0.14 + drawAmt * 0.12
     );
     this.handRoot.rotation.set(
-      -activeSwing * 0.88 + eatAmt * 0.36,
-      activeSwing * 0.34 + mineTwist * 0.15,
-      activeSwing * 0.24 + mineTwist * 0.12
+      -activeSwing * 0.88 + eatAmt * 0.36 + drawAmt * 0.05,
+      activeSwing * 0.34 + mineTwist * 0.15 + drawAmt * 0.08,
+      activeSwing * 0.24 + mineTwist * 0.12 + drawAmt * 0.05
     );
   }
 
@@ -3897,6 +4287,8 @@ export class TerraLithEngine {
       aiDebug: this.aiManager.getDebugSnapshot(this.playerPos),
       miningProgress: this.activeMineProgress,
       eatProgress: this.isEatingActive ? this.eatProgress : 0,
+      bowDrawProgress: this.isDrawingBow ? this.bowDrawProgress : 0,
+      arrowCount: countItemById(this.slots, 'arrow'),
       targetInteractionHint: this.targetInteractionHint,
       activeTreasureMap,
     });
@@ -3919,6 +4311,7 @@ export class TerraLithEngine {
     });
     this.world.dispose();
     this.aiManager.dispose();
+    this.projectiles?.dispose();
     this.particles.dispose();
     this.weather.dispose();
     this.atlas.dispose();

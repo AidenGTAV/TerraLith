@@ -42,6 +42,7 @@ interface InventoryModalProps {
   language: Language;
   gridSize?: 2 | 3;
   activeHotbarIndex?: number;
+  inventoryKeyCode?: string;
   onRenderCharacterPreview?: (canvas: HTMLCanvasElement, opts: PlayerPreviewRenderOpts) => void;
   onUpdateSlots: (next: SlotArray) => void;
   onUpdateArmor: (next: ArmorSlots) => void;
@@ -57,6 +58,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   language,
   gridSize = 2,
   activeHotbarIndex = 0,
+  inventoryKeyCode = 'KeyE',
   onRenderCharacterPreview,
   onUpdateSlots,
   onUpdateArmor,
@@ -131,7 +133,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
         }
         return;
       }
-      if (e.code === 'Escape' || e.code === 'KeyE' || e.code === 'KeyI') {
+      if (e.code === 'Escape' || e.code === inventoryKeyCode || e.code === 'KeyI') {
         e.preventDefault();
         e.stopPropagation();
         handleClose();

@@ -21,6 +21,7 @@ interface ChestModalProps {
   mode: GameMode;
   language: Language;
   activeHotbarIndex?: number;
+  inventoryKeyCode?: string;
   onUpdateChest: (next: SlotArray) => void;
   onUpdatePlayerSlots: (next: SlotArray) => void;
   onPlayLootSound?: () => void;
@@ -34,6 +35,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
   mode,
   language,
   activeHotbarIndex = 0,
+  inventoryKeyCode = 'KeyE',
   onUpdateChest,
   onUpdatePlayerSlots,
   onPlayLootSound,
@@ -75,7 +77,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape' || e.code === 'KeyE') {
+      if (e.code === 'Escape' || e.code === inventoryKeyCode) {
         e.preventDefault();
         e.stopPropagation();
         handleClose();

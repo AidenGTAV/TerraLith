@@ -6,12 +6,9 @@ import * as THREE from 'three';
 import {
   AI_CONFIG,
   BLOCK_IDS,
-  BLOCKS,
   CHUNK_HEIGHT,
   CHUNK_SIZE,
-  FLOWER_BLOCK_IDS,
   WATER_LEVEL,
-  type BlockId,
 } from './constants';
 import { clamp, getBiomeBlend, getOceanBlend, hash2D } from './noise';
 import {
@@ -19,6 +16,7 @@ import {
   createBirdRig,
   createDolphinRig,
   createFishRig,
+  createSkeletonRig,
   createTurtleEggClutchMesh,
   createTurtleRig,
   createZombieRig,
@@ -26,6 +24,7 @@ import {
   type BirdSpecies,
   type CreatureRig,
   type FishSpecies,
+  type SkeletonWeapon,
 } from './models';
 import {
   createBirdFlightState,
@@ -44,7 +43,7 @@ import {
   stepTurtleLifecycle,
   type TurtleLifecycleState,
 } from './turtle';
-import { getSnowLayerHeight } from './rules';
+import { computeHostileNightCap, getSnowLayerHeight } from './rules';
 import { type VoxelWorld } from './world';
 import { type ParticleSystem } from './particles';
 import { type ProceduralAudioEngine } from './audio';
@@ -54,9 +53,14 @@ const _turtleSandCol = new THREE.Color(0xe5cd92);
 const _turtleShellCol = new THREE.Color(0xf4ecd6);
 const _turtleSplashCol = new THREE.Color(0xdbf0ff);
 
-export type AgentKind = 'animal' | 'zombie' | 'fish' | 'dolphin' | 'turtle' | 'bird';
+export type AgentKind = 'animal' | 'zombie' | 'skeleton' | 'fish' | 'dolphin' | 'turtle' | 'bird';
 export type ZombieState = 'Dormant' | 'Wander' | 'Suspicious' | 'Investigate' | 'Hunt' | 'Siege' | 'Attack' | 'Retreat' | 'Burn';
 export type PackRole = 'none' | 'binder' | 'flanker' | 'rear';
+export type { SkeletonWeapon };
+
+function isHostileKind(kind: AgentKind): boolean {
+  return kind === 'zombie' || kind === 'skeleton';
+}
 
 export interface BlackboardEntry<T = unknown> {
   value: T;
@@ -107,7 +111,9 @@ export interface PersonalityTraits {
 export interface AIAgent {
   id: number;
   kind: AgentKind;
-  species: AnimalSpecies | FishSpecies | BirdSpecies | 'dolphin' | 'turtle' | 'zombie';
+  species: AnimalSpecies | FishSpecies | BirdSpecies | 'dolphin' | 'turtle' | 'zombie' | 'skeleton';
+  skeletonWeapon?: SkeletonWeapon;
+  bowDrawTimer: number;
   isBaby: boolean;
   turtle?: TurtleLifecycleState;
   bird?: BirdFlightState;
@@ -207,6 +213,7 @@ export interface AIDebugSnapshot {
   totalAgents: number;
   animalCount: number;
   zombieCount: number;
+  skeletonCount: number;
   huntingCount: number;
   siegingCount: number;
   topAnimalAction: string;
@@ -250,17 +257,6 @@ export function selectWildlifeChunkSpawnCoords(
   const count = species === 'chicken' ? 3 : hash2D(cx, cz, seed + 7951) > 0.55 ? 3 : 2;
   return { spawn: true, wx, wz, species, count };
 }
-
-const SOFT_DIGGABLE_BLOCKS = new Set<number>([
-  BLOCK_IDS.GRASS_BLOCK,
-  BLOCK_IDS.DIRT,
-  BLOCK_IDS.SAND,
-  BLOCK_IDS.GRAVEL,
-  BLOCK_IDS.WOOD,
-  BLOCK_IDS.LEAVES,
-  BLOCK_IDS.TALL_GRASS,
-  ...FLOWER_BLOCK_IDS,
-]);
 
 // ============================================================================
 // HIERARCHICAL PATHFINDER (HPA* 4x4 CLUSTERS + SMOOTHED PATH SERVER)
@@ -432,20 +428,8 @@ export class PathServer {
           if (world.isSolid(cur.x + dx, cur.y, cur.z) || world.isSolid(cur.x, cur.y, cur.z + dz)) continue;
         }
 
-        let ny = this.findColumnFloor(world, nx, nz, cur.y, 1, req.allowTwoBlockDrop ? 2 : 1);
+        const ny = this.findColumnFloor(world, nx, nz, cur.y, 1, req.allowTwoBlockDrop ? 2 : 1);
         let stepCost = dx !== 0 && dz !== 0 ? 1.414 : 1.0;
-
-        // Zombie soft-block digging option
-        if (ny === null && req.allowDig && dx * dz === 0) {
-          const bFeet = world.getBlock(nx, cur.y, nz);
-          const bHead = world.getBlock(nx, cur.y + 1, nz);
-          const feetSoft = bFeet === BLOCK_IDS.AIR || SOFT_DIGGABLE_BLOCKS.has(bFeet);
-          const headSoft = bHead === BLOCK_IDS.AIR || SOFT_DIGGABLE_BLOCKS.has(bHead);
-          if (feetSoft && headSoft && world.isSolid(nx, cur.y - 1, nz)) {
-            ny = cur.y;
-            stepCost += world.playerPlacedBlocks.has(`${nx},${cur.y},${nz}`) ? 6.5 : 3.2;
-          }
-        }
 
         if (ny === null) continue;
         // Animals avoid steep cliffs > 2 ahead
@@ -715,6 +699,7 @@ export class AIManager {
       id: this.nextEntityId++,
       kind: 'fish',
       species,
+      bowDrawTimer: 0,
       isBaby: false,
       pos: pos.clone(),
       vel: new THREE.Vector3(Math.sin(Math.random() * Math.PI * 2) * 1.1, 0, Math.cos(Math.random() * Math.PI * 2) * 1.1),
@@ -805,6 +790,7 @@ export class AIManager {
       id: this.nextEntityId++,
       kind: 'dolphin',
       species: 'dolphin',
+      bowDrawTimer: 0,
       isBaby: false,
       pos: pos.clone(),
       vel: new THREE.Vector3(Math.sin(Math.random() * Math.PI * 2) * 3.0, 0, Math.cos(Math.random() * Math.PI * 2) * 3.0),
@@ -914,6 +900,7 @@ export class AIManager {
       id: this.nextEntityId++,
       kind: 'turtle',
       species: 'turtle',
+      bowDrawTimer: 0,
       isBaby,
       turtle: turtleState,
       pos: pos.clone(),
@@ -1066,6 +1053,7 @@ export class AIManager {
       id,
       kind: 'bird',
       species,
+      bowDrawTimer: 0,
       isBaby: false,
       bird: flight,
       pos: pos.clone(),
@@ -1183,6 +1171,7 @@ export class AIManager {
       id: this.nextEntityId++,
       kind: 'animal',
       species,
+      bowDrawTimer: 0,
       isBaby,
       pos: pos.clone(),
       vel: new THREE.Vector3(),
@@ -1263,6 +1252,7 @@ export class AIManager {
       id,
       kind: 'zombie',
       species: 'zombie',
+      bowDrawTimer: 0,
       isBaby: false,
       pos: pos.clone(),
       vel: new THREE.Vector3(),
@@ -1324,6 +1314,89 @@ export class AIManager {
       hitFlashTimer: 0,
       callAnimTimer: 0,
       nextCallTime: this.simTime + 5 + Math.random() * 10,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 0,
+      nextUtilityTick: 0,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnSkeleton(pos: THREE.Vector3, weapon?: SkeletonWeapon): AIAgent {
+    const id = this.nextEntityId++;
+    const chosenWeapon: SkeletonWeapon = weapon ?? (Math.random() < AI_CONFIG.skeletonBowChance ? 'bow' : 'sword');
+    const rig = createSkeletonRig(id, chosenWeapon);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const agent: AIAgent = {
+      id,
+      kind: 'skeleton',
+      species: 'skeleton',
+      skeletonWeapon: chosenWeapon,
+      bowDrawTimer: 0,
+      isBaby: false,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: 16,
+      maxHp: 16,
+      hunger: 1,
+      age: 0,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.55 + Math.random() * 0.35,
+        timidity: chosenWeapon === 'bow' ? 0.35 : 0.1,
+        sociability: 0.45 + Math.random() * 0.3,
+        metabolism: 0.4,
+        stamina: 0.9,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0,
+      currentGoal: 'explore',
+      candidateGoal: 'explore',
+      candidateGoalTime: 0,
+      currentAction: 'wander',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Wander',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: Math.random() < 0.5 ? -1 : 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6,
+      blinkTimer: 99,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 6 + Math.random() * 11,
       dead: false,
       deathTimer: 0,
       nextPerceptionTick: 0,
@@ -1405,13 +1478,18 @@ export class AIManager {
         }
       }
     } else {
-      // Zombie post-hit strafe dodge + horde rally call
+      // Zombie / Skeleton post-hit strafe dodge + alert
       agent.strafeTimer = 0.55;
       agent.strafeDir = Math.random() < 0.5 ? -1 : 1;
       agent.detection = 1.0;
       agent.lastKnownPlayerPos = attackerPos.clone();
       agent.lastKnownPlayerTime = this.simTime;
-      this.rallyNearbyZombies(agent, attackerPos);
+      if (agent.kind === 'skeleton') {
+        agent.bowDrawTimer = Math.max(0, agent.bowDrawTimer - 0.35);
+        this.audio.playSkeletonRattle(agent.pos);
+      } else {
+        this.rallyNearbyZombies(agent, attackerPos);
+      }
       if (isPlayer) {
         this.directorStats.lastFightAgoSec = 0;
       }
@@ -1422,7 +1500,11 @@ export class AIManager {
       agent.deathTimer = 0.45;
       if (isPlayer) {
         if (agent.kind === 'zombie') this.playerProfile.zombiesKilled++;
-        else this.playerProfile.animalsKilled++;
+        else if (agent.kind === 'skeleton') {
+          this.playerProfile.skeletonsKilled = (this.playerProfile.skeletonsKilled ?? 0) + 1;
+        } else {
+          this.playerProfile.animalsKilled++;
+        }
       }
       // Inherit danger-map & successful path-cache to nearby same-kind kin (§9, §10.7)
       for (const kin of this.agents) {
@@ -1449,7 +1531,8 @@ export class AIManager {
     renderScale: number,
     createItemMeshFn: (itemId: string) => THREE.Group,
     onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void,
-    playerInBoat = false
+    playerInBoat = false,
+    onShootArrow?: (origin: THREE.Vector3, dir: THREE.Vector3, speed: number, damage: number, agentId: number) => void
   ): void {
     this.simTime += dt;
     this.directorStats.lastFightAgoSec += dt;
@@ -1535,7 +1618,7 @@ export class AIManager {
     const tH0 = performance.now();
     for (const a of this.agents) {
       if (a.dead || a.kind === 'fish' || a.kind === 'dolphin' || a.kind === 'turtle' || a.kind === 'bird') continue;
-      this.stepHTN(a, playerPos, playerLookDir, isDawnOrDay, dt, onDamagePlayer);
+      this.stepHTN(a, playerPos, playerLookDir, isDawnOrDay, dt, onDamagePlayer, onShootArrow);
     }
     this.lastHTNMs = performance.now() - tH0;
 
@@ -1558,9 +1641,9 @@ export class AIManager {
         continue;
       }
 
-      // Despawn far idle zombies (§9), distant wild animals, and far fish
+      // Despawn far idle hostiles (§9), distant wild animals, and far fish
       const distP = a.pos.distanceTo(playerPos);
-      if (a.kind === 'zombie' && distP > AI_CONFIG.zombieDespawnDist && this.simTime - a.lastKnownPlayerTime > AI_CONFIG.zombieDespawnIdleSec) {
+      if (isHostileKind(a.kind) && distP > AI_CONFIG.zombieDespawnDist && this.simTime - a.lastKnownPlayerTime > AI_CONFIG.zombieDespawnIdleSec) {
         this.removeAgentScene(a);
         this.agents.splice(i, 1);
         continue;
@@ -1660,7 +1743,7 @@ export class AIManager {
     sunElevation: number,
     renderScale: number
   ): void {
-    const isNight = sunElevation < 0.02;
+    const isNight = sunElevation < -0.04;
     const style = computePreferredStyle(this.playerProfile);
 
     // Pacing aggression adapts to player health/hunger/calm duration & GPU load
@@ -1674,13 +1757,11 @@ export class AIManager {
       this.directorStats.sectorHeat[s] = Math.max(0, this.directorStats.sectorHeat[s] - dt * 0.02);
     }
 
-    // Dynamic zombie budget coupled to GPU renderScale (§10.8)
+    // Dynamic moderated hostile budget (Zombies + Skeletons) coupled to GPU renderScale (§10.8)
     const gpuScaleFactor = renderScale < 0.8 ? 0.55 : 1.0;
-    const nightCap = isNight
-      ? Math.round(clamp((4 + this.directorStats.aggressionLevel * 10) * gpuScaleFactor, 2, AI_CONFIG.maxZombies))
-      : Math.round(2 * gpuScaleFactor);
+    const nightCap = computeHostileNightCap(this.directorStats.aggressionLevel, isNight, gpuScaleFactor);
 
-    const zCount = this.agents.filter((a) => a.kind === 'zombie' && !a.dead).length;
+    const hostileCount = this.agents.filter((a) => isHostileKind(a.kind) && !a.dead).length;
     let animalAgents = this.agents.filter((a) => a.kind === 'animal' && !a.dead);
     let nearbyAnimals = animalAgents.filter((a) => a.pos.distanceTo(playerPos) < 64).length;
     const fishAgents = this.agents.filter((a) => a.kind === 'fish' && !a.dead);
@@ -1829,10 +1910,12 @@ export class AIManager {
 
     this.spawnCheckTimer -= dt;
     if (this.spawnCheckTimer <= 0) {
-      this.spawnCheckTimer = isNight ? 3.5 : 5.0;
+      this.spawnCheckTimer = isNight
+        ? AI_CONFIG.hostileSpawnIntervalNightSec * (0.85 + Math.random() * 0.3)
+        : AI_CONFIG.hostileSpawnIntervalDaySec;
 
-      // Spawn Zombie in balanced cold sector 20-40 blocks away, out of player FOV
-      if (zCount < nightCap) {
+      // Spawn Zombie or Skeleton in balanced cold sector 20-40 blocks away, out of player FOV
+      if (hostileCount < nightCap) {
         // Choose coldest sector not directly in front of player
         let bestSector = 0;
         let bestScore = Infinity;
@@ -1853,9 +1936,13 @@ export class AIManager {
         const sx = playerPos.x + Math.cos(ang) * dist;
         const sz = playerPos.z + Math.sin(ang) * dist;
         const sy = this.world.getSurfaceY(sx, sz);
-        // Daytime spawns only in shade
-        if (isNight || !this.world.isSkyExposed(sx, sy, sz)) {
-          this.spawnZombie(new THREE.Vector3(sx, sy, sz));
+        // Never spawn underwater; daytime spawns only in shade
+        if (sy > WATER_LEVEL && !this.world.isWater(sx, sy, sz) && (isNight || !this.world.isSkyExposed(sx, sy, sz))) {
+          if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
+            this.spawnSkeleton(new THREE.Vector3(sx, sy, sz));
+          } else {
+            this.spawnZombie(new THREE.Vector3(sx, sy, sz));
+          }
           this.directorStats.sectorHeat[bestSector] += 1.0;
           this.directorStats.totalSpawns++;
         }
@@ -1929,7 +2016,10 @@ export class AIManager {
 
   private assignZombiePackRoles(playerPos: THREE.Vector3): void {
     const active = this.agents.filter(
-      (a) => a.kind === 'zombie' && !a.dead && (a.detection > 0.35 || a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Attack')
+      (a) =>
+        (a.kind === 'zombie' || (a.kind === 'skeleton' && a.skeletonWeapon === 'sword')) &&
+        !a.dead &&
+        (a.detection > 0.35 || a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Attack')
     );
     if (active.length < 3) {
       for (const z of active) z.packRole = 'none';
@@ -1954,8 +2044,9 @@ export class AIManager {
     rayBudget: number
   ): number {
     const now = this.simTime;
-    const sightRange = (a.kind === 'zombie' ? AI_CONFIG.zombieSightRange : AI_CONFIG.animalSightRange) * (isNight && a.kind === 'animal' ? 0.55 : 1.0);
-    const fovCos = Math.cos(THREE.MathUtils.degToRad((a.kind === 'zombie' ? AI_CONFIG.zombieFovDeg : AI_CONFIG.animalFovDeg) * 0.5));
+    const hostile = isHostileKind(a.kind);
+    const sightRange = (hostile ? AI_CONFIG.zombieSightRange : AI_CONFIG.animalSightRange) * (isNight && a.kind === 'animal' ? 0.55 : 1.0);
+    const fovCos = Math.cos(THREE.MathUtils.degToRad((hostile ? AI_CONFIG.zombieFovDeg : AI_CONFIG.animalFovDeg) * 0.5));
 
     const toPlayer = new THREE.Vector3().subVectors(playerPos, a.pos);
     const dist = toPlayer.length();
@@ -1966,12 +2057,12 @@ export class AIManager {
     let hasLos = false;
     if (inCone && rayBudget > 0 && !isCreative) {
       rayBudget--;
-      const eyeA = a.pos.clone().add(new THREE.Vector3(0, a.kind === 'zombie' ? 1.5 : 0.7, 0));
+      const eyeA = a.pos.clone().add(new THREE.Vector3(0, hostile ? 1.5 : 0.7, 0));
       const eyeP = playerPos.clone().add(new THREE.Vector3(0, 1.3, 0));
       hasLos = this.world.hasLineOfSight(eyeA, eyeP);
     }
 
-    // Gradual detection meter for Zombies + Horde Rally on full lock
+    // Gradual detection meter for Hostiles + Horde Rally on full lock
     if (hasLos && !isCreative) {
       const rate = 1.0 / THREE.MathUtils.lerp(AI_CONFIG.zombieDetectionCloseSec, AI_CONFIG.zombieDetectionFarSec, clamp(dist / sightRange, 0, 1));
       const prevDet = a.detection;
@@ -2002,7 +2093,7 @@ export class AIManager {
     for (const se of this.soundEvents) {
       if (now - se.timestamp > 2.5) continue;
       const d = a.pos.distanceTo(se.pos);
-      const earScale = a.kind === 'zombie' ? 1.15 : 0.75;
+      const earScale = hostile ? 1.15 : 0.75;
       if (d <= se.radius * earScale) {
         const conf = (1 - d / (se.radius * earScale)) * se.intensity;
         if (conf > bestSoundConf) {
@@ -2015,14 +2106,14 @@ export class AIManager {
     }
     if (bestSoundNode) {
       a.blackboard.sound_node = { value: bestSoundNode, confidence: bestSoundConf, timestamp: now, source: 'hearing' };
-      if (a.kind === 'zombie' && bestSoundConf > 0.45 && (!a.lastKnownPlayerPos || now - a.lastKnownPlayerTime > 4)) {
+      if (hostile && bestSoundConf > 0.45 && (!a.lastKnownPlayerPos || now - a.lastKnownPlayerTime > 4)) {
         a.lastKnownPlayerPos = bestSoundNode;
         a.lastKnownPlayerTime = now;
       }
     }
 
-    // Scent Trail sampling for Zombies (§9 & §10.2)
-    if (a.kind === 'zombie' && !hasLos && !isCreative) {
+    // Scent Trail sampling for Hostiles (§9 & §10.2)
+    if (hostile && !hasLos && !isCreative) {
       let freshest: TrailNode | null = null;
       for (let i = this.playerTrail.length - 1; i >= 0; i--) {
         const tn = this.playerTrail[i];
@@ -2114,7 +2205,7 @@ export class AIManager {
       return;
     }
 
-    // ZOMBIE UTILITY (§10.4)
+    // HOSTILE UTILITY (ZOMBIE & SKELETON) (§10.4)
     const sunExposed = Boolean(a.blackboard.sun_exposed?.value);
     const hasLos = Boolean(a.blackboard.has_los?.value);
     const soundConf = a.blackboard.sound_node?.confidence ?? 0;
@@ -2131,15 +2222,31 @@ export class AIManager {
       a.enclosedTimer = Math.max(0, a.enclosedTimer - 0.2);
     }
 
-    const scores: Record<string, number> = {
-      seek_shade: sunExposed ? 1.85 : 0,
-      siege: !isCreative && a.enclosedTimer >= AI_CONFIG.zombieSiegeDelaySec ? 1.35 : 0,
-      attack: !isCreative && dist <= AI_CONFIG.zombieAttackRange + 0.3 && hasLos ? 1.55 : 0,
-      flank: !isCreative && a.packRole === 'flanker' && dist > 6 && (hasLos || hasRecentMem) ? 1.28 : 0,
-      chase: !isCreative && (a.detection > 0.35 || hasLos || soundConf > 0.6) ? 1.15 * Math.max(a.detection, soundConf) : 0,
-      investigate: !isCreative && (hasRecentMem || soundConf > 0.25 || scentConf > 0.2) ? 0.78 : 0,
-      wander: 0.22,
-    };
+    const isBowSkeleton = a.kind === 'skeleton' && a.skeletonWeapon === 'bow';
+    const scores: Record<string, number> = isBowSkeleton
+      ? {
+          seek_shade: sunExposed ? 1.85 : 0,
+          kite_back: !isCreative && hasLos && dist < AI_CONFIG.skeletonPreferredRangeMin - 1.5 ? 1.62 : 0,
+          shoot_bow:
+            !isCreative &&
+            hasLos &&
+            dist >= AI_CONFIG.skeletonPreferredRangeMin - 1.5 &&
+            dist <= AI_CONFIG.skeletonShootRange
+              ? 1.58
+              : 0,
+          chase: !isCreative && (a.detection > 0.35 || hasLos || soundConf > 0.6) ? 1.15 * Math.max(a.detection, soundConf) : 0,
+          investigate: !isCreative && (hasRecentMem || soundConf > 0.25 || scentConf > 0.2) ? 0.78 : 0,
+          wander: 0.22,
+        }
+      : {
+          seek_shade: sunExposed ? 1.85 : 0,
+          siege: !isCreative && a.kind === 'zombie' && a.enclosedTimer >= AI_CONFIG.zombieSiegeDelaySec ? 1.35 : 0,
+          attack: !isCreative && dist <= AI_CONFIG.zombieAttackRange + 0.3 && hasLos ? 1.55 : 0,
+          flank: !isCreative && a.packRole === 'flanker' && dist > 6 && (hasLos || hasRecentMem) ? 1.28 : 0,
+          chase: !isCreative && (a.detection > 0.35 || hasLos || soundConf > 0.6) ? 1.15 * Math.max(a.detection, soundConf) : 0,
+          investigate: !isCreative && (hasRecentMem || soundConf > 0.25 || scentConf > 0.2) ? 0.78 : 0,
+          wander: 0.22,
+        };
 
     // Anti-repetition penalty (§10.7)
     for (const k of Object.keys(scores)) {
@@ -2156,21 +2263,24 @@ export class AIManager {
       }
     }
 
-    if (now >= a.actionCommitUntil || bestAct === 'seek_shade' || bestAct === 'attack') {
+    const immediateAct = bestAct === 'seek_shade' || bestAct === 'attack' || bestAct === 'shoot_bow' || bestAct === 'kite_back';
+    if (now >= a.actionCommitUntil || immediateAct) {
       if (bestAct !== a.candidateGoal) {
         a.candidateGoal = bestAct;
         a.candidateGoalTime = now;
-      } else if (now - a.candidateGoalTime >= AI_CONFIG.goalSwitchHysteresisSec || bestAct === 'attack' || bestAct === 'seek_shade') {
+      } else if (now - a.candidateGoalTime >= AI_CONFIG.goalSwitchHysteresisSec || immediateAct) {
+        if (a.currentAction !== bestAct) {
+          a.htnQueue = [];
+        }
         a.currentAction = bestAct;
         a.currentGoal = bestAct;
         a.actionCommitUntil = now + AI_CONFIG.actionMinCommitSec;
         if (bestAct === 'seek_shade') a.zombieState = sunExposed && a.burning ? 'Burn' : 'Retreat';
         else if (bestAct === 'siege') a.zombieState = 'Siege';
-        else if (bestAct === 'attack') a.zombieState = 'Attack';
-        else if (bestAct === 'chase' || bestAct === 'flank') a.zombieState = 'Hunt';
+        else if (bestAct === 'attack' || bestAct === 'shoot_bow') a.zombieState = 'Attack';
+        else if (bestAct === 'chase' || bestAct === 'flank' || bestAct === 'kite_back') a.zombieState = 'Hunt';
         else if (bestAct === 'investigate') a.zombieState = soundConf > 0.45 ? 'Investigate' : 'Suspicious';
         else a.zombieState = 'Wander';
-        a.htnQueue = [];
       }
     }
   }
@@ -2181,7 +2291,8 @@ export class AIManager {
     playerLookDir: THREE.Vector3,
     isDawnOrDay: boolean,
     dt: number,
-    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void
+    onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void,
+    onShootArrow?: (origin: THREE.Vector3, dir: THREE.Vector3, speed: number, damage: number, agentId: number) => void
   ): void {
     // Build HTN task list if empty or precondition broken (§10.5)
     if (a.htnQueue.length === 0) {
@@ -2190,6 +2301,7 @@ export class AIManager {
     const task = a.htnQueue[0];
     if (!task) return;
     if (!task.precondition()) {
+      a.bowDrawTimer = 0;
       a.htnQueue = this.buildHTNPlan(a, playerPos, playerLookDir, isDawnOrDay);
       return;
     }
@@ -2197,13 +2309,14 @@ export class AIManager {
     // Execute current HTN task
     if (task.name === 'AttackPlayer') {
       const dist = a.pos.distanceTo(playerPos);
+      const isSwordSkeleton = a.kind === 'skeleton' && a.skeletonWeapon === 'sword';
       if (a.attackWindup > 0) {
         a.attackWindup -= dt;
         if (a.attackWindup <= 0) {
           if (dist <= AI_CONFIG.zombieAttackRange + 0.85) {
-            a.attackCooldown = AI_CONFIG.zombieAttackCooldownSec;
+            a.attackCooldown = isSwordSkeleton ? 0.9 : AI_CONFIG.zombieAttackCooldownSec;
             a.callAnimTimer = 0.24;
-            onDamagePlayer(3.5, a.pos);
+            onDamagePlayer(isSwordSkeleton ? AI_CONFIG.skeletonSwordDamage : 3.5, a.pos);
             a.tacticPenalty.attack = this.simTime + 2.0;
           } else {
             a.htnQueue.shift();
@@ -2212,12 +2325,63 @@ export class AIManager {
         return;
       }
       if (dist <= AI_CONFIG.zombieAttackRange + 0.35 && a.attackCooldown <= 0) {
-        // Begin visible 0.28s overhead strike windup telegraph
-        a.attackWindup = 0.28;
+        // Begin visible overhead strike windup telegraph
+        a.attackWindup = isSwordSkeleton ? 0.24 : 0.28;
         a.callAnimTimer = 0.32;
-        this.audio.playZombieGrowl(a.pos);
+        if (a.kind === 'skeleton') {
+          this.audio.playSkeletonRattle(a.pos);
+        } else {
+          this.audio.playZombieGrowl(a.pos);
+        }
       } else if (dist > AI_CONFIG.zombieAttackRange + 0.55) {
         a.htnQueue.shift(); // Repair plan by dropping attack and moving closer
+      }
+      return;
+    }
+
+    if (task.name === 'ShootArrowAtPlayer') {
+      const dist = a.pos.distanceTo(playerPos);
+      const hasLos = Boolean(a.blackboard.has_los?.value);
+      if (!hasLos || dist > AI_CONFIG.skeletonShootRange + 2.0 || dist < AI_CONFIG.skeletonPreferredRangeMin - 2.0) {
+        a.bowDrawTimer = 0;
+        a.htnQueue.shift();
+        return;
+      }
+      // Aim directly at player while drawing
+      const targetYaw = Math.atan2(playerPos.x - a.pos.x, playerPos.z - a.pos.z);
+      let diff = targetYaw - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 8);
+
+      if (a.attackCooldown <= 0) {
+        const prevDraw = a.bowDrawTimer;
+        a.bowDrawTimer += dt;
+        if (prevDraw === 0) {
+          this.audio.playBowDraw(a.pos);
+        }
+        if (a.bowDrawTimer >= AI_CONFIG.skeletonDrawDurationSec) {
+          a.bowDrawTimer = 0;
+          a.attackCooldown = AI_CONFIG.skeletonShootCooldownSec * (0.85 + Math.random() * 0.3);
+          a.callAnimTimer = 0.25;
+
+          const origin = new THREE.Vector3(a.pos.x, a.pos.y + 1.48, a.pos.z);
+          const aimTarget = new THREE.Vector3(
+            playerPos.x,
+            playerPos.y + 1.12 + dist * 0.048,
+            playerPos.z
+          );
+          const dir = aimTarget.sub(origin).normalize();
+          // Fair slight spread so strafing players can dodge
+          dir.x += (Math.random() - 0.5) * 0.085;
+          dir.y += (Math.random() - 0.5) * 0.045;
+          dir.z += (Math.random() - 0.5) * 0.085;
+          dir.normalize();
+
+          this.audio.playBowShoot(0.85, origin);
+          this.emitSound(origin, 'bow_shoot', 0.9, a.id);
+          onShootArrow?.(origin, dir, 24.0, AI_CONFIG.skeletonArrowDamage, a.id);
+        }
       }
       return;
     }
@@ -2248,14 +2412,15 @@ export class AIManager {
         a.lastPathGoal = task.targetPos.clone();
         a.lastPathWorldVer = this.world.worldVersion;
         a.stuckTimer = 0;
+        const hostile = isHostileKind(a.kind);
         this.pathServer.requestPath({
           agentId: a.id,
           start: a.pos.clone(),
           goal: task.targetPos.clone(),
-          allowDig: a.kind === 'zombie',
-          allowTwoBlockDrop: a.kind === 'zombie',
+          allowDig: false,
+          allowTwoBlockDrop: hostile,
           dangerMap: a.dangerMap,
-          priority: a.kind === 'zombie' ? (a.zombieState === 'Hunt' || a.zombieState === 'Siege' ? 10 : 5) : (a.currentAction === 'flee' ? 9 : 3),
+          priority: hostile ? (a.zombieState === 'Hunt' || a.zombieState === 'Siege' ? 10 : 5) : (a.currentAction === 'flee' ? 9 : 3),
           callback: (path) => {
             if (path && path.length > 0) {
               a.path = path;
@@ -2342,12 +2507,39 @@ export class AIManager {
       return [{ name: 'WanderMove', targetPos: new THREE.Vector3(wx + 0.5, this.world.getSurfaceY(wx, wz), wz + 0.5), precondition: () => true, startedAt: now }];
     }
 
-    // ZOMBIE HTN PLANS (§10.5)
+    // HOSTILE HTN PLANS (ZOMBIE & SKELETON) (§10.5)
     if (a.currentAction === 'seek_shade') {
       const shadePos = this.findNearestShade(a.pos);
       if (shadePos) {
         return [{ name: 'MoveToShade', targetPos: shadePos, precondition: () => true, startedAt: now }];
       }
+    }
+    if (a.currentAction === 'shoot_bow') {
+      return [
+        {
+          name: 'ShootArrowAtPlayer',
+          precondition: () =>
+            Boolean(a.blackboard.has_los?.value) &&
+            a.pos.distanceTo(playerPos) <= AI_CONFIG.skeletonShootRange + 2.0,
+          startedAt: now,
+        },
+      ];
+    }
+    if (a.currentAction === 'kite_back') {
+      const away = new THREE.Vector3().subVectors(a.pos, playerPos).setY(0);
+      if (away.lengthSq() < 0.01) away.set(1, 0, 0);
+      away.normalize();
+      const perp = new THREE.Vector3(-away.z, 0, away.x).multiplyScalar((a.id % 2 === 0 ? 1 : -1) * 3.0);
+      const kitePt = a.pos.clone().addScaledVector(away, 7.5).add(perp);
+      kitePt.y = this.world.getSurfaceY(kitePt.x, kitePt.z);
+      return [
+        {
+          name: 'KiteBack',
+          targetPos: kitePt,
+          precondition: () => a.pos.distanceTo(playerPos) < AI_CONFIG.skeletonPreferredRangeMin + 1.5,
+          startedAt: now,
+        },
+      ];
     }
     if (a.currentAction === 'attack') {
       return [{ name: 'AttackPlayer', precondition: () => a.pos.distanceTo(playerPos) <= AI_CONFIG.zombieAttackRange + 0.6, startedAt: now }];
@@ -2432,12 +2624,13 @@ export class AIManager {
     a.callAnimTimer = Math.max(0, a.callAnimTimer - dt);
     a.eatAnimTimer = Math.max(0, a.eatAnimTimer - dt);
 
-    // Periodic ambient animal/zombie vocalization
+    // Periodic ambient animal/zombie/skeleton vocalization
     if (this.simTime >= a.nextCallTime && !a.sleepPhase) {
       a.nextCallTime = this.simTime + (a.kind === 'animal' ? 7 + Math.random() * 14 : 6 + Math.random() * 11);
       a.callAnimTimer = 0.4;
       if (a.pos.distanceTo(playerPos) < 30) {
         if (a.kind === 'animal') this.audio.playAnimalSound(a.species as AnimalSpecies, a.pos, a.panicUntil > this.simTime);
+        else if (a.kind === 'skeleton') this.audio.playSkeletonRattle(a.pos);
         else this.audio.playZombieGrowl(a.pos);
       }
     }
@@ -2453,8 +2646,8 @@ export class AIManager {
       }
     }
 
-    // Zombie Sunlight Burning (§9)
-    if (a.kind === 'zombie') {
+    // Undead (Zombie & Skeleton) Sunlight Burning (§9)
+    if (isHostileKind(a.kind)) {
       const sunExposed = isDawnOrDay && this.world.isSkyExposed(a.pos.x, a.pos.y + 1.5, a.pos.z);
       a.burning = sunExposed;
       if (sunExposed) {
@@ -2507,7 +2700,8 @@ export class AIManager {
       this.audio.playZombieGrowl(a.pos);
     }
 
-    if (!a.sleepPhase && a.htnQueue[0]?.name !== 'GrazeGrass' && a.path.length > 0 && a.pathIndex < a.path.length) {
+    const isShootingBow = a.kind === 'skeleton' && a.htnQueue[0]?.name === 'ShootArrowAtPlayer';
+    if (!a.sleepPhase && !isShootingBow && a.htnQueue[0]?.name !== 'GrazeGrass' && a.path.length > 0 && a.pathIndex < a.path.length) {
       const wp = a.path[a.pathIndex];
       const dx = wp.x - a.pos.x;
       const dz = wp.z - a.pos.z;
@@ -2515,22 +2709,35 @@ export class AIManager {
       if (distWp < 0.65 && a.pathIndex < a.path.length - 1) {
         a.pathIndex++;
       } else if (distWp > 0.15) {
-        moveSpeed =
-          a.kind === 'zombie'
-            ? isLunging
-              ? 4.35
-              : a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Burn'
-              ? 3.45
-              : 1.75
-            : a.currentAction === 'flee'
-            ? 4.6
-            : 1.65;
+        if (a.kind === 'skeleton') {
+          moveSpeed =
+            a.skeletonWeapon === 'sword' && (a.zombieState === 'Hunt' || a.zombieState === 'Attack' || a.zombieState === 'Burn')
+              ? 3.85
+              : a.zombieState === 'Hunt' || a.zombieState === 'Burn' || a.zombieState === 'Retreat'
+              ? 2.95
+              : 1.75;
+        } else if (a.kind === 'zombie') {
+          moveSpeed = isLunging
+            ? 4.35
+            : a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Burn'
+            ? 3.45
+            : 1.75;
+        } else {
+          moveSpeed = a.currentAction === 'flee' ? 4.6 : 1.65;
+        }
         desiredVx = (dx / distWp) * moveSpeed;
         desiredVz = (dz / distWp) * moveSpeed;
       }
     }
 
-    // Zombie post-hit strafe dodge (§9)
+    // Subtle lateral strafe while bow skeleton holds aim so it feels tactical
+    if (isShootingBow && a.bowDrawTimer > 0) {
+      const side = a.id % 2 === 0 ? 1 : -1;
+      desiredVx += -Math.cos(a.yaw) * side * 0.95;
+      desiredVz += Math.sin(a.yaw) * side * 0.95;
+    }
+
+    // Hostile post-hit strafe dodge (§9)
     if (a.strafeTimer > 0) {
       a.strafeTimer -= dt;
       const perpX = -Math.cos(a.yaw) * a.strafeDir * 2.8;
@@ -2554,53 +2761,13 @@ export class AIManager {
       }
     }
 
-    // Stuck detection + Zombie Digging / Pillaring (§9)
+    // Stuck detection (Zombies and Skeletons do NOT destroy or place blocks)
     if (moveSpeed > 0.2) {
       if (a.pos.distanceTo(a.lastProgressPos) > 0.35) {
         a.lastProgressPos.copy(a.pos);
         a.stuckTimer = 0;
       } else {
         a.stuckTimer += dt;
-      }
-
-      if (a.kind === 'zombie') {
-        const frontX = Math.floor(a.pos.x + Math.sin(a.yaw) * 0.85);
-        const frontZ = Math.floor(a.pos.z + Math.cos(a.yaw) * 0.85);
-        const feetY = Math.floor(a.pos.y);
-        const bFeet = this.world.getBlock(frontX, feetY, frontZ);
-        const bHead = this.world.getBlock(frontX, feetY + 1, frontZ);
-        const bTwoUp = this.world.getBlock(frontX, feetY + 2, frontZ);
-
-        // 2-block wall pillaring if blocked by 2+ solid blocks & has pillar blocks
-        if (bFeet !== BLOCK_IDS.AIR && bHead !== BLOCK_IDS.AIR && bTwoUp === BLOCK_IDS.AIR && a.pillarBlocks > 0 && a.onGround && a.stuckTimer > 0.65) {
-          a.vel.y = 7.2;
-          a.onGround = false;
-          this.world.setBlock(Math.floor(a.pos.x), feetY, Math.floor(a.pos.z), BLOCK_IDS.DIRT, true, false);
-          a.pos.y = feetY + 1.05;
-          a.pillarBlocks--;
-          a.stuckTimer = 0;
-        } else {
-          // Soft-block digging
-          const digY = bHead !== BLOCK_IDS.AIR ? feetY + 1 : bFeet !== BLOCK_IDS.AIR ? feetY : -1;
-          if (digY >= 0) {
-            const bid = this.world.getBlock(frontX, digY, frontZ);
-            if (SOFT_DIGGABLE_BLOCKS.has(bid)) {
-              const prevProg = a.digProgress;
-              a.digProgress += dt / Math.max(0.35, BLOCKS[bid].hardness * 1.15);
-              a.callAnimTimer = 0.2;
-              if (Math.floor(a.digProgress * 3.5) > Math.floor(prevProg * 3.5)) {
-                this.particles.spawnBurst(frontX + 0.5, digY + 0.5, frontZ + 0.5, new THREE.Color(0x9a8268), 4, 1.8, 0.1);
-                this.audio.playBlockHit(BLOCKS[bid].materialClass, a.digProgress * 0.7, new THREE.Vector3(frontX + 0.5, digY + 0.5, frontZ + 0.5));
-              }
-              if (a.digProgress >= 1.0) {
-                a.digProgress = 0;
-                this.world.setBlock(frontX, digY, frontZ, BLOCK_IDS.AIR, true, false);
-                this.particles.spawnBurst(frontX + 0.5, digY + 0.5, frontZ + 0.5, new THREE.Color(0x9a8268), 9, 2.4, 0.12);
-                this.audio.playBlockHit(BLOCKS[bid].materialClass, 1.0, new THREE.Vector3(frontX + 0.5, digY + 0.5, frontZ + 0.5));
-              }
-            }
-          }
-        }
       }
     } else {
       a.stuckTimer = 0;
@@ -2677,9 +2844,15 @@ export class AIManager {
       }
     }
 
-    // Smooth yaw orientation
+    // Smooth yaw orientation (keep bow skeletons facing target while aiming/kiting)
     const horizSpeed = Math.hypot(a.vel.x, a.vel.z);
-    if (horizSpeed > 0.2) {
+    if (isShootingBow) {
+      const aimYaw = Math.atan2(playerPos.x - a.pos.x, playerPos.z - a.pos.z);
+      let diff = aimYaw - a.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a.yaw += diff * Math.min(1, dt * 10);
+    } else if (horizSpeed > 0.2) {
       const targetYaw = Math.atan2(a.vel.x, a.vel.z);
       let diff = targetYaw - a.yaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
@@ -2784,29 +2957,85 @@ export class AIManager {
       }
       if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = a.callAnimTimer > 0 ? 0.35 : 0.08 + Math.sin(t * 2) * 0.04;
 
-      // Zombie arms: overhead windup telegraph, raised reach when hunting/lunging, flailing when burning
+      // Zombie / Skeleton arms
       const windupRaised = a.attackWindup > 0 ? -0.95 * (1 - a.attackWindup / 0.28) : 0;
       const attackSwing = a.attackCooldown > 0.65 ? Math.sin((1 - a.attackCooldown) * 18) * 1.15 : 0;
       if (a.rig.torso instanceof THREE.Group) {
         a.rig.torso.rotation.x = THREE.MathUtils.lerp(
           a.rig.torso.rotation.x,
-          isLunging ? 0.26 : a.zombieState === 'Hunt' ? 0.16 : 0.08,
+          a.kind === 'skeleton'
+            ? a.skeletonWeapon === 'bow' && (isShootingBow || a.bowDrawTimer > 0)
+              ? 0.04
+              : 0.1
+            : isLunging
+            ? 0.26
+            : a.zombieState === 'Hunt'
+            ? 0.16
+            : 0.08,
           Math.min(1, dt * 7)
         );
       }
-      a.rig.arms.forEach((arm, idx) => {
-        if (a.burning) {
-          arm.shoulder.rotation.x = -2.2 + Math.sin(t * 16 + idx * 2) * 0.8;
-        } else if (a.attackWindup > 0) {
-          arm.shoulder.rotation.x = -1.55 + windupRaised;
-          if (arm.elbow) arm.elbow.rotation.x = -0.55;
-        } else if (a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Attack') {
-          arm.shoulder.rotation.x = -1.45 + attackSwing + Math.sin(t * 4 + idx) * 0.12;
-          if (arm.elbow) arm.elbow.rotation.x = -0.35;
-        } else {
-          arm.shoulder.rotation.x = Math.sin(a.walkPhase + idx * Math.PI) * 0.35;
-        }
-      });
+
+      if (a.kind === 'skeleton' && a.skeletonWeapon === 'bow') {
+        const aiming = isShootingBow || a.bowDrawTimer > 0 || (a.zombieState === 'Hunt' && zombieHasLos);
+        const drawFrac = clamp(a.bowDrawTimer / AI_CONFIG.skeletonDrawDurationSec, 0, 1);
+        a.rig.arms.forEach((arm, idx) => {
+          if (a.burning) {
+            arm.shoulder.rotation.set(-2.2 + Math.sin(t * 16 + idx * 2) * 0.8, 0, 0);
+          } else if (aiming) {
+            if (idx === 0) {
+              // Right arm holds bow extended toward player
+              arm.shoulder.rotation.set(-Math.PI * 0.52, 0.08, 0);
+              if (arm.elbow) arm.elbow.rotation.x = -0.15;
+            } else {
+              // Left arm draws bowstring back across chest
+              arm.shoulder.rotation.set(-Math.PI * 0.48, -0.35 - drawFrac * 0.28, 0);
+              if (arm.elbow) arm.elbow.rotation.x = -0.45 - drawFrac * 0.45;
+            }
+          } else {
+            arm.shoulder.rotation.set(Math.sin(a.walkPhase + idx * Math.PI) * 0.38, 0, 0);
+            if (arm.elbow) arm.elbow.rotation.x = -0.15;
+          }
+        });
+      } else if (a.kind === 'skeleton' && a.skeletonWeapon === 'sword') {
+        a.rig.arms.forEach((arm, idx) => {
+          if (a.burning) {
+            arm.shoulder.rotation.set(-2.2 + Math.sin(t * 16 + idx * 2) * 0.8, 0, 0);
+          } else if (idx === 0) {
+            // Sword arm: poised slash stance, overhead telegraph on windup, snappy chop on attack
+            if (a.attackWindup > 0) {
+              arm.shoulder.rotation.set(-2.15 + windupRaised * 0.5, 0, 0.15);
+              if (arm.elbow) arm.elbow.rotation.x = -0.4;
+            } else if (a.attackCooldown > 0.55) {
+              arm.shoulder.rotation.set(-0.55 + attackSwing * 0.6, 0, -0.1);
+              if (arm.elbow) arm.elbow.rotation.x = -0.15;
+            } else if (a.zombieState === 'Hunt' || a.zombieState === 'Attack') {
+              arm.shoulder.rotation.set(-1.12 + Math.sin(t * 5) * 0.12, 0, 0.12);
+              if (arm.elbow) arm.elbow.rotation.x = -0.38;
+            } else {
+              arm.shoulder.rotation.set(Math.sin(a.walkPhase) * 0.35 - 0.2, 0, 0);
+              if (arm.elbow) arm.elbow.rotation.x = -0.15;
+            }
+          } else {
+            arm.shoulder.rotation.set(Math.sin(a.walkPhase + Math.PI) * 0.45, 0, -0.1);
+            if (arm.elbow) arm.elbow.rotation.x = -0.2;
+          }
+        });
+      } else {
+        a.rig.arms.forEach((arm, idx) => {
+          if (a.burning) {
+            arm.shoulder.rotation.x = -2.2 + Math.sin(t * 16 + idx * 2) * 0.8;
+          } else if (a.attackWindup > 0) {
+            arm.shoulder.rotation.x = -1.55 + windupRaised;
+            if (arm.elbow) arm.elbow.rotation.x = -0.55;
+          } else if (a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Attack') {
+            arm.shoulder.rotation.x = -1.45 + attackSwing + Math.sin(t * 4 + idx) * 0.12;
+            if (arm.elbow) arm.elbow.rotation.x = -0.35;
+          } else {
+            arm.shoulder.rotation.x = Math.sin(a.walkPhase + idx * Math.PI) * 0.35;
+          }
+        });
+      }
     }
   }
 
@@ -3628,6 +3857,21 @@ export class AIManager {
       const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.22, 0));
       const count = a.species === 'seagull' ? 1 + (Math.random() < 0.55 ? 1 : 0) : 1;
       this.spawnDroppedItem('feather', count, dropPos, createItemMeshFn('feather'));
+    } else if (a.kind === 'skeleton') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.45, 0));
+      if (a.skeletonWeapon === 'bow') {
+        const arrowCount = 1 + (Math.random() < 0.55 ? 1 : 0);
+        this.spawnDroppedItem('arrow', arrowCount, dropPos, createItemMeshFn('arrow'));
+        if (Math.random() < 0.35) {
+          const extra = Math.random() < 0.5 ? 'flint' : 'sticks';
+          this.spawnDroppedItem(extra, 1, dropPos.clone().add(new THREE.Vector3(0.2, 0, 0)), createItemMeshFn(extra));
+        }
+      } else {
+        this.spawnDroppedItem('sticks', 1 + (Math.random() < 0.45 ? 1 : 0), dropPos, createItemMeshFn('sticks'));
+        if (Math.random() < 0.5) {
+          this.spawnDroppedItem('flint', 1, dropPos.clone().add(new THREE.Vector3(-0.2, 0, 0)), createItemMeshFn('flint'));
+        }
+      }
     }
     this.particles.spawnBurst(a.pos.x, a.pos.y + 0.6, a.pos.z, new THREE.Color(0.85, 0.85, 0.85), 10, 2.2, 0.16);
     this.removeAgentScene(a);
@@ -3645,6 +3889,7 @@ export class AIManager {
   public getDebugSnapshot(playerPos: THREE.Vector3): AIDebugSnapshot {
     let animals = 0;
     let zombies = 0;
+    let skeletons = 0;
     let hunting = 0;
     let sieging = 0;
     const animalActs: Record<string, number> = {};
@@ -3658,7 +3903,8 @@ export class AIManager {
         animals++;
         animalActs[a.currentAction] = (animalActs[a.currentAction] || 0) + 1;
       } else {
-        zombies++;
+        if (a.kind === 'skeleton') skeletons++;
+        else zombies++;
         zombieActs[a.currentAction] = (zombieActs[a.currentAction] || 0) + 1;
         if (a.zombieState === 'Hunt' || a.zombieState === 'Attack') hunting++;
         if (a.zombieState === 'Siege') sieging++;
@@ -3674,9 +3920,10 @@ export class AIManager {
       Object.entries(m).sort((x, y) => y[1] - x[1])[0]?.[0] ?? 'idle';
 
     return {
-      totalAgents: animals + zombies,
+      totalAgents: animals + zombies + skeletons,
       animalCount: animals,
       zombieCount: zombies,
+      skeletonCount: skeletons,
       huntingCount: hunting,
       siegingCount: sieging,
       topAnimalAction: topKey(animalActs),
@@ -3689,11 +3936,14 @@ export class AIManager {
       closestAgentDump: closest
         ? {
             id: closest.id,
-            label: `${closest.species}${closest.isBaby ? ' (Jungtier)' : ''}`,
+            label:
+              closest.kind === 'skeleton'
+                ? `skeleton (${closest.skeletonWeapon === 'bow' ? 'Bogen' : 'Schwert'})`
+                : `${closest.species}${closest.isBaby ? ' (Jungtier)' : ''}`,
             goal: closest.currentGoal,
             action: closest.currentAction,
             role:
-              closest.kind === 'zombie'
+              isHostileKind(closest.kind)
                 ? `${closest.zombieState} / ${closest.packRole}`
                 : closest.kind === 'turtle' && closest.turtle
                   ? getTurtlePhaseLabel(closest.turtle.phase, 'de')

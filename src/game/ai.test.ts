@@ -389,3 +389,74 @@ test('stepBirdFlight simulates seagull soaring/gliding and songbird bounding fli
   });
   assert.ok(Math.abs(waterAvoid.yawTurnRate) >= 2.0, 'Songbird should turn sharply away from open ocean');
 });
+
+test('Zombies never path/dig through soft dirt walls, night spawns are moderated, and skeletons are configured', async () => {
+  const { AI_CONFIG } = await import('./constants');
+  const { computeHostileNightCap, getMeleeDamage } = await import('./rules');
+
+  // 1. Moderated night spawning parameters
+  assert.ok(AI_CONFIG.hostileSpawnIntervalNightSec >= 10.0, 'Night hostile spawn interval should be moderated (>= 10s)');
+  assert.ok(AI_CONFIG.maxHostiles <= 12, 'Max simultaneous hostiles should be bounded');
+  assert.ok(AI_CONFIG.skeletonSpawnChance > 0 && AI_CONFIG.skeletonSpawnChance < 1);
+  assert.ok(AI_CONFIG.skeletonBowChance > 0 && AI_CONFIG.skeletonBowChance < 1);
+  const lowAggCap = computeHostileNightCap(0.2, true, 1.0);
+  const highAggCap = computeHostileNightCap(1.0, true, 1.0);
+  assert.ok(lowAggCap >= 2 && lowAggCap <= 4, `Expected calm night cap 2..4, got ${lowAggCap}`);
+  assert.ok(highAggCap >= 5 && highAggCap <= 7, `Expected peak night cap 5..7, got ${highAggCap}`);
+  assert.equal(computeHostileNightCap(1.0, false, 1.0), 1, 'Daytime shade cap should be at most 1');
+
+  // 2. PathServer routes AROUND soft dirt wall even when allowDig=true is passed (no block destruction)
+  const ps = new PathServer();
+  const dirtWall = new Set<string>();
+  for (let z = -2; z <= 2; z++) {
+    dirtWall.add(`4,${z}`);
+  }
+  const dirtWorld = {
+    worldVersion: 1,
+    playerPlacedBlocks: new Set<string>(),
+    isSolid(wx: number, wy: number, wz: number): boolean {
+      const bx = Math.floor(wx);
+      const by = Math.floor(wy);
+      const bz = Math.floor(wz);
+      if (by < 30) return true;
+      return dirtWall.has(`${bx},${bz}`) && by >= 30 && by <= 32;
+    },
+    getBlock(wx: number, wy: number, wz: number): number {
+      const bx = Math.floor(wx);
+      const by = Math.floor(wy);
+      const bz = Math.floor(wz);
+      if (by < 30) return BLOCK_IDS.GRASS_BLOCK;
+      if (dirtWall.has(`${bx},${bz}`) && by >= 30 && by <= 32) return BLOCK_IDS.DIRT;
+      return BLOCK_IDS.AIR;
+    },
+  };
+
+  const path = ps.findPathHPA(
+    dirtWorld as never,
+    {
+      agentId: 99,
+      start: new THREE.Vector3(1.5, 30, 0.5),
+      goal: new THREE.Vector3(7.5, 30, 0.5),
+      allowDig: true,
+      allowTwoBlockDrop: true,
+      dangerMap: [],
+      priority: 10,
+      callback: () => {},
+    },
+    10
+  );
+
+  assert.ok(path !== null && path.length >= 2);
+  for (const pt of path) {
+    const bx = Math.floor(pt.x);
+    const bz = Math.floor(pt.z);
+    assert.equal(dirtWall.has(`${bx},${bz}`), false, `Hostile path should never cut through dirt wall cell (${bx},${bz})`);
+  }
+
+  // 3. Skeleton melee combat & profile tracking
+  assert.ok(getMeleeDamage('sword', 'skeleton') >= 9);
+  const prof = createDefaultProfile();
+  prof.skeletonsKilled = 6;
+  assert.equal(computePreferredStyle(prof), 'fighter');
+});
+

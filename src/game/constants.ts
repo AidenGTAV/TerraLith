@@ -15,6 +15,45 @@ export const SPRINT_SPEED = 7.1;
 export const FLY_SPEED = 11.5;
 export const MAX_STACK = 64;
 export const SAVE_STORAGE_KEY = 'terralith_save_v1';
+export const WORLDS_STORAGE_KEY = 'terralith_worlds_v1';
+export const SETTINGS_STORAGE_KEY = 'terralith_settings_v1';
+
+export type KeyAction =
+  | 'moveForward'
+  | 'moveBackward'
+  | 'moveLeft'
+  | 'moveRight'
+  | 'jump'
+  | 'sprint'
+  | 'sneak'
+  | 'inventory'
+  | 'togglePerspective'
+  | 'toggleMute'
+  | 'toggleHud'
+  | 'screenshot'
+  | 'toggleDebug'
+  | 'cycleQuality'
+  | 'toggleAiDebug';
+
+export type KeyBindings = Record<KeyAction, string>;
+
+export const DEFAULT_KEY_BINDINGS: KeyBindings = {
+  moveForward: 'KeyW',
+  moveBackward: 'KeyS',
+  moveLeft: 'KeyA',
+  moveRight: 'KeyD',
+  jump: 'Space',
+  sprint: 'ShiftLeft',
+  sneak: 'ControlLeft',
+  inventory: 'KeyE',
+  togglePerspective: 'F5',
+  toggleMute: 'KeyM',
+  toggleHud: 'F1',
+  screenshot: 'F2',
+  toggleDebug: 'F3',
+  cycleQuality: 'F4',
+  toggleAiDebug: 'F6',
+};
 
 export type GameMode = 'survival' | 'creative';
 export type Language = 'de' | 'en';
@@ -51,6 +90,8 @@ export const BLOCK_IDS = {
   BLUEBELL: 26,
   CACTUS: 27,
   SNOW_LAYER: 28,
+  COAL_ORE: 29,
+  TORCH: 30,
 } as const;
 
 export type BlockId = (typeof BLOCK_IDS)[keyof typeof BLOCK_IDS];
@@ -117,6 +158,8 @@ export const TILE_INDEX = {
   CACTUS_SIDE: 34,
   CACTUS_TOP: 35,
   SNOW: 36,
+  COAL_ORE: 37,
+  TORCH: 38,
 } as const;
 
 export const BLOCKS: Record<number, BlockDef> = {
@@ -636,6 +679,42 @@ export const BLOCKS: Record<number, BlockDef> = {
     tileSide: TILE_INDEX.SNOW,
     tileBottom: TILE_INDEX.SNOW,
   },
+  [BLOCK_IDS.COAL_ORE]: {
+    id: BLOCK_IDS.COAL_ORE,
+    key: 'coal_ore',
+    name: 'Kohleerz',
+    description: 'Dunkle Steinkohleadern im Gestein. Benötigt eine Spitzhacke und liefert Kohle.',
+    hardness: 3.4,
+    requiredTool: 'pickaxe',
+    drop: 'coal',
+    transparent: false,
+    crossBillboard: false,
+    solid: true,
+    gravity: false,
+    materialClass: 'stone',
+    placeable: true,
+    tileTop: TILE_INDEX.COAL_ORE,
+    tileSide: TILE_INDEX.COAL_ORE,
+    tileBottom: TILE_INDEX.COAL_ORE,
+  },
+  [BLOCK_IDS.TORCH]: {
+    id: BLOCK_IDS.TORCH,
+    key: 'torch',
+    name: 'Fackel',
+    description: 'Leuchtende Holz-Fackel für dunkle Nächte und Höhlen. Auf Boden oder an Wänden platzierbar.',
+    hardness: 0.06,
+    requiredTool: 'none',
+    drop: 'torch',
+    transparent: true,
+    crossBillboard: false,
+    solid: false,
+    gravity: false,
+    materialClass: 'wood',
+    placeable: true,
+    tileTop: TILE_INDEX.TORCH,
+    tileSide: TILE_INDEX.TORCH,
+    tileBottom: TILE_INDEX.TORCH,
+  },
 };
 
 export const FLOWER_BLOCK_IDS: BlockId[] = [
@@ -681,7 +760,7 @@ export const PLACEABLE_BLOCK_IDS: BlockId[] = [
 ];
 
 export type ItemCategory = 'block' | 'material' | 'tool' | 'armor' | 'food' | 'vehicle';
-export type ToolKind = 'pickaxe' | 'axe' | 'sword' | 'shovel';
+export type ToolKind = 'pickaxe' | 'axe' | 'sword' | 'shovel' | 'bow';
 export type ArmorSlot = 'helmet' | 'chestplate' | 'leggings' | 'boots';
 export type ArmorTier = 'leaf' | 'stick' | 'leather' | 'stone';
 
@@ -874,9 +953,33 @@ export const ITEMS: Record<string, ItemDef> = {
   charcoal: {
     id: 'charcoal',
     name: 'Holzkohle',
-    description: 'Effizienter Brennstoff aus verkohltem Stammholz (brennt 40s im Ofen).',
+    description: 'Effizienter Brennstoff aus verkohltem Stammholz (brennt 40s im Ofen; für Fackeln geeignet).',
     category: 'material',
     maxStack: 64,
+  },
+  coal_ore: {
+    id: 'coal_ore',
+    name: 'Kohleerz',
+    description: 'Gesteinsblock mit glänzenden Kohleadern. Mit Spitzhacke abbauen für Kohle.',
+    category: 'block',
+    blockId: BLOCK_IDS.COAL_ORE,
+    maxStack: 64,
+  },
+  coal: {
+    id: 'coal',
+    name: 'Kohle',
+    description: 'Energiereiche Steinkohle aus Kohleerz (brennt 50s im Ofen; für Fackeln).',
+    category: 'material',
+    maxStack: 64,
+  },
+  torch: {
+    id: 'torch',
+    name: 'Fackel',
+    description: 'Warme Lichtquelle für Nacht und Höhlen. Auf Boden oder an Wänden platzierbar.',
+    category: 'block',
+    blockId: BLOCK_IDS.TORCH,
+    maxStack: 64,
+    rareGlow: true,
   },
   wooden_pickaxe: {
     id: 'wooden_pickaxe',
@@ -961,7 +1064,7 @@ export const ITEMS: Record<string, ItemDef> = {
   sword: {
     id: 'sword',
     name: 'Steinschwert',
-    description: 'Geschliffene Klinge mit erhöhtem Schaden gegen Zombies.',
+    description: 'Geschliffene Klinge mit erhöhtem Schaden gegen Zombies und Skelette.',
     category: 'tool',
     toolKind: 'sword',
     maxStack: 1,
@@ -969,6 +1072,31 @@ export const ITEMS: Record<string, ItemDef> = {
     miningMultiplier: 1.3,
     maxDurability: 132,
     rareGlow: true,
+  },
+  bow: {
+    id: 'bow',
+    name: 'Bogen',
+    description: 'Handgefertigter Jagdbogen. Rechtsklick halten zum Spannen, loslassen zum Schießen (benötigt Pfeile).',
+    category: 'tool',
+    toolKind: 'bow',
+    maxStack: 1,
+    attackDamage: 2,
+    maxDurability: 160,
+    rareGlow: true,
+  },
+  flint: {
+    id: 'flint',
+    name: 'Flint',
+    description: 'Scharfkantiger Feuerstein aus Kies (Gravel). Ideal für Pfeilspitzen.',
+    category: 'material',
+    maxStack: 64,
+  },
+  arrow: {
+    id: 'arrow',
+    name: 'Pfeil',
+    description: 'Befiederter Jagdpfeil mit Flintspitze als Munition für den Bogen.',
+    category: 'material',
+    maxStack: 64,
   },
   raw_pork: {
     id: 'raw_pork',
@@ -1437,6 +1565,26 @@ export const RECIPES: RecipeDef[] = [
     output: { itemId: 'sticks', count: 4 },
   },
   {
+    id: 'craft_torch_coal',
+    name: '4× Fackel',
+    patternCols: 1,
+    patternRows: 2,
+    pattern: ['coal', 'sticks'],
+    shapeless: false,
+    ingredients: { coal: 1, sticks: 1 },
+    output: { itemId: 'torch', count: 4 },
+  },
+  {
+    id: 'craft_torch_charcoal',
+    name: '4× Fackel (Holzkohle)',
+    patternCols: 1,
+    patternRows: 2,
+    pattern: ['charcoal', 'sticks'],
+    shapeless: false,
+    ingredients: { charcoal: 1, sticks: 1 },
+    output: { itemId: 'torch', count: 4 },
+  },
+  {
     id: 'craft_crafting_table',
     name: 'Werkbank',
     patternCols: 2,
@@ -1579,6 +1727,32 @@ export const RECIPES: RecipeDef[] = [
     ingredients: { stone: 2, sticks: 1 },
     output: { itemId: 'sword', count: 1 },
   },
+  {
+    id: 'craft_bow',
+    name: 'Bogen',
+    patternCols: 3,
+    patternRows: 3,
+    pattern: [
+      null, 'sticks', 'wool',
+      'sticks', null, 'wool',
+      null, 'sticks', 'wool',
+    ],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { sticks: 3, wool: 3 },
+    output: { itemId: 'bow', count: 1 },
+  },
+  {
+    id: 'craft_arrow',
+    name: '4× Pfeil',
+    patternCols: 1,
+    patternRows: 3,
+    pattern: ['flint', 'sticks', 'feather'],
+    shapeless: false,
+    requiresTable: true,
+    ingredients: { flint: 1, sticks: 1, feather: 1 },
+    output: { itemId: 'arrow', count: 4 },
+  },
 
   // --- ARMOR RECIPES (3x3 Werkbank) ---
   ...(
@@ -1651,10 +1825,12 @@ export const SMELTING_RECIPES: Record<string, SmeltingRecipe> = {
   raw_cod: { inputItemId: 'raw_cod', outputItemId: 'cooked_cod', cookTimeSec: 4.0, category: 'food' },
   raw_salmon: { inputItemId: 'raw_salmon', outputItemId: 'cooked_salmon', cookTimeSec: 4.0, category: 'food' },
   wood: { inputItemId: 'wood', outputItemId: 'charcoal', cookTimeSec: 4.0, category: 'charcoal' },
+  coal_ore: { inputItemId: 'coal_ore', outputItemId: 'coal', cookTimeSec: 4.0, category: 'ore' },
 };
 
 // Burn durations (in seconds) per 1 fuel item in the Furnace
 export const FUEL_BURN_TIMES: Record<string, number> = {
+  coal: 50,
   charcoal: 40,
   wood: 15,
   planks: 12,
@@ -1894,6 +2070,7 @@ export interface GameSettings {
   cloudQuality: 'low' | 'medium' | 'high';
   cameraShake: boolean;
   masterVolume: number; // 0..1
+  keyBindings: KeyBindings;
 }
 
 export const DEFAULT_SETTINGS: GameSettings = {
@@ -1908,6 +2085,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   cloudQuality: 'medium',
   cameraShake: true,
   masterVolume: 0.65,
+  keyBindings: { ...DEFAULT_KEY_BINDINGS },
 };
 
 // ============================================================================
@@ -1915,7 +2093,8 @@ export const DEFAULT_SETTINGS: GameSettings = {
 // ============================================================================
 export const AI_CONFIG = {
   // Hard Performance Caps (§10.10)
-  maxZombies: 24,
+  maxHostiles: 10,
+  maxZombies: 10,
   maxAnimals: 28,
   maxFish: 14,
   maxDolphins: 8,
@@ -1957,9 +2136,17 @@ export const AI_CONFIG = {
     explosion: 40,
     animal_alarm: 18,
     zombie_call: 22,
+    bow_shoot: 12,
+    skeleton_rattle: 16,
   } as Record<string, number>,
 
-  // Zombie Tactical Parameters
+  // Hostile Spawning & Pacing (Moderated Night Rates)
+  hostileSpawnIntervalNightSec: 11.0,
+  hostileSpawnIntervalDaySec: 18.0,
+  skeletonSpawnChance: 0.4,
+  skeletonBowChance: 0.5,
+
+  // Zombie & Skeleton Tactical Parameters
   zombieDetectionCloseSec: 0.4,
   zombieDetectionFarSec: 2.0,
   zombieSearchDurationSec: 22,
@@ -1971,6 +2158,13 @@ export const AI_CONFIG = {
   zombieDespawnIdleSec: 30,
   zombieSpawnMinDist: 20,
   zombieSpawnMaxDist: 40,
+  skeletonPreferredRangeMin: 7.0,
+  skeletonPreferredRangeMax: 16.5,
+  skeletonShootRange: 21.0,
+  skeletonShootCooldownSec: 2.4,
+  skeletonDrawDurationSec: 1.05,
+  skeletonSwordDamage: 4.0,
+  skeletonArrowDamage: 3.5,
 
   // Learning & Adaptation
   dangerNodeDurationSec: 60,

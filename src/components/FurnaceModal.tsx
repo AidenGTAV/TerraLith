@@ -30,6 +30,7 @@ interface FurnaceModalProps {
   mode: GameMode;
   language: Language;
   activeHotbarIndex?: number;
+  inventoryKeyCode?: string;
   onUpdateSlots: (next: SlotArray) => void;
   onUpdateFurnace: (next: FurnaceState) => void;
   onPlayCraftSound?: () => void;
@@ -43,6 +44,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
   mode,
   language,
   activeHotbarIndex = 0,
+  inventoryKeyCode = 'KeyE',
   onUpdateSlots,
   onUpdateFurnace,
   onPlayCraftSound,
@@ -85,7 +87,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape' || e.code === 'KeyE') {
+      if (e.code === 'Escape' || e.code === inventoryKeyCode) {
         e.preventDefault();
         e.stopPropagation();
         handleClose();

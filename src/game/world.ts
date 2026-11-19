@@ -28,6 +28,7 @@ import {
   isCactusSupportedOn,
   isLandPlantSupportedOn,
   isSnowLayerSupportedOn,
+  isTorchSupportedOn,
   isWaterLoggedPlantSupportedOn,
   stepSnowLayerGrowth,
   stepSnowLayerMelt,
@@ -247,7 +248,8 @@ export class VoxelWorld {
   public diffs = new Map<string, Map<number, number>>();
   public grazedAt = new Map<string, number>(); // "wx,wy,wz" -> simTime when grazed
   public playerPlacedBlocks = new Set<string>(); // tracks player-built blocks for Zombie siege/path logic
-  public blockMeta = new Map<string, { facing?: 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
+  public blockMeta = new Map<string, { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
+  public torchPositions = new Set<string>(); // "wx,wy,wz" of active placed torches for dynamic lighting
   public snowLayers = new Map<string, number>(); // "wx,wy,wz" -> 1..8 layers
   public generatedChests = new Map<string, { kind: 'ruin' | 'buried'; ruinX?: number; ruinZ?: number }>();
   public newlyGeneratedChests: Array<{
@@ -343,6 +345,34 @@ export class VoxelWorld {
 
   public exportSnowLayers(): Array<[string, number]> {
     return Array.from(this.snowLayers.entries());
+  }
+
+  public loadTorchFacings(entries?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>): void {
+    this.torchPositions.clear();
+    if (!entries) return;
+    for (const [posKey, facing] of entries) {
+      const prev = this.blockMeta.get(posKey) ?? {};
+      this.blockMeta.set(posKey, { ...prev, facing });
+      this.torchPositions.add(posKey);
+    }
+  }
+
+  public exportTorchFacings(): Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']> {
+    const out: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']> = [];
+    for (const posKey of this.torchPositions) {
+      const facing = this.blockMeta.get(posKey)?.facing ?? 'UP';
+      out.push([posKey, facing]);
+    }
+    return out;
+  }
+
+  public getTorchTipPosition(wx: number, wy: number, wz: number): [number, number, number] {
+    const facing = this.blockMeta.get(`${wx},${wy},${wz}`)?.facing ?? 'UP';
+    if (facing === 'E') return [wx + 0.30, wy + 0.86, wz + 0.5];
+    if (facing === 'W') return [wx + 0.70, wy + 0.86, wz + 0.5];
+    if (facing === 'S') return [wx + 0.5, wy + 0.86, wz + 0.30];
+    if (facing === 'N') return [wx + 0.5, wy + 0.86, wz + 0.70];
+    return [wx + 0.5, wy + 0.72, wz + 0.5];
   }
 
   public getSnowLayers(wx: number, wy: number, wz: number): number {
@@ -459,6 +489,12 @@ export class VoxelWorld {
     }
 
     const posKey = `${bx},${by},${bz}`;
+    if (blockId === BLOCK_IDS.TORCH) {
+      this.torchPositions.add(posKey);
+    } else if (prev === BLOCK_IDS.TORCH) {
+      this.torchPositions.delete(posKey);
+    }
+
     if (blockId !== BLOCK_IDS.SNOW_LAYER) {
       this.snowLayers.delete(posKey);
     } else if (!this.snowLayers.has(posKey)) {
@@ -482,6 +518,30 @@ export class VoxelWorld {
     // Trigger gravity checks for this block and column above
     if (BLOCKS[blockId]?.gravity) {
       this.enqueueFalling(bx, by, bz);
+    }
+    if (!isTorchSupportedOn(blockId)) {
+      // Break floor torch directly above if its support disappeared
+      if (by + 1 < CHUNK_HEIGHT && this.getBlock(bx, by + 1, bz) === BLOCK_IDS.TORCH) {
+        const upFacing = this.blockMeta.get(`${bx},${by + 1},${bz}`)?.facing ?? 'UP';
+        if (upFacing === 'UP') {
+          this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+        }
+      }
+      // Break wall-mounted torches attached to the 4 side faces of this block
+      const wallChecks: Array<[number, number, 'E' | 'W' | 'S' | 'N']> = [
+        [bx + 1, bz, 'E'],
+        [bx - 1, bz, 'W'],
+        [bx, bz + 1, 'S'],
+        [bx, bz - 1, 'N'],
+      ];
+      for (const [nx, nz, expectedFacing] of wallChecks) {
+        if (this.getBlock(nx, by, nz) === BLOCK_IDS.TORCH) {
+          const nf = this.blockMeta.get(`${nx},${by},${nz}`)?.facing ?? 'UP';
+          if (nf === expectedFacing) {
+            this.setBlock(nx, by, nz, BLOCK_IDS.AIR, recordDiff, false);
+          }
+        }
+      }
     }
     if (blockId !== BLOCK_IDS.AIR && by + 1 < CHUNK_HEIGHT) {
       const aboveImmediate = this.getBlock(bx, by + 1, bz);
@@ -537,7 +597,7 @@ export class VoxelWorld {
     wx: number,
     wy: number,
     wz: number,
-    meta: { facing?: 'N' | 'S' | 'E' | 'W'; lit?: boolean } | null
+    meta: { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean } | null
   ): void {
     const bx = Math.floor(wx);
     const by = Math.floor(wy);
@@ -621,7 +681,13 @@ export class VoxelWorld {
 
         for (let y = 1; y < h - 3; y++) {
           const pocket = hash3D(wx >> 1, y >> 1, wz >> 1, this.seed + 333);
-          blocks[localIndex(lx, y, lz)] = pocket > 0.93 && y < h - 5 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
+          const coalVein = hash3D(wx >> 1, y >> 1, wz >> 1, this.seed + 557);
+          const coalFine = hash3D(wx, y, wz, this.seed + 571);
+          if (y >= 2 && coalVein > 0.91 && coalFine > 0.24) {
+            blocks[localIndex(lx, y, lz)] = BLOCK_IDS.COAL_ORE;
+          } else {
+            blocks[localIndex(lx, y, lz)] = pocket > 0.93 && y < h - 5 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
+          }
         }
 
         const isDesertSurface = biome > 0.62 || (biome > 0.35 && surfaceNoise < (biome - 0.35) * 3.5);
@@ -667,11 +733,16 @@ export class VoxelWorld {
           }
         } else if (isDesertSurface) {
           blocks[localIndex(lx, h, lz)] = BLOCK_IDS.SAND;
-          // Smooth weathered stone outcrops in desert (clustered, never 1x1 needles)
+          // Smooth weathered stone & coal-bearing outcrops in desert (clustered, never 1x1 needles)
           if (biome > 0.75 && Math.hypot(wx, wz) > 36) {
             const rockCluster = hash2D(wx >> 2, wz >> 2, this.seed + 2027);
             if (rockCluster > 0.94 && surfaceNoise > 0.32) {
-              blocks[localIndex(lx, h + 1, lz)] = surfaceNoise > 0.7 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
+              blocks[localIndex(lx, h + 1, lz)] =
+                surfaceNoise > 0.84
+                  ? BLOCK_IDS.COAL_ORE
+                  : surfaceNoise > 0.68
+                  ? BLOCK_IDS.GRAVEL
+                  : BLOCK_IDS.STONE;
             }
           }
         } else if (h === WATER_LEVEL || (oceanBlend > 0.18 && h <= WATER_LEVEL + 3)) {
@@ -680,14 +751,25 @@ export class VoxelWorld {
         } else {
           const shoreSand = h === WATER_LEVEL + 1 && surfaceNoise > 0.56;
           const gravelPatch = !shoreSand && hash2D(wx >> 2, wz >> 2, this.seed + 1777) > 0.91 && surfaceNoise > 0.35;
+          const hillRockSeam =
+            !shoreSand &&
+            !gravelPatch &&
+            h >= WATER_LEVEL + 5 &&
+            Math.hypot(wx, wz) > 14 &&
+            hash2D(wx >> 2, wz >> 2, this.seed + 2617) > 0.91 &&
+            surfaceNoise > 0.34;
           blocks[localIndex(lx, h, lz)] = shoreSand
             ? BLOCK_IDS.SAND
             : gravelPatch
             ? BLOCK_IDS.GRAVEL
+            : hillRockSeam
+            ? surfaceNoise > 0.68
+              ? BLOCK_IDS.COAL_ORE
+              : BLOCK_IDS.STONE
             : BLOCK_IDS.GRASS_BLOCK;
 
           // Tall grass & clustered multi-species wildflowers in Plains & transition zone (above shoreline)
-          if (!shoreSand && !gravelPatch && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
+          if (!shoreSand && !gravelPatch && !hillRockSeam && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
             const vegRoll = hash2D(wx, wz, this.seed + 1889);
             const density = 1.0 - smoothstep(0.35, 0.7, biome);
             const meadowBoost = hash2D(wx >> 3, wz >> 3, this.seed + 1913) > 0.65 ? 1.55 : 1.0;
@@ -920,6 +1002,16 @@ export class VoxelWorld {
     if (dMap) {
       for (const [idx, bid] of dMap.entries()) {
         blocks[idx] = bid;
+        const lx = idx % CHUNK_SIZE;
+        const rem = (idx - lx) / CHUNK_SIZE;
+        const lz = rem % CHUNK_SIZE;
+        const ly = (rem - lz) / CHUNK_SIZE;
+        const pKey = `${baseWx + lx},${ly},${baseWz + lz}`;
+        if (bid === BLOCK_IDS.TORCH) {
+          this.torchPositions.add(pKey);
+        } else {
+          this.torchPositions.delete(pKey);
+        }
       }
     }
 
@@ -1857,6 +1949,154 @@ export class VoxelWorld {
               }
               oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
             }
+            continue;
+          }
+
+          // 3D Standing / Wall-Mounted Torch Post + Glowing Ember Crown
+          if (bid === BLOCK_IDS.TORCH) {
+            const facing = this.blockMeta.get(`${wx},${ly},${wz}`)?.facing ?? 'UP';
+            let bx0 = 0.5;
+            let by0 = 0.0;
+            let bz0 = 0.5;
+            let bx1 = 0.5;
+            let by1 = 0.62;
+            let bz1 = 0.5;
+            if (facing === 'E') {
+              bx0 = 0.06; by0 = 0.20; bz0 = 0.5;
+              bx1 = 0.30; by1 = 0.78; bz1 = 0.5;
+            } else if (facing === 'W') {
+              bx0 = 0.94; by0 = 0.20; bz0 = 0.5;
+              bx1 = 0.70; by1 = 0.78; bz1 = 0.5;
+            } else if (facing === 'S') {
+              bx0 = 0.5; by0 = 0.20; bz0 = 0.06;
+              bx1 = 0.5; by1 = 0.78; bz1 = 0.30;
+            } else if (facing === 'N') {
+              bx0 = 0.5; by0 = 0.20; bz0 = 0.94;
+              bx1 = 0.5; by1 = 0.78; bz1 = 0.70;
+            }
+
+            const rect = getTileUVRect(TILE_INDEX.TORCH, this.atlas);
+            const rw = rect.u1 - rect.u0;
+            const rh = rect.v1 - rect.v0;
+
+            const pushTorchPrism = (
+              px0: number,
+              py0: number,
+              pz0: number,
+              px1: number,
+              py1: number,
+              pz1: number,
+              w: number,
+              vTopFrac: number,
+              vBotFrac: number,
+              tintRGB: [number, number, number]
+            ) => {
+              const b00: [number, number, number] = [px0 - w, py0, pz0 - w];
+              const b10: [number, number, number] = [px0 + w, py0, pz0 - w];
+              const b11: [number, number, number] = [px0 + w, py0, pz0 + w];
+              const b01: [number, number, number] = [px0 - w, py0, pz0 + w];
+              const t00: [number, number, number] = [px1 - w, py1, pz1 - w];
+              const t10: [number, number, number] = [px1 + w, py1, pz1 - w];
+              const t11: [number, number, number] = [px1 + w, py1, pz1 + w];
+              const t01: [number, number, number] = [px1 - w, py1, pz1 + w];
+
+              const faces: Array<{
+                dir: [number, number, number];
+                corners: [number, number, number][];
+                uvs: [number, number][];
+                shade: number;
+              }> = [
+                {
+                  dir: [0, 1, 0],
+                  corners: [t01, t11, t10, t00],
+                  uvs: [
+                    [0.25, vTopFrac],
+                    [0.75, vTopFrac],
+                    [0.75, Math.min(vBotFrac, vTopFrac + 0.16)],
+                    [0.25, Math.min(vBotFrac, vTopFrac + 0.16)],
+                  ],
+                  shade: 1.0,
+                },
+                {
+                  dir: [0, -1, 0],
+                  corners: [b00, b10, b11, b01],
+                  uvs: [
+                    [0.3, Math.max(vTopFrac, vBotFrac - 0.14)],
+                    [0.7, Math.max(vTopFrac, vBotFrac - 0.14)],
+                    [0.7, vBotFrac],
+                    [0.3, vBotFrac],
+                  ],
+                  shade: 0.72,
+                },
+                {
+                  dir: [1, 0, 0],
+                  corners: [b11, b10, t10, t11],
+                  uvs: [
+                    [0.22, vBotFrac],
+                    [0.78, vBotFrac],
+                    [0.78, vTopFrac],
+                    [0.22, vTopFrac],
+                  ],
+                  shade: 0.96,
+                },
+                {
+                  dir: [-1, 0, 0],
+                  corners: [b00, b01, t01, t00],
+                  uvs: [
+                    [0.22, vBotFrac],
+                    [0.78, vBotFrac],
+                    [0.78, vTopFrac],
+                    [0.22, vTopFrac],
+                  ],
+                  shade: 0.96,
+                },
+                {
+                  dir: [0, 0, 1],
+                  corners: [b01, b11, t11, t01],
+                  uvs: [
+                    [0.22, vBotFrac],
+                    [0.78, vBotFrac],
+                    [0.78, vTopFrac],
+                    [0.22, vTopFrac],
+                  ],
+                  shade: 0.92,
+                },
+                {
+                  dir: [0, 0, -1],
+                  corners: [b10, b00, t00, t10],
+                  uvs: [
+                    [0.22, vBotFrac],
+                    [0.78, vBotFrac],
+                    [0.78, vTopFrac],
+                    [0.22, vTopFrac],
+                  ],
+                  shade: 0.92,
+                },
+              ];
+
+              for (const f of faces) {
+                const vStart = oPos.length / 3;
+                for (let ci = 0; ci < 4; ci++) {
+                  const c = f.corners[ci];
+                  const uv = f.uvs[ci];
+                  oPos.push(lx + c[0], ly + c[1], lz + c[2]);
+                  oNorm.push(f.dir[0], f.dir[1], f.dir[2]);
+                  oUv.push(rect.u0 + uv[0] * rw, rect.v0 + uv[1] * rh);
+                  oAO.push(f.shade);
+                  oSky.push(1.0);
+                  oTint.push(tintRGB[0], tintRGB[1], tintRGB[2]);
+                  oSway.push(0.0);
+                  oSnowWeight.push(0.0);
+                  oUvRect.push(rect.u0, rect.v0, rw, rh);
+                }
+                oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+              }
+            };
+
+            // Wooden handle + iron collar + coal ember tip
+            pushTorchPrism(bx0, by0, bz0, bx1, by1, bz1, 0.068, 0.04, 0.98, [1.22, 1.12, 0.96]);
+            // Glowing flame tuft crowning the torch head
+            pushTorchPrism(bx1, by1 - 0.01, bz1, bx1, by1 + 0.11, bz1, 0.048, 0.02, 0.22, [1.65, 1.38, 0.92]);
             continue;
           }
 

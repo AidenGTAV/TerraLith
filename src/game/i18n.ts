@@ -7,6 +7,7 @@ import {
   ITEMS,
   RECIPES,
   type ItemCategory,
+  type KeyAction,
   type Language,
   type QualityPresetName,
   type WeatherId,
@@ -78,6 +79,7 @@ export interface UIStrings {
   toastBoatNoSpace: string;
   toastToolBroken: string;
   toastArmorBroken: string;
+  toastNoArrows: string;
   toastSaved: string;
   toastMapActivated: string;
 
@@ -105,6 +107,8 @@ export interface UIStrings {
   volumeLabel: string;
   weatherStagePrefix: string;
   eatingLabel: string;
+  bowDrawLabel: string;
+  arrowsLabel: string;
   postProcessing: string;
   cameraShake: string;
   close: string;
@@ -176,6 +180,48 @@ export interface UIStrings {
   chestSubtitle: string;
   chestTakeAll: string;
   chestEmpty: string;
+
+  // World Manager Modal
+  worldsMenuButton: string;
+  createWorldButton: string;
+  worldsTitle: string;
+  worldsEmptyTitle: string;
+  worldsEmptyDesc: string;
+  createWorldTitle: string;
+  editWorldTitle: string;
+  worldNameLabel: string;
+  worldNamePlaceholder: string;
+  worldSeedLabel: string;
+  worldSeedPlaceholder: string;
+  worldSeedRandomBtn: string;
+  worldSeedPreviewLabel: string;
+  worldSeedLockedHint: string;
+  worldSeedCopyBtn: string;
+  worldSeedCopiedToast: string;
+  worldCloneSeedBtn: string;
+  worldPlayBtn: string;
+  worldEditBtn: string;
+  worldDeleteBtn: string;
+  worldDeleteConfirm: string;
+  worldDeleteYes: string;
+  worldCancelBtn: string;
+  worldCreateSubmit: string;
+  worldSaveChanges: string;
+  worldValidationHint: string;
+  toastWorldCreated: string;
+  toastWorldUpdated: string;
+  toastWorldDeleted: string;
+
+  // Keybindings Settings
+  settingsTabGeneral: string;
+  settingsTabKeybindings: string;
+  keybindingsHint: string;
+  keybindingsPressKey: string;
+  keybindingsResetBtn: string;
+  keybindingsSwappedPrefix: string;
+  keybindingsReservedEsc: string;
+  openKeybindingsBtn: string;
+  keyActionLabels: Record<KeyAction, string>;
 }
 
 const DE_STRINGS: UIStrings = {
@@ -241,6 +287,7 @@ const DE_STRINGS: UIStrings = {
   toastBoatNoSpace: 'Kein Platz zum Aussteigen neben dem Boot.',
   toastToolBroken: 'Werkzeug zerbrochen',
   toastArmorBroken: 'Rüstungsteil zerbrochen',
+  toastNoArrows: 'Keine Pfeile im Inventar!',
   toastSaved: 'Welt gespeichert!',
   toastMapActivated: 'Schatzziel auf der Karte eingezeichnet!',
 
@@ -265,6 +312,8 @@ const DE_STRINGS: UIStrings = {
   volumeLabel: 'Gesamtlautstärke',
   weatherStagePrefix: 'Stufe',
   eatingLabel: 'Essen…',
+  bowDrawLabel: 'Bogen spannen…',
+  arrowsLabel: 'Pfeile',
   postProcessing: 'Post-Processing (Bloom, LUT, Strahlen)',
   cameraShake: 'Kamera-Wackeln & Schrittbewegung',
   close: 'Schließen',
@@ -275,7 +324,7 @@ const DE_STRINGS: UIStrings = {
   ctrlSprint: 'Sprinten',
   ctrlSneak: 'Schleichen / Abtauchen',
   ctrlMine: 'Block abbauen / Angreifen',
-  ctrlPlace: 'Block setzen / Interagieren / Essen',
+  ctrlPlace: 'Block setzen / Interagieren / Essen / Bogen',
   ctrlHotbar: 'Hotbar-Slot wählen',
   ctrlInventory: 'Inventar & Crafting',
   ctrlPerspective: 'Kamera-Perspektive (1st / 3rd Person)',
@@ -326,12 +375,68 @@ const DE_STRINGS: UIStrings = {
   furnaceFuel: 'Brennstoff',
   furnaceResult: 'Fertig',
   furnaceGuide: 'Anleitung',
-  furnaceValidFuels: 'Gültiger Brennstoff: Holzkohle (40s), Holz (15s), Bretter (12s), Stöcke (5s).',
+  furnaceValidFuels: 'Gültiger Brennstoff: Kohle (50s), Holzkohle (40s), Holz (15s), Bretter (12s), Stöcke (5s).',
 
   chestTitle: 'Schatztruhe',
   chestSubtitle: 'Entdecke verborgene Karten & wertvolle Vorräte',
   chestTakeAll: 'Alles nehmen',
   chestEmpty: 'Diese Truhe ist leer.',
+
+  worldsMenuButton: 'Welten verwalten',
+  createWorldButton: 'Neue Welt erstellen',
+  worldsTitle: 'Deine Welten',
+  worldsEmptyTitle: 'Noch keine Welten gespeichert',
+  worldsEmptyDesc: 'Erstelle deine erste Welt mit eigenem Namen, Seed und Spielmodus.',
+  createWorldTitle: 'Neue Welt erstellen',
+  editWorldTitle: 'Welt bearbeiten',
+  worldNameLabel: 'Weltname',
+  worldNamePlaceholder: 'z. B. Meine Abenteuerwelt',
+  worldSeedLabel: 'Seed',
+  worldSeedPlaceholder: 'Zahl oder Wort (z. B. 429183 oder Dracheninsel)',
+  worldSeedRandomBtn: 'Zufällig',
+  worldSeedPreviewLabel: 'Numerischer Seed:',
+  worldSeedLockedHint: 'Der Seed bestimmt das Gelände und bleibt für diese Welt fest gespeichert.',
+  worldSeedCopyBtn: 'Kopieren',
+  worldSeedCopiedToast: 'Seed in die Zwischenablage kopiert!',
+  worldCloneSeedBtn: 'Neue Welt mit diesem Seed',
+  worldPlayBtn: 'Spielen',
+  worldEditBtn: 'Bearbeiten',
+  worldDeleteBtn: 'Löschen',
+  worldDeleteConfirm: 'Diese Welt und ihr gesamter Fortschritt werden unwiderruflich gelöscht.',
+  worldDeleteYes: 'Ja, löschen',
+  worldCancelBtn: 'Abbrechen',
+  worldCreateSubmit: 'Welt erstellen & starten',
+  worldSaveChanges: 'Änderungen speichern',
+  worldValidationHint: 'Bitte gib einen Weltnamen und einen Seed ein.',
+  toastWorldCreated: 'Welt erstellt!',
+  toastWorldUpdated: 'Welt aktualisiert!',
+  toastWorldDeleted: 'Welt gelöscht',
+
+  settingsTabGeneral: 'Allgemein & Grafik',
+  settingsTabKeybindings: 'Tastenbelegung',
+  keybindingsHint: 'Klicke auf eine Taste und drücke die gewünschte neue Taste (ESC bricht ab).',
+  keybindingsPressKey: 'Taste drücken…',
+  keybindingsResetBtn: 'Standard wiederherstellen',
+  keybindingsSwappedPrefix: 'Getauscht mit:',
+  keybindingsReservedEsc: 'ESC bleibt für Pause/Abbruch reserviert.',
+  openKeybindingsBtn: 'Tastenbelegung ändern',
+  keyActionLabels: {
+    moveForward: 'Vorwärts bewegen',
+    moveBackward: 'Rückwärts bewegen',
+    moveLeft: 'Nach links bewegen',
+    moveRight: 'Nach rechts bewegen',
+    jump: 'Springen / Auftauchen',
+    sprint: 'Sprinten',
+    sneak: 'Schleichen (Sneaken) / Abtauchen',
+    inventory: 'Inventar & Crafting',
+    togglePerspective: 'Kamera-Perspektive wechseln',
+    toggleMute: 'Audio stummschalten',
+    toggleHud: 'HUD ein-/ausblenden',
+    screenshot: 'Screenshot aufnehmen',
+    toggleDebug: 'Debug-Overlay',
+    cycleQuality: 'Grafik-Voreinstellung wechseln',
+    toggleAiDebug: 'KI-Inspektor & Blackboard',
+  },
 };
 
 const EN_STRINGS: UIStrings = {
@@ -397,6 +502,7 @@ const EN_STRINGS: UIStrings = {
   toastBoatNoSpace: 'No safe spot to exit next to the boat.',
   toastToolBroken: 'Tool broken',
   toastArmorBroken: 'Armor piece broken',
+  toastNoArrows: 'No arrows in inventory!',
   toastSaved: 'World saved!',
   toastMapActivated: 'Treasure site charted on map!',
 
@@ -421,6 +527,8 @@ const EN_STRINGS: UIStrings = {
   volumeLabel: 'Master Volume',
   weatherStagePrefix: 'Lv.',
   eatingLabel: 'Eating…',
+  bowDrawLabel: 'Drawing bow…',
+  arrowsLabel: 'Arrows',
   postProcessing: 'Post-Processing (Bloom, LUT, Rays)',
   cameraShake: 'Camera Bob & Head Shake',
   close: 'Close',
@@ -431,7 +539,7 @@ const EN_STRINGS: UIStrings = {
   ctrlSprint: 'Sprint',
   ctrlSneak: 'Sneak / Dive Down',
   ctrlMine: 'Mine Block / Attack',
-  ctrlPlace: 'Place Block / Interact / Eat',
+  ctrlPlace: 'Place Block / Interact / Eat / Bow',
   ctrlHotbar: 'Select Hotbar Slot',
   ctrlInventory: 'Inventory & Crafting',
   ctrlPerspective: 'Toggle Camera (1st / 3rd Person)',
@@ -482,12 +590,68 @@ const EN_STRINGS: UIStrings = {
   furnaceFuel: 'Fuel',
   furnaceResult: 'Output',
   furnaceGuide: 'Guide',
-  furnaceValidFuels: 'Valid fuels: Charcoal (40s), Wood (15s), Planks (12s), Sticks (5s).',
+  furnaceValidFuels: 'Valid fuels: Coal (50s), Charcoal (40s), Wood (15s), Planks (12s), Sticks (5s).',
 
   chestTitle: 'Treasure Chest',
   chestSubtitle: 'Collect discovered maps & valuable supplies',
   chestTakeAll: 'Take All',
   chestEmpty: 'This chest is empty.',
+
+  worldsMenuButton: 'Manage Worlds',
+  createWorldButton: 'Create New World',
+  worldsTitle: 'Your Worlds',
+  worldsEmptyTitle: 'No saved worlds yet',
+  worldsEmptyDesc: 'Create your first world with a custom name, seed, and game mode.',
+  createWorldTitle: 'Create New World',
+  editWorldTitle: 'Edit World',
+  worldNameLabel: 'World Name',
+  worldNamePlaceholder: 'e.g. My Adventure World',
+  worldSeedLabel: 'Seed',
+  worldSeedPlaceholder: 'Number or word (e.g. 429183 or DragonIsle)',
+  worldSeedRandomBtn: 'Random',
+  worldSeedPreviewLabel: 'Numeric Seed:',
+  worldSeedLockedHint: 'The seed defines terrain generation and stays fixed for this world.',
+  worldSeedCopyBtn: 'Copy',
+  worldSeedCopiedToast: 'Seed copied to clipboard!',
+  worldCloneSeedBtn: 'New world with this seed',
+  worldPlayBtn: 'Play',
+  worldEditBtn: 'Edit',
+  worldDeleteBtn: 'Delete',
+  worldDeleteConfirm: 'This world and all of its progress will be permanently deleted.',
+  worldDeleteYes: 'Yes, delete',
+  worldCancelBtn: 'Cancel',
+  worldCreateSubmit: 'Create & Play World',
+  worldSaveChanges: 'Save Changes',
+  worldValidationHint: 'Please enter both a world name and a seed.',
+  toastWorldCreated: 'World created!',
+  toastWorldUpdated: 'World updated!',
+  toastWorldDeleted: 'World deleted',
+
+  settingsTabGeneral: 'General & Graphics',
+  settingsTabKeybindings: 'Keybindings',
+  keybindingsHint: 'Click a key button, then press any new key (ESC cancels).',
+  keybindingsPressKey: 'Press a key…',
+  keybindingsResetBtn: 'Reset to Defaults',
+  keybindingsSwappedPrefix: 'Swapped with:',
+  keybindingsReservedEsc: 'ESC is reserved for Pause / Cancel.',
+  openKeybindingsBtn: 'Customize Keybindings',
+  keyActionLabels: {
+    moveForward: 'Move Forward',
+    moveBackward: 'Move Backward',
+    moveLeft: 'Move Left',
+    moveRight: 'Move Right',
+    jump: 'Jump / Swim Up',
+    sprint: 'Sprint',
+    sneak: 'Sneak / Dive Down',
+    inventory: 'Inventory & Crafting',
+    togglePerspective: 'Toggle Camera Perspective',
+    toggleMute: 'Toggle Audio Mute',
+    toggleHud: 'Toggle HUD',
+    screenshot: 'Take Screenshot',
+    toggleDebug: 'Debug Overlay',
+    cycleQuality: 'Cycle Graphics Preset',
+    toggleAiDebug: 'AI Inspector & Blackboard',
+  },
 };
 
 export function getUI(lang: Language): UIStrings {
@@ -588,7 +752,10 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   sticks: { name: 'Sticks', description: 'Sturdy wooden handles & armor slats.' },
   crafting_table: { name: 'Crafting Table', description: '3×3 workbench for tools, boats & armor (Right Click).' },
   furnace: { name: 'Furnace', description: 'Stone oven for cooking fish, meat & charcoal (Right Click).' },
-  charcoal: { name: 'Charcoal', description: 'Long-burning furnace fuel from charred logs (40s).' },
+  charcoal: { name: 'Charcoal', description: 'Long-burning furnace fuel from charred logs (40s); can craft torches.' },
+  coal_ore: { name: 'Coal Ore', description: 'Dark coal seams embedded in granite. Mine with a pickaxe for coal.' },
+  coal: { name: 'Coal', description: 'Rich mineral coal mined from Coal Ore (burns 50s in furnace; crafts torches).' },
+  torch: { name: 'Torch', description: 'Warm flickering light source for nights & caves. Placeable on floors or walls.' },
   wooden_pickaxe: { name: 'Wooden Pickaxe', description: 'Starter oak pickaxe allowing stone mining.' },
   wooden_axe: { name: 'Wooden Axe', description: 'Light wooden axe for felling trees faster.' },
   wooden_shovel: { name: 'Wooden Shovel', description: 'Oak shovel speeding up dirt, sand & gravel.' },
@@ -596,7 +763,10 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   pickaxe: { name: 'Stone Pickaxe', description: 'Efficient granite pickaxe for rock excavation.' },
   axe: { name: 'Stone Axe', description: 'Heavy stone axe that chops timber swiftly.' },
   shovel: { name: 'Stone Shovel', description: 'Sharpened shovel for digging sand & buried chests.' },
-  sword: { name: 'Stone Sword', description: 'Honed stone blade dealing heavy zombie damage.' },
+  sword: { name: 'Stone Sword', description: 'Honed stone blade dealing heavy damage to zombies & skeletons.' },
+  bow: { name: 'Bow', description: 'Handcrafted hunting bow. Hold Right Click to draw, release to shoot (uses arrows).' },
+  flint: { name: 'Flint', description: 'Sharp chipped flint from mining gravel. Essential for arrow tips.' },
+  arrow: { name: 'Arrow', description: 'Fletched flint-tipped arrow used as ammunition for the bow.' },
   raw_pork: { name: 'Raw Porkchop', description: 'Uncooked pork (+3 Hunger on Right Click).' },
   raw_beef: { name: 'Raw Beef', description: 'Fresh beef cut (+3 Hunger on Right Click).' },
   raw_mutton: { name: 'Raw Mutton', description: 'Raw mutton (+3 Hunger on Right Click).' },

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ITEMS, type Language } from '../game/constants';
 import { type EngineTelemetry } from '../game/engine';
 import { getItemDescription, getItemName, getQualityLabel, getUI } from '../game/i18n';
-import { getDurabilityInfo } from '../game/rules';
+import { getDurabilityInfo, getVitalIconState } from '../game/rules';
 import { AirBubbleIcon, ArmorIcon, DirectorSectorRadar, HeartIcon, HungerIcon } from './HudIcons';
 
 interface HUDProps {
@@ -104,7 +104,32 @@ export const HUD: React.FC<HUDProps> = ({
           </div>
         </div>
       )}
-      {telemetry.targetInteractionHint && telemetry.eatProgress <= 0 && (
+      {telemetry.bowDrawProgress > 0 && telemetry.eatProgress <= 0 && (
+        <div
+          role="progressbar"
+          aria-label={ui.bowDrawLabel}
+          aria-valuenow={Math.round(telemetry.bowDrawProgress * 100)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          className="absolute top-1/2 left-1/2 -translate-x-1/2 translate-y-4 pointer-events-none flex flex-col items-center gap-1"
+        >
+          <div
+            className={`w-24 h-1.5 rounded-full bg-slate-950/85 border overflow-hidden shadow-md ${
+              telemetry.bowDrawProgress >= 0.92 ? 'border-emerald-300/75' : 'border-amber-300/40'
+            }`}
+          >
+            <div
+              className={`h-full transition-[width] duration-75 ${
+                telemetry.bowDrawProgress >= 0.92
+                  ? 'bg-gradient-to-r from-emerald-500 to-lime-300'
+                  : 'bg-gradient-to-r from-amber-500 to-yellow-300'
+              }`}
+              style={{ width: `${Math.min(100, Math.round(telemetry.bowDrawProgress * 100))}%` }}
+            />
+          </div>
+        </div>
+      )}
+      {telemetry.targetInteractionHint && telemetry.eatProgress <= 0 && telemetry.bowDrawProgress <= 0 && (
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 translate-y-6 pointer-events-none">
           <div className="glass-hud px-2.5 py-1 rounded text-[11px] font-medium text-amber-200 border border-amber-400/25 shadow-md">
             {telemetry.targetInteractionHint}
@@ -241,8 +266,8 @@ export const HUD: React.FC<HUDProps> = ({
           </div>
           <div className="border-t border-white/10 mt-1.5 pt-1.5 text-sky-200">
             AI: {ai.animalCount} {language === 'en' ? 'Animals' : 'Tiere'} ({ai.topAnimalAction}) · {ai.zombieCount}{' '}
-            Zombies ({ai.huntingCount} {language === 'en' ? 'Hunt' : 'Jagd'} / {ai.siegingCount}{' '}
-            {language === 'en' ? 'Siege' : 'Belag.'})
+            Zombies · {ai.skeletonCount} {language === 'en' ? 'Skeletons' : 'Skelette'} ({ai.huntingCount}{' '}
+            {language === 'en' ? 'Hunt' : 'Jagd'})
           </div>
           <div className="text-slate-300">
             Perc {ai.perceptionMs.toFixed(2)}ms · Util {ai.utilityMs.toFixed(2)}ms · HTN {ai.htnMs.toFixed(2)}ms · Path{' '}
@@ -271,7 +296,8 @@ export const HUD: React.FC<HUDProps> = ({
               <div>SoundNodes: {ai.recentSoundNodes.length}</div>
               <div>Path/s: {ai.pathRequestsPerSec}</div>
               <div>
-                {language === 'en' ? 'Animals' : 'Tiere'}: {ai.animalCount} · Zombies: {ai.zombieCount}
+                {language === 'en' ? 'Animals' : 'Tiere'}: {ai.animalCount} · Zombies: {ai.zombieCount} ·{' '}
+                {language === 'en' ? 'Skeletons' : 'Skelette'}: {ai.skeletonCount}
               </div>
             </div>
           </div>
@@ -315,6 +341,15 @@ export const HUD: React.FC<HUDProps> = ({
         {activeDef && (
           <div className="text-xs font-medium text-amber-100 bg-slate-950/75 px-2.5 py-0.5 rounded border border-white/10 flex items-center gap-2">
             <span>{getItemName(activeDef.id, language)}</span>
+            {activeDef.toolKind === 'bow' && (
+              <span
+                className={`text-[10px] font-mono-tabular ${
+                  telemetry.mode === 'creative' || telemetry.arrowCount > 0 ? 'text-emerald-300' : 'text-rose-400'
+                }`}
+              >
+                · {telemetry.mode === 'creative' ? '∞' : telemetry.arrowCount} {ui.arrowsLabel}
+              </span>
+            )}
             {activeDur && (
               <span className="text-[10px] font-mono-tabular text-slate-300">
                 {activeDur.current}/{activeDur.max}
@@ -363,20 +398,16 @@ export const HUD: React.FC<HUDProps> = ({
 
             <div className="w-full flex items-center justify-between">
               {/* 10 Hearts */}
-              <div className="flex items-center gap-0.5" aria-label={`HP ${Math.ceil(telemetry.health)} / 20`}>
-                {Array.from({ length: 10 }, (_, i) => {
-                  const hp = telemetry.health - i * 2;
-                  const state = hp >= 2 ? 'full' : hp >= 1 ? 'half' : 'empty';
-                  return <HeartIcon key={i} state={state} />;
-                })}
+              <div className="flex items-center gap-0.5" aria-label={`HP ${Math.round(telemetry.health)} / 20`}>
+                {Array.from({ length: 10 }, (_, i) => (
+                  <HeartIcon key={i} state={getVitalIconState(telemetry.health, i, false)} />
+                ))}
               </div>
               {/* 10 Hunger Drumsticks */}
-              <div className="flex items-center gap-0.5" aria-label={`Hunger ${Math.ceil(telemetry.hunger)} / 20`}>
-                {Array.from({ length: 10 }, (_, i) => {
-                  const hg = telemetry.hunger - (9 - i) * 2;
-                  const state = hg >= 2 ? 'full' : hg >= 1 ? 'half' : 'empty';
-                  return <HungerIcon key={i} state={state} />;
-                })}
+              <div className="flex items-center gap-0.5" aria-label={`Hunger ${Math.round(telemetry.hunger)} / 20`}>
+                {Array.from({ length: 10 }, (_, i) => (
+                  <HungerIcon key={i} state={getVitalIconState(telemetry.hunger, i, true)} />
+                ))}
               </div>
             </div>
           </div>

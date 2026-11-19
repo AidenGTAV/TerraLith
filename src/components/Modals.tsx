@@ -1,37 +1,108 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  DEFAULT_KEY_BINDINGS,
   QUALITY_ORDER,
   type GameSettings,
+  type KeyAction,
+  type KeyBindings,
   type Language,
   type QualityPresetName,
 } from '../game/constants';
 import { getQualityLabel, getUI } from '../game/i18n';
+import { formatKeyCode, KEY_ACTION_ORDER, rebindAction } from '../game/keybindings';
 
 interface SettingsModalProps {
   settings: GameSettings;
+  initialTab?: 'general' | 'keybindings';
   onChange: (next: GameSettings) => void;
   onClose: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
+  initialTab = 'general',
   onChange,
   onClose,
 }) => {
   const lang = settings.language;
   const ui = getUI(lang);
+  const [tab, setTab] = useState<'general' | 'keybindings'>(initialTab);
+  const [capturingAction, setCapturingAction] = useState<KeyAction | null>(null);
+  const [rebindNotice, setRebindNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!capturingAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (e.code === 'Escape') {
+        setCapturingAction(null);
+        setRebindNotice(ui.keybindingsReservedEsc);
+        return;
+      }
+      const res = rebindAction(settings.keyBindings, capturingAction, e.code);
+      if (res.rejected) {
+        setCapturingAction(null);
+        setRebindNotice(ui.keybindingsReservedEsc);
+        return;
+      }
+      onChange({ ...settings, keyBindings: res.bindings });
+      setCapturingAction(null);
+      if (res.swappedWith) {
+        setRebindNotice(`${ui.keybindingsSwappedPrefix} ${ui.keyActionLabels[res.swappedWith]}`);
+      } else {
+        setRebindNotice(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [capturingAction, settings, onChange, ui]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
-      <div className="glass-panel rounded-xl p-6 w-full max-w-lg text-slate-100 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between mb-5">
+      <div className="glass-panel rounded-xl p-6 w-full max-w-lg text-slate-100 max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between mb-4">
           <h2 className="font-display text-2xl font-bold text-amber-100">{ui.settingsTitle}</h2>
           <button type="button" onClick={onClose} className="game-btn px-3 py-1.5 text-xs">
             {ui.close}
           </button>
         </div>
 
-        <div className="space-y-4 text-sm">
+        {/* Settings Tab Switcher */}
+        <div className="grid grid-cols-2 gap-1.5 mb-4 p-1 rounded-lg bg-[#0b1017]/80 border border-white/10">
+          <button
+            type="button"
+            onClick={() => {
+              setCapturingAction(null);
+              setTab('general');
+            }}
+            className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              tab === 'general'
+                ? 'bg-amber-600/90 text-amber-50'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            {ui.settingsTabGeneral}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCapturingAction(null);
+              setTab('keybindings');
+            }}
+            className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+              tab === 'keybindings'
+                ? 'bg-amber-600/90 text-amber-50'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            {ui.settingsTabKeybindings}
+          </button>
+        </div>
+
+        {tab === 'general' && (
+          <div className="space-y-4 text-sm overflow-y-auto pr-1">
           {/* Language Toggle */}
           <div>
             <div className="text-xs font-semibold text-slate-300 mb-1.5">{ui.languageSetting}</div>
@@ -174,54 +245,125 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
         </div>
+        )}
+
+        {tab === 'keybindings' && (
+          <div className="flex flex-col min-h-0 flex-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <p className="text-[11px] text-slate-300">{ui.keybindingsHint}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setCapturingAction(null);
+                  setRebindNotice(null);
+                  onChange({ ...settings, keyBindings: { ...DEFAULT_KEY_BINDINGS } });
+                }}
+                className="game-btn px-2.5 py-1 text-[11px] whitespace-nowrap"
+              >
+                {ui.keybindingsResetBtn}
+              </button>
+            </div>
+
+            {rebindNotice && (
+              <div className="mb-2.5 px-3 py-1.5 rounded-lg bg-amber-950/60 border border-amber-400/35 text-[11px] text-amber-200">
+                {rebindNotice}
+              </div>
+            )}
+
+            <div className="divide-y divide-white/10 overflow-y-auto pr-1 text-xs flex-1">
+              {KEY_ACTION_ORDER.map((action) => {
+                const isListening = capturingAction === action;
+                const code = settings.keyBindings[action];
+                return (
+                  <div key={action} className="py-2 flex items-center justify-between gap-3">
+                    <span className="text-slate-200">{ui.keyActionLabels[action]}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRebindNotice(null);
+                        setCapturingAction(isListening ? null : action);
+                      }}
+                      className={`min-w-[108px] px-3 py-1.5 rounded-md font-mono-tabular text-xs font-semibold transition-all cursor-pointer border ${
+                        isListening
+                          ? 'bg-amber-500/30 border-amber-300 text-amber-100 animate-pulse'
+                          : 'bg-[#0b1017]/90 border-white/15 hover:border-amber-400/60 text-amber-200'
+                      }`}
+                    >
+                      {isListening ? ui.keybindingsPressKey : formatKeyCode(code, lang)}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
 };
 
-export const ControlsModal: React.FC<{ language: Language; onClose: () => void }> = ({ language, onClose }) => {
+export const ControlsModal: React.FC<{
+  language: Language;
+  keyBindings: KeyBindings;
+  onOpenKeybindings?: () => void;
+  onClose: () => void;
+}> = ({ language, keyBindings, onOpenKeybindings, onClose }) => {
   const ui = getUI(language);
+  const k = (action: KeyAction) => formatKeyCode(keyBindings[action], language);
+  const moveKeys = `${k('moveForward')} ${k('moveLeft')} ${k('moveBackward')} ${k('moveRight')}`;
   const rows: Array<[string, string]> = [
-    ['W A S D / Arrows', `${ui.ctrlMove} (2× W = ${ui.ctrlSprint})`],
-    ['Space', ui.ctrlJump],
-    ['Shift', ui.ctrlSneak],
+    [moveKeys, ui.ctrlMove],
+    [k('sprint'), `${ui.ctrlSprint} (${language === 'en' ? 'or' : 'oder'} 2× ${k('moveForward')})`],
+    [k('sneak'), ui.ctrlSneak],
+    [k('jump'), ui.ctrlJump],
     [language === 'en' ? 'Left Click' : 'Linke Maustaste', ui.ctrlMine],
     [language === 'en' ? 'Right Click' : 'Rechte Maustaste', ui.ctrlPlace],
     [language === 'en' ? 'Wheel / 1–9' : 'Mausrad / 1–9', ui.ctrlHotbar],
-    ['E', ui.ctrlInventory],
-    ['F5', ui.ctrlPerspective],
+    [k('inventory'), ui.ctrlInventory],
+    [k('togglePerspective'), ui.ctrlPerspective],
     ['Esc', ui.ctrlPause],
-    ['M', language === 'en' ? 'Toggle Mute' : 'Audio Stummschalten'],
-    ['F1', ui.ctrlHud],
-    ['F2', ui.ctrlScreenshot],
-    ['F3', ui.ctrlDebug],
-    ['F4', ui.graphicsPreset],
-    ['F6', language === 'en' ? 'AI Inspector & Blackboard' : 'KI-Inspektor & Blackboard'],
+    [k('toggleMute'), ui.keyActionLabels.toggleMute],
+    [k('toggleHud'), ui.ctrlHud],
+    [k('screenshot'), ui.ctrlScreenshot],
+    [k('toggleDebug'), ui.ctrlDebug],
+    [k('cycleQuality'), ui.graphicsPreset],
+    [k('toggleAiDebug'), ui.keyActionLabels.toggleAiDebug],
   ];
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
-      <div className="glass-panel rounded-xl p-6 w-full max-w-md text-slate-100 max-h-[90vh] overflow-y-auto">
+      <div className="glass-panel rounded-xl p-6 w-full max-w-md text-slate-100 max-h-[90vh] flex flex-col">
         <div className="flex items-center justify-between mb-4">
           <h2 className="font-display text-2xl font-bold text-amber-100">{ui.controlsTitle}</h2>
           <button type="button" onClick={onClose} className="game-btn px-3 py-1.5 text-xs">
             {ui.close}
           </button>
         </div>
-        <div className="divide-y divide-white/10 text-xs">
+        <div className="divide-y divide-white/10 text-xs overflow-y-auto pr-1 flex-1">
           {rows.map(([key, desc]) => (
-            <div key={key} className="py-2 flex items-center justify-between gap-3">
+            <div key={`${key}-${desc}`} className="py-2 flex items-center justify-between gap-3">
               <span className="font-mono-tabular text-amber-300 font-semibold">{key}</span>
               <span className="text-slate-300 text-right">{desc}</span>
             </div>
           ))}
         </div>
+        {onOpenKeybindings && (
+          <button
+            type="button"
+            onClick={onOpenKeybindings}
+            className="game-btn game-btn-primary w-full py-2 px-3 text-xs font-semibold mt-4"
+          >
+            {ui.openKeybindingsBtn}
+          </button>
+        )}
       </div>
     </div>
   );
 };
 
 interface PauseModalProps {
+  worldName?: string;
+  worldSeed?: string;
   exportingHtml?: boolean;
   language: Language;
   onResume: () => void;
@@ -232,6 +374,8 @@ interface PauseModalProps {
 }
 
 export const PauseModal: React.FC<PauseModalProps> = ({
+  worldName,
+  worldSeed,
   exportingHtml = false,
   language,
   onResume,
@@ -245,6 +389,14 @@ export const PauseModal: React.FC<PauseModalProps> = ({
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 p-4">
       <div className="glass-panel rounded-xl p-6 w-full max-w-sm text-slate-100 text-center">
         <h2 className="font-display text-2xl font-bold text-amber-100 mb-1">{ui.pauseTitle}</h2>
+        {worldName && (
+          <div className="text-xs text-amber-200/90 font-medium mb-1">
+            {worldName}
+            {worldSeed && (
+              <span className="text-slate-400 font-mono-tabular"> · {ui.worldSeedLabel}: {worldSeed}</span>
+            )}
+          </div>
+        )}
         <p className="text-xs text-slate-400 mb-5">{ui.pauseSubtitle}</p>
         <div className="flex flex-col gap-2.5">
           <button type="button" onClick={onResume} className="game-btn game-btn-primary py-2.5 text-sm">

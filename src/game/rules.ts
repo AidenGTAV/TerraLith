@@ -3,6 +3,7 @@
 // ============================================================================
 
 import {
+  AI_CONFIG,
   BLOCK_IDS,
   BLOCKS,
   FUEL_BURN_TIMES,
@@ -159,6 +160,41 @@ export function consumeItemFromSlot(slots: SlotArray, index: number, amount = 1)
     next[index] = null;
   }
   return next;
+}
+
+/** Counts total quantity of a specific itemId across all inventory slots. */
+export function countItemById(slots: SlotArray, itemId: string): number {
+  let total = 0;
+  for (const s of slots) {
+    if (s && s.itemId === itemId && s.count > 0) {
+      total += s.count;
+    }
+  }
+  return total;
+}
+
+/** Consumes a given amount of itemId from inventory (hotbar/backpack). Returns unchanged slots if insufficient. */
+export function consumeItemById(
+  slots: SlotArray,
+  itemId: string,
+  amount = 1
+): { slots: SlotArray; consumed: boolean } {
+  if (amount <= 0) return { slots, consumed: true };
+  if (countItemById(slots, itemId) < amount) {
+    return { slots, consumed: false };
+  }
+  const next = cloneSlots(slots);
+  let rem = amount;
+  for (let i = 0; i < next.length && rem > 0; i++) {
+    const s = next[i];
+    if (s && s.itemId === itemId && s.count > 0) {
+      const take = Math.min(rem, s.count);
+      s.count -= take;
+      rem -= take;
+      if (s.count <= 0) next[i] = null;
+    }
+  }
+  return { slots: next, consumed: true };
 }
 
 export function handleSlotInteraction(
@@ -458,25 +494,36 @@ export function getMiningDuration(blockId: BlockId, heldItemId: string | null, i
   return block.hardness / speedMult;
 }
 
-export function getBlockDrop(blockId: BlockId, heldItemId: string | null): string | null {
+export const GRAVEL_FLINT_CHANCE_BASE = 0.35;
+export const GRAVEL_FLINT_CHANCE_SHOVEL = 0.5;
+
+export function getBlockDrop(
+  blockId: BlockId,
+  heldItemId: string | null,
+  rng: () => number = Math.random
+): string | null {
   const block = BLOCKS[blockId];
   if (!block || !block.drop) return null;
+  const tool = heldItemId ? ITEMS[heldItemId] : null;
   if (block.requiredTool === 'pickaxe') {
-    const tool = heldItemId ? ITEMS[heldItemId] : null;
     if (tool?.toolKind !== 'pickaxe') return null;
+  }
+  if (blockId === BLOCK_IDS.GRAVEL) {
+    const flintChance = tool?.toolKind === 'shovel' ? GRAVEL_FLINT_CHANCE_SHOVEL : GRAVEL_FLINT_CHANCE_BASE;
+    if (rng() < flintChance) return 'flint';
   }
   return block.drop;
 }
 
 export function getMeleeDamage(
   heldItemId: string | null,
-  targetKind: 'zombie' | 'animal' | 'fish' | 'dolphin' | 'turtle' | 'bird'
+  targetKind: 'zombie' | 'skeleton' | 'animal' | 'fish' | 'dolphin' | 'turtle' | 'bird'
 ): number {
   const item = heldItemId ? ITEMS[heldItemId] : null;
   if (!item || !item.attackDamage) return 1.5; // bare fist
-  if (targetKind === 'zombie') {
-    if (item.toolKind === 'sword') return item.attackDamage + 2; // Sword bonus vs zombies (§9)
-    if (item.toolKind === 'pickaxe') return Math.max(1.5, item.attackDamage - 1); // Pickaxe reduced vs zombies (§9)
+  if (targetKind === 'zombie' || targetKind === 'skeleton') {
+    if (item.toolKind === 'sword') return item.attackDamage + 2; // Sword bonus vs undead (§9)
+    if (item.toolKind === 'pickaxe') return Math.max(1.5, item.attackDamage - 1); // Pickaxe reduced vs undead (§9)
   }
   return item.attackDamage;
 }
@@ -484,15 +531,46 @@ export function getMeleeDamage(
 export interface SurvivalTickInput {
   health: number; // 0..20 (10 hearts * 2)
   hunger: number; // 0..20 (10 drumsticks * 2)
+  saturation?: number; // optional food saturation buffer drained before hunger
   dt: number;
   sprinting: boolean;
   jumping: boolean;
 }
 
-export function stepSurvivalVitals(state: SurvivalTickInput): { health: number; hunger: number; starvedTick: boolean } {
+export const HUNGER_BASE_DRAIN_PER_SEC = 0.0055;
+export const HUNGER_SPRINT_DRAIN_PER_SEC = 0.022;
+export const HUNGER_JUMP_DRAIN_PER_SEC = 0.014;
+
+/** Maps continuous [0..20] health or hunger value to discrete 'full' | 'half' | 'empty' state for icon 0..9. */
+export function getVitalIconState(
+  value: number,
+  iconIndex: number,
+  rightToLeft = false
+): 'full' | 'half' | 'empty' {
+  const rounded = Math.round(Math.max(0, Math.min(20, value)));
+  const slot = rightToLeft ? 9 - iconIndex : iconIndex;
+  const pts = rounded - slot * 2;
+  return pts >= 2 ? 'full' : pts >= 1 ? 'half' : 'empty';
+}
+
+export function stepSurvivalVitals(
+  state: SurvivalTickInput
+): { health: number; hunger: number; saturation: number; starvedTick: boolean } {
   let { health, hunger } = state;
-  const drainRate = 0.015 + (state.sprinting ? 0.065 : 0) + (state.jumping ? 0.04 : 0);
-  hunger = Math.max(0, hunger - drainRate * state.dt);
+  let saturation = Math.max(0, state.saturation ?? 0);
+  const drainRate =
+    HUNGER_BASE_DRAIN_PER_SEC +
+    (state.sprinting ? HUNGER_SPRINT_DRAIN_PER_SEC : 0) +
+    (state.jumping ? HUNGER_JUMP_DRAIN_PER_SEC : 0);
+  const totalDrain = drainRate * Math.max(0, state.dt);
+
+  if (saturation >= totalDrain) {
+    saturation -= totalDrain;
+  } else {
+    const remDrain = totalDrain - saturation;
+    saturation = 0;
+    hunger = Math.max(0, hunger - remDrain);
+  }
 
   // Full hunger (>= 18): slow natural regeneration
   if (hunger >= 18 && health < 20) {
@@ -506,7 +584,7 @@ export function stepSurvivalVitals(state: SurvivalTickInput): { health: number; 
     starvedTick = true;
   }
 
-  return { health, hunger, starvedTick };
+  return { health, hunger, saturation, starvedTick };
 }
 
 export function canSprintWithHunger(hunger: number, isCreative: boolean): boolean {
@@ -1211,6 +1289,18 @@ export function isWaterLoggedPlantSupportedOn(belowBlockId: number): boolean {
   );
 }
 
+/** Torches require a solid opaque floor or wall surface (excluding cacti, leaves & partial snow layers). */
+export function isTorchSupportedOn(supportBlockId: number): boolean {
+  const def = BLOCKS[supportBlockId];
+  return Boolean(
+    def?.solid &&
+      !def.transparent &&
+      supportBlockId !== BLOCK_IDS.CACTUS &&
+      supportBlockId !== BLOCK_IDS.LEAVES &&
+      supportBlockId !== BLOCK_IDS.SNOW_LAYER
+  );
+}
+
 /** Validates block placement rules against the target voxel and supporting block below it. */
 export function canPlaceBlockAt(
   placeBlockId: BlockId,
@@ -1224,6 +1314,10 @@ export function canPlaceBlockAt(
   const isAirOrThinSnow =
     targetCurrentBlockId === BLOCK_IDS.AIR ||
     (replaceThinSnow && targetCurrentBlockId === BLOCK_IDS.SNOW_LAYER);
+
+  if (placeBlockId === BLOCK_IDS.TORCH) {
+    return isTorchSupportedOn(belowBlockId) && isAirOrThinSnow;
+  }
 
   if (isLandPlant(placeBlockId)) {
     return isLandPlantSupportedOn(belowBlockId) && isAirOrThinSnow;
@@ -1264,6 +1358,7 @@ export function canSnowAccumulateOn(blockId: number, biomeBlend = 0): boolean {
     blockId === BLOCK_IDS.GRASS_BLOCK ||
     blockId === BLOCK_IDS.DIRT ||
     blockId === BLOCK_IDS.STONE ||
+    blockId === BLOCK_IDS.COAL_ORE ||
     blockId === BLOCK_IDS.WOOD ||
     blockId === BLOCK_IDS.LEAVES ||
     blockId === BLOCK_IDS.GRAVEL ||
@@ -1401,7 +1496,7 @@ export function isEdibleNow(
   if (!itemId) return false;
   const def = ITEMS[itemId];
   if (!def || def.category !== 'food' || !def.hungerRestore) return false;
-  return hunger < 20 || (def.healRestore ?? 0) > 0 || isCreative;
+  return Math.round(hunger) < 20 || (def.healRestore ?? 0) > 0 || isCreative;
 }
 
 export function stepEatingProgress(
@@ -1492,6 +1587,67 @@ export function scaleWeatherParamsByIntensity(base: WeatherParams, intensityLeve
     snowTarget: base.snowTarget > 0 ? clamp01(base.snowTarget * (0.48 + 0.58 * f)) : 0,
   };
 }
+
+// ============================================================================
+// BOW DRAW STATE MACHINE & BALLISTIC SHOT PARAMETERS
+// ============================================================================
+
+export const BOW_FULL_DRAW_SEC = 0.85;
+export const BOW_MIN_DRAW_SEC = 0.15;
+export const BOW_MIN_CHARGE = BOW_MIN_DRAW_SEC / BOW_FULL_DRAW_SEC;
+
+export function stepBowDraw(
+  progress: number,
+  isHolding: boolean,
+  hasArrows: boolean,
+  dt: number
+): { progress: number; readyToFire: boolean } {
+  if (!isHolding || !hasArrows) {
+    return { progress: 0, readyToFire: false };
+  }
+  const safeDt = Math.max(0, dt);
+  const next = Math.min(1, Math.max(0, progress) + safeDt / BOW_FULL_DRAW_SEC);
+  return {
+    progress: next,
+    readyToFire: next >= BOW_MIN_CHARGE,
+  };
+}
+
+export function computeBowShotParams(charge: number): {
+  speed: number;
+  damage: number;
+  crit: boolean;
+} {
+  const c = Math.max(0, Math.min(1, charge));
+  const curved = Math.pow(c, 0.85);
+  const speed = 14 + curved * 22; // 14..36 m/s
+  const crit = c >= 0.92;
+  const rawDamage = 3 + curved * 6.5 + (crit ? 0.5 : 0); // 3..10 HP
+  return {
+    speed: Number(speed.toFixed(2)),
+    damage: Number(rawDamage.toFixed(2)),
+    crit,
+  };
+}
+
+// ============================================================================
+// MODERATED NIGHT HOSTILE SPAWN CAP (ZOMBIES + SKELETONS)
+// ============================================================================
+
+export function computeHostileNightCap(
+  aggressionLevel: number,
+  isNight: boolean,
+  gpuScaleFactor: number
+): number {
+  const agg = Math.max(0, Math.min(1, aggressionLevel));
+  const scale = Math.max(0.4, Math.min(1, gpuScaleFactor));
+  if (!isNight) {
+    return Math.max(1, Math.round(1 * scale));
+  }
+  // Moderated simultaneous cap: 3..7 hostiles at full GPU scale (down from 9..14)
+  return Math.max(2, Math.min(AI_CONFIG.maxHostiles, Math.round((2 + agg * 5) * scale)));
+}
+
 
 
 

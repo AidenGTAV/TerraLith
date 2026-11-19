@@ -21,13 +21,22 @@ import {
   type SlotArray,
 } from './game/rules';
 import {
-  deleteSaveFromStorage,
+  createWorldRecord,
+  deleteWorldFromStorage,
   loadGameFromStorage,
+  loadGlobalSettings,
+  loadWorldsFromStorage,
   saveGameToStorage,
+  saveGlobalSettings,
+  updateWorldMetadata,
+  upsertWorldInStorage,
   type SaveGameData,
+  type WorldRecord,
 } from './game/storage';
+import { matchesAction, normalizeKeyBindings } from './game/keybindings';
 import { exportStandaloneHtml } from './game/exportHtml';
 import { MainMenu } from './components/MainMenu';
+import { WorldManagerModal, type WorldManagerInitialView } from './components/WorldManagerModal';
 import { HUD } from './components/HUD';
 import { InventoryModal } from './components/InventoryModal';
 import { FurnaceModal } from './components/FurnaceModal';
@@ -38,10 +47,12 @@ const LANG_PREF_KEY = 'terralith_lang_v1';
 
 function loadInitialLanguage(): Language {
   try {
-    const saved = loadGameFromStorage();
-    if (saved?.settings?.language) return saved.settings.language;
     const stored = window.localStorage?.getItem(LANG_PREF_KEY);
     if (stored === 'en' || stored === 'de') return stored;
+    const worlds = loadWorldsFromStorage();
+    if (worlds[0]?.save?.settings?.language) return worlds[0].save.settings.language;
+    const saved = loadGameFromStorage();
+    if (saved?.settings?.language) return saved.settings.language;
   } catch {
     // ignore storage access issues
   }
@@ -94,8 +105,10 @@ function TerraLithShell() {
 
   const [playState, setPlayState] = useState<PlayState>('title');
   const [subModal, setSubModal] = useState<
-    'none' | 'settings' | 'controls' | 'inventory' | 'crafting_table' | 'furnace' | 'chest'
+    'none' | 'worlds' | 'settings' | 'controls' | 'inventory' | 'crafting_table' | 'furnace' | 'chest'
   >('none');
+  const [worldModalInitialView, setWorldModalInitialView] = useState<WorldManagerInitialView>('list');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'keybindings'>('general');
   const [activeFurnaceKey, setActiveFurnaceKey] = useState<string | null>(null);
   const activeFurnaceKeyRef = useRef<string | null>(null);
   const [activeFurnaceState, setActiveFurnaceState] = useState<FurnaceState | null>(null);
@@ -104,11 +117,27 @@ function TerraLithShell() {
   const activeChestKeyRef = useRef<string | null>(null);
   const [activeChestSlots, setActiveChestSlots] = useState<SlotArray | null>(null);
 
-  const [existingSave, setExistingSave] = useState<SaveGameData | null>(() => loadGameFromStorage());
-  const [settings, setSettings] = useState<GameSettings>(() => ({
-    ...(loadGameFromStorage()?.settings ?? DEFAULT_SETTINGS),
-    language: loadInitialLanguage(),
-  }));
+  const [worlds, setWorlds] = useState<WorldRecord[]>(() =>
+    loadWorldsFromStorage(undefined, loadInitialLanguage())
+  );
+  const worldsRef = useRef<WorldRecord[]>(worlds);
+  worldsRef.current = worlds;
+  const [activeWorldId, setActiveWorldId] = useState<string | null>(null);
+  const activeWorldIdRef = useRef<string | null>(null);
+
+  const [settings, setSettings] = useState<GameSettings>(() => {
+    const base =
+      loadGlobalSettings() ??
+      loadWorldsFromStorage()[0]?.save?.settings ??
+      loadGameFromStorage()?.settings ??
+      DEFAULT_SETTINGS;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...base,
+      language: loadInitialLanguage(),
+      keyBindings: normalizeKeyBindings(base.keyBindings),
+    };
+  });
   const settingsRef = useRef<GameSettings>(settings);
   settingsRef.current = settings;
 
@@ -141,48 +170,147 @@ function TerraLithShell() {
     const engine = engineRef.current;
     if (!engine || engine.playState === 'title') return;
     const data = engine.buildSaveData();
-    if (saveGameToStorage(data)) {
-      setExistingSave(data);
+    const curId = activeWorldIdRef.current ?? data.worldId;
+    if (curId) {
+      const existing = worldsRef.current.find((w) => w.id === curId);
+      const updatedRecord: WorldRecord = existing
+        ? {
+            ...existing,
+            mode: data.mode,
+            updatedAt: data.savedAt,
+            save: {
+              ...data,
+              worldId: existing.id,
+              worldName: existing.name,
+              seedInput: existing.seedInput,
+            },
+          }
+        : createWorldRecord({
+            id: curId,
+            name:
+              data.worldName ||
+              (settingsRef.current.language === 'en' ? 'TerraLith World' : 'TerraLith Welt'),
+            seedInput: data.seedInput ?? String(data.seed),
+            mode: data.mode,
+            save: data,
+          });
+      const nextWorlds = upsertWorldInStorage(updatedRecord);
+      setWorlds(nextWorlds);
+      saveGameToStorage(updatedRecord.save ?? data);
+    } else {
+      saveGameToStorage(data);
     }
   }, []);
 
-  const handleStartNew = useCallback((mode: GameMode) => {
+  const handleCreateWorld = useCallback(
+    (params: { name: string; seedInput: string; mode: GameMode }) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const record = createWorldRecord(params);
+      activeWorldIdRef.current = record.id;
+      setActiveWorldId(record.id);
+      engine.updateSettings(settingsRef.current);
+      setSubModal('none');
+      engine.startNewGame(record.mode, {
+        seed: record.seed,
+        worldId: record.id,
+        worldName: record.name,
+        seedInput: record.seedInput,
+      });
+      const initialSave = engine.buildSaveData();
+      const persisted: WorldRecord = {
+        ...record,
+        updatedAt: initialSave.savedAt,
+        save: initialSave,
+      };
+      const nextWorlds = upsertWorldInStorage(persisted);
+      setWorlds(nextWorlds);
+      saveGameToStorage(initialSave);
+      setPlayState('playing');
+      showToast(getUI(settingsRef.current.language).toastWorldCreated);
+    },
+    [showToast]
+  );
+
+  const handlePlayWorld = useCallback((world: WorldRecord) => {
     const engine = engineRef.current;
     if (!engine) return;
-    engine.updateSettings(settingsRef.current);
+    activeWorldIdRef.current = world.id;
+    setActiveWorldId(world.id);
     setSubModal('none');
-    engine.startNewGame(mode);
+    if (world.save) {
+      const mergedSettings: GameSettings = {
+        ...world.save.settings,
+        language: settingsRef.current.language,
+        keyBindings: settingsRef.current.keyBindings,
+      };
+      setSettings(mergedSettings);
+      engine.loadSavedGame({
+        ...world.save,
+        worldId: world.id,
+        worldName: world.name,
+        seedInput: world.seedInput,
+        mode: world.mode,
+        settings: mergedSettings,
+      });
+    } else {
+      engine.updateSettings(settingsRef.current);
+      engine.startNewGame(world.mode, {
+        seed: world.seed,
+        worldId: world.id,
+        worldName: world.name,
+        seedInput: world.seedInput,
+      });
+      const initialSave = engine.buildSaveData();
+      const nextWorlds = upsertWorldInStorage({
+        ...world,
+        updatedAt: initialSave.savedAt,
+        save: initialSave,
+      });
+      setWorlds(nextWorlds);
+      saveGameToStorage(initialSave);
+    }
     setPlayState('playing');
   }, []);
 
-  const handleContinue = useCallback(() => {
-    const engine = engineRef.current;
-    const save = loadGameFromStorage();
-    if (!engine || !save) return;
-    const mergedSettings = { ...save.settings, language: settingsRef.current.language };
-    setSettings(mergedSettings);
-    setSubModal('none');
-    engine.loadSavedGame({ ...save, settings: mergedSettings });
-    setPlayState('playing');
-  }, []);
+  const handleContinueLatest = useCallback(() => {
+    const latest = worldsRef.current[0];
+    if (latest) {
+      handlePlayWorld(latest);
+    }
+  }, [handlePlayWorld]);
 
-  const handleDeleteSave = useCallback(() => {
-    deleteSaveFromStorage();
-    setExistingSave(null);
-    showToast(settingsRef.current.language === 'en' ? 'Save deleted' : 'Spielstand gelöscht');
-  }, [showToast]);
+  const handleEditWorld = useCallback(
+    (worldId: string, patch: { name: string; mode: GameMode }) => {
+      const nextWorlds = updateWorldMetadata(worldId, patch);
+      setWorlds(nextWorlds);
+      showToast(getUI(settingsRef.current.language).toastWorldUpdated);
+    },
+    [showToast]
+  );
+
+  const handleDeleteWorld = useCallback(
+    (worldId: string) => {
+      const nextWorlds = deleteWorldFromStorage(worldId);
+      setWorlds(nextWorlds);
+      if (activeWorldIdRef.current === worldId) {
+        activeWorldIdRef.current = null;
+        setActiveWorldId(null);
+      }
+      showToast(getUI(settingsRef.current.language).toastWorldDeleted);
+    },
+    [showToast]
+  );
 
   const handleExportHtml = useCallback(async () => {
     if (exportingHtml) return;
     setExportingHtml(true);
     try {
       const engine = engineRef.current;
-      let saveData: SaveGameData | null = existingSave;
+      let saveData: SaveGameData | null = worldsRef.current[0]?.save ?? null;
       if (engine && engine.playState !== 'title') {
+        persistCurrentGame();
         saveData = engine.buildSaveData();
-        if (saveGameToStorage(saveData)) {
-          setExistingSave(saveData);
-        }
       }
       const res = await exportStandaloneHtml(saveData);
       if (res.ok) {
@@ -200,17 +328,22 @@ function TerraLithShell() {
     } finally {
       setExportingHtml(false);
     }
-  }, [exportingHtml, existingSave, showToast]);
+  }, [exportingHtml, persistCurrentGame, showToast]);
 
   const handleSettingsChange = useCallback(
     (next: GameSettings) => {
+      const normalized: GameSettings = {
+        ...next,
+        keyBindings: normalizeKeyBindings(next.keyBindings),
+      };
       try {
-        window.localStorage?.setItem(LANG_PREF_KEY, next.language);
+        window.localStorage?.setItem(LANG_PREF_KEY, normalized.language);
       } catch {
         // ignore storage access issues
       }
-      setSettings(next);
-      engineRef.current?.updateSettings(next);
+      saveGlobalSettings(normalized);
+      setSettings(normalized);
+      engineRef.current?.updateSettings(normalized);
       persistCurrentGame();
     },
     [persistCurrentGame]
@@ -255,6 +388,8 @@ function TerraLithShell() {
             showToast(`${sig.itemName}: ${ui.toastToolBroken}!`);
           } else if (sig.type === 'armorBroken') {
             showToast(`${sig.itemName}: ${ui.toastArmorBroken}!`);
+          } else if (sig.type === 'noArrows') {
+            showToast(ui.toastNoArrows);
           } else if (sig.type === 'openCraftingTable') {
             activeFurnaceKeyRef.current = null;
             setActiveFurnaceKey(null);
@@ -369,8 +504,11 @@ function TerraLithShell() {
       if (playState === 'title' && subModal === 'none') {
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
-          if (existingSave) handleContinue();
-          else handleStartNew('survival');
+          if (worldsRef.current.length > 0) handleContinueLatest();
+          else {
+            setWorldModalInitialView('create');
+            setSubModal('worlds');
+          }
         }
         return;
       }
@@ -400,7 +538,8 @@ function TerraLithShell() {
 
       if (playState !== 'playing') return;
 
-      if (e.code === 'KeyE' || e.code === 'KeyI') {
+      const kb = settingsRef.current.keyBindings;
+      if (matchesAction(e.code, 'inventory', kb) || (kb.inventory === 'KeyE' && e.code === 'KeyI')) {
         if (
           subModal === 'inventory' ||
           subModal === 'crafting_table' ||
@@ -413,7 +552,7 @@ function TerraLithShell() {
           engine.exitPointerLock();
           return 'inventory';
         });
-      } else if (e.code === 'KeyM') {
+      } else if (matchesAction(e.code, 'toggleMute', kb)) {
         const muted = engine.toggleMute();
         showToast(
           muted
@@ -424,10 +563,10 @@ function TerraLithShell() {
             ? 'Audio unmuted'
             : 'Audio aktiviert'
         );
-      } else if (e.code === 'F1') {
+      } else if (matchesAction(e.code, 'toggleHud', kb)) {
         e.preventDefault();
         setHudHidden((v) => !v);
-      } else if (e.code === 'F2') {
+      } else if (matchesAction(e.code, 'screenshot', kb)) {
         e.preventDefault();
         const url = engine.captureScreenshotDataUrl();
         const a = document.createElement('a');
@@ -435,21 +574,21 @@ function TerraLithShell() {
         a.download = `TerraLith_${Date.now()}.png`;
         a.click();
         showToast(lang === 'en' ? 'Screenshot saved' : 'Screenshot gespeichert');
-      } else if (e.code === 'F3') {
+      } else if (matchesAction(e.code, 'toggleDebug', kb)) {
         e.preventDefault();
         setShowF3((v) => !v);
-      } else if (e.code === 'F4') {
+      } else if (matchesAction(e.code, 'cycleQuality', kb)) {
         e.preventDefault();
         const nextQ = engine.cycleQualityPreset();
         setSettings((prev) => ({ ...prev, quality: nextQ }));
         showToast(`${ui.graphicsPreset}: ${getQualityLabel(nextQ, lang)}`);
-      } else if (e.code === 'F5') {
+      } else if (matchesAction(e.code, 'togglePerspective', kb)) {
         e.preventDefault();
         const nextCam = engine.toggleCameraPerspective();
         const label =
           nextCam === 0 ? ui.cameraFirst : nextCam === 1 ? ui.cameraThirdBack : ui.cameraThirdFront;
         showToast(label);
-      } else if (e.code === 'F6') {
+      } else if (matchesAction(e.code, 'toggleAiDebug', kb)) {
         e.preventDefault();
         const nextAi = engine.toggleAiDebug();
         setShowF6(nextAi);
@@ -458,7 +597,7 @@ function TerraLithShell() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [playState, subModal, existingSave, handleContinue, handleStartNew, persistCurrentGame, showToast]);
+  }, [playState, subModal, handleContinueLatest, persistCurrentGame, showToast]);
 
   const handleOpenPause = () => {
     const engine = engineRef.current;
@@ -503,6 +642,7 @@ function TerraLithShell() {
   const currentSlots = telemetry?.slots ?? createInitialInventory();
   const currentArmor = telemetry?.armor ?? createInitialArmorSlots();
   const lang = settings.language;
+  const activeWorld = activeWorldId ? worlds.find((w) => w.id === activeWorldId) ?? null : null;
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#0b0f14]">
@@ -516,16 +656,40 @@ function TerraLithShell() {
       {/* Title Screen */}
       {playState === 'title' && subModal === 'none' && (
         <MainMenu
-          existingSave={existingSave}
+          worlds={worlds}
           exportingHtml={exportingHtml}
           language={lang}
           onChangeLanguage={(nextLang) => handleSettingsChange({ ...settings, language: nextLang })}
-          onContinue={handleContinue}
-          onStartNew={handleStartNew}
-          onOpenSettings={() => setSubModal('settings')}
+          onContinueLatest={handleContinueLatest}
+          onOpenWorlds={() => {
+            setWorldModalInitialView('list');
+            setSubModal('worlds');
+          }}
+          onOpenCreateWorld={() => {
+            setWorldModalInitialView('create');
+            setSubModal('worlds');
+          }}
+          onOpenSettings={() => {
+            setSettingsInitialTab('general');
+            setSubModal('settings');
+          }}
           onOpenControls={() => setSubModal('controls')}
-          onDeleteSave={handleDeleteSave}
           onExportHtml={handleExportHtml}
+        />
+      )}
+
+      {/* World Manager Modal (List / Create / Edit / Delete Worlds) */}
+      {playState === 'title' && subModal === 'worlds' && (
+        <WorldManagerModal
+          worlds={worlds}
+          language={lang}
+          initialView={worldModalInitialView}
+          onPlayWorld={handlePlayWorld}
+          onCreateWorld={handleCreateWorld}
+          onEditWorld={handleEditWorld}
+          onDeleteWorld={handleDeleteWorld}
+          onCopySeed={() => showToast(getUI(lang).worldSeedCopiedToast)}
+          onClose={() => setSubModal('none')}
         />
       )}
 
@@ -558,6 +722,7 @@ function TerraLithShell() {
           language={lang}
           gridSize={subModal === 'crafting_table' ? 3 : 2}
           activeHotbarIndex={telemetry.hotbarIndex}
+          inventoryKeyCode={settings.keyBindings.inventory}
           onRenderCharacterPreview={(canvas, opts) => engineRef.current?.renderPlayerPreview(canvas, opts)}
           onUpdateSlots={handleUpdateSlots}
           onUpdateArmor={handleUpdateArmor}
@@ -582,6 +747,7 @@ function TerraLithShell() {
             mode={telemetry.mode}
             language={lang}
             activeHotbarIndex={telemetry.hotbarIndex}
+            inventoryKeyCode={settings.keyBindings.inventory}
             onUpdateSlots={handleUpdateSlots}
             onUpdateFurnace={(next) => {
               setActiveFurnaceState(next);
@@ -612,6 +778,7 @@ function TerraLithShell() {
             mode={telemetry.mode}
             language={lang}
             activeHotbarIndex={telemetry.hotbarIndex}
+            inventoryKeyCode={settings.keyBindings.inventory}
             onUpdateChest={(next) => {
               setActiveChestSlots(next);
               engineRef.current?.setChestSlots(activeChestKey, next);
@@ -632,10 +799,15 @@ function TerraLithShell() {
       {/* Pause Modal */}
       {playState === 'paused' && subModal === 'none' && (
         <PauseModal
+          worldName={activeWorld?.name}
+          worldSeed={activeWorld?.seedInput}
           exportingHtml={exportingHtml}
           language={lang}
           onResume={handleResume}
-          onOpenSettings={() => setSubModal('settings')}
+          onOpenSettings={() => {
+            setSettingsInitialTab('general');
+            setSubModal('settings');
+          }}
           onOpenControls={() => setSubModal('controls')}
           onExportHtml={handleExportHtml}
           onMainMenu={handleBackToTitle}
@@ -646,12 +818,23 @@ function TerraLithShell() {
       {subModal === 'settings' && (
         <SettingsModal
           settings={settings}
+          initialTab={settingsInitialTab}
           onChange={handleSettingsChange}
           onClose={() => setSubModal('none')}
         />
       )}
 
-      {subModal === 'controls' && <ControlsModal language={lang} onClose={() => setSubModal('none')} />}
+      {subModal === 'controls' && (
+        <ControlsModal
+          language={lang}
+          keyBindings={settings.keyBindings}
+          onOpenKeybindings={() => {
+            setSettingsInitialTab('keybindings');
+            setSubModal('settings');
+          }}
+          onClose={() => setSubModal('none')}
+        />
+      )}
 
       {/* Death Modal */}
       {playState === 'gameover' && (

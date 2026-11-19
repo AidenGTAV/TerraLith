@@ -1138,6 +1138,166 @@ export class ProceduralAudioEngine {
     rasp.stop(now + 0.6);
   }
 
+  public playSkeletonRattle(pos: THREE.Vector3): void {
+    if (!this.ctx || !this.noiseBuffer || this.muted) return;
+    const sp = this.getSpatialParams(pos, 34);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+    const clacks = 3 + (Math.random() < 0.45 ? 1 : 0);
+
+    for (let i = 0; i < clacks; i++) {
+      const t = now + i * (0.048 + Math.random() * 0.032);
+      const baseF = 1150 + Math.random() * 750;
+
+      // Hollow ceramic/bone knock resonant partial
+      const osc = this.ctx.createOscillator();
+      const og = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(baseF, t);
+      osc.frequency.exponentialRampToValueAtTime(baseF * 0.52, t + 0.036);
+      og.gain.setValueAtTime(0.001, t);
+      og.gain.linearRampToValueAtTime(0.15 * sp.gain * (1 - i * 0.14), t + 0.004);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 0.042);
+      osc.connect(og);
+      this.routeSpatial(og, 1, sp.pan, 0.24);
+      osc.start(t);
+      osc.stop(t + 0.048);
+
+      // Dry bony transient click
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const bf = this.ctx.createBiquadFilter();
+      bf.type = 'bandpass';
+      bf.frequency.value = baseF * 1.45;
+      bf.Q.value = 5.5;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.18 * sp.gain, t);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.028);
+      src.connect(bf);
+      bf.connect(ng);
+      this.routeSpatial(ng, 1, sp.pan, 0.22);
+      src.start(t);
+      src.stop(t + 0.035);
+    }
+  }
+
+  public playBowDraw(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || this.muted) return;
+    const sp = this.getSpatialParams(pos, 22);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    // Subtle taut wood creak & bowstring tension pull
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.pinkNoiseBuffer;
+    const bf = this.ctx.createBiquadFilter();
+    bf.type = 'bandpass';
+    bf.frequency.setValueAtTime(340, now);
+    bf.frequency.exponentialRampToValueAtTime(760, now + 0.24);
+    bf.Q.value = 4.2;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.11 * sp.gain, now + 0.06);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+    src.connect(bf);
+    bf.connect(g);
+    this.routeSpatial(g, 1, sp.pan, 0.14);
+    src.start(now);
+    src.stop(now + 0.28);
+  }
+
+  public playBowShoot(power = 1.0, pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || this.muted) return;
+    const sp = this.getSpatialParams(pos, 32);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+    const p = THREE.MathUtils.clamp(power, 0.2, 1.0);
+
+    // Layer 1: Crisp plucked bowstring twang
+    const twang = this.ctx.createOscillator();
+    const tg = this.ctx.createGain();
+    twang.type = 'triangle';
+    const baseF = 165 + p * 125;
+    twang.frequency.setValueAtTime(baseF * 1.35, now);
+    twang.frequency.exponentialRampToValueAtTime(baseF * 0.65, now + 0.14);
+    tg.gain.setValueAtTime(0.001, now);
+    tg.gain.linearRampToValueAtTime((0.18 + p * 0.12) * sp.gain, now + 0.008);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    twang.connect(tg);
+    this.routeSpatial(tg, 1, sp.pan, 0.2);
+    twang.start(now);
+    twang.stop(now + 0.18);
+
+    // Layer 2: High-speed arrow air whoosh
+    const whoosh = this.ctx.createBufferSource();
+    whoosh.buffer = this.noiseBuffer;
+    const wf = this.ctx.createBiquadFilter();
+    wf.type = 'bandpass';
+    wf.frequency.setValueAtTime(950 + p * 1100, now);
+    wf.frequency.exponentialRampToValueAtTime(3200 + p * 1200, now + 0.05);
+    wf.frequency.exponentialRampToValueAtTime(720, now + 0.16);
+    wf.Q.value = 1.9;
+    const wg = this.ctx.createGain();
+    wg.gain.setValueAtTime(0.001, now);
+    wg.gain.linearRampToValueAtTime((0.16 + p * 0.14) * sp.gain, now + 0.018);
+    wg.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    whoosh.connect(wf);
+    wf.connect(wg);
+    this.routeSpatial(wg, 1, sp.pan, 0.22);
+    whoosh.start(now);
+    whoosh.stop(now + 0.2);
+  }
+
+  public playArrowHit(hitEntity: boolean, pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.noiseBuffer || !this.pinkNoiseBuffer || this.muted) return;
+    const sp = this.getSpatialParams(pos, 32);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    if (hitEntity) {
+      // Crisp hit confirmation ping + impact thwack
+      const ping = this.ctx.createOscillator();
+      const pg = this.ctx.createGain();
+      ping.type = 'sine';
+      ping.frequency.setValueAtTime(880, now);
+      ping.frequency.exponentialRampToValueAtTime(1180, now + 0.075);
+      pg.gain.setValueAtTime(0.16 * sp.gain, now);
+      pg.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      ping.connect(pg);
+      this.routeSpatial(pg, 1, sp.pan, 0.16);
+      ping.start(now);
+      ping.stop(now + 0.1);
+    }
+
+    // Impact thunk into wood/stone/target
+    const thunk = this.ctx.createOscillator();
+    const tg = this.ctx.createGain();
+    thunk.type = 'triangle';
+    thunk.frequency.setValueAtTime(hitEntity ? 210 : 285, now);
+    thunk.frequency.exponentialRampToValueAtTime(68, now + 0.09);
+    tg.gain.setValueAtTime(0.24 * sp.gain, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    thunk.connect(tg);
+    this.routeSpatial(tg, 1, sp.pan, 0.2);
+    thunk.start(now);
+    thunk.stop(now + 0.11);
+
+    const snap = this.ctx.createBufferSource();
+    snap.buffer = this.pinkNoiseBuffer;
+    const sf = this.ctx.createBiquadFilter();
+    sf.type = 'bandpass';
+    sf.frequency.value = hitEntity ? 1400 : 920;
+    sf.Q.value = 2.4;
+    const sg = this.ctx.createGain();
+    sg.gain.setValueAtTime(0.18 * sp.gain, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    snap.connect(sf);
+    sf.connect(sg);
+    this.routeSpatial(sg, 1, sp.pan, 0.18);
+    snap.start(now);
+    snap.stop(now + 0.07);
+  }
+
   public playThunder(distance: number, pos?: THREE.Vector3): void {
     if (!this.ctx || !this.brownNoiseBuffer || !this.noiseBuffer || this.muted) return;
     const sp = pos

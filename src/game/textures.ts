@@ -1356,6 +1356,102 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       ao = clamp(0.80 + val * 0.20, 0.74, 1.0) * (0.88 + 0.12 * bevAO);
       break;
     }
+
+    case TILE_INDEX.COAL_ORE: {
+      // Granite stone host rock studded with jagged glossy anthracite coal veins
+      const cracks = crackNetwork(u, v, 5, 1103);
+      const quartz = speckle(u, v, 24, 0.88, 1123);
+      const strata = fbm2D(u * 6, v * 12, 3, 2.0, 0.5, 1151, 6);
+      const stoneBase = 112 + macro * 26 + meso * 20 + strata * 16 - cracks * 38;
+
+      // 6 distinct embedded anthracite coal pockets with faceted ridges
+      const pockets: Array<[number, number, number, number]> = [
+        [0.24, 0.74, 0.14, 0.10],
+        [0.68, 0.78, 0.13, 0.09],
+        [0.44, 0.54, 0.15, 0.11],
+        [0.80, 0.44, 0.12, 0.10],
+        [0.22, 0.30, 0.13, 0.10],
+        [0.60, 0.22, 0.15, 0.10],
+      ];
+      let inCoal = false;
+      let inRim = false;
+      let coalFacet = 0;
+      const warp = (fbm2D(u * 14, v * 14, 2, 2.0, 0.5, 3109, 14) - 0.5) * 0.08;
+      for (const [px, py, rx, ry] of pockets) {
+        const dx = (u - px + warp) / rx;
+        const dy = (v - py - warp * 0.7) / ry;
+        const d = Math.hypot(dx, dy);
+        if (d < 0.88) {
+          inCoal = true;
+          coalFacet = clamp(1.0 - d, 0, 1);
+          break;
+        } else if (d < 1.08) {
+          inRim = true;
+        }
+      }
+
+      if (inCoal) {
+        const glint = speckle(u, v, 28, 0.82, 3137) * 42;
+        const facet = Math.abs(fbm2D(u * 18, v * 18, 2, 2.0, 0.5, 3163, 18) - 0.5) * 52;
+        const cTone = 20 + coalFacet * 22 + facet + glint;
+        r = cTone;
+        g = cTone + 2;
+        b = cTone + 6;
+        h = 0.72 + coalFacet * 0.22;
+        ao = bevAO * 0.86;
+        rough = clamp(0.32 - glint * 0.004, 0.16, 0.52);
+        metal = 0.28;
+      } else {
+        const rimDark = inRim ? 0.76 : 1.0;
+        r = (stoneBase + quartz * 30) * rimDark;
+        g = (stoneBase + quartz * 30) * rimDark;
+        b = (stoneBase + 4 + quartz * 34) * rimDark;
+        h = (0.54 + meso * 0.18 - cracks * 0.32) * (inRim ? 0.78 : 1.0);
+        ao = bevAO * (inRim ? 0.74 : 1.0 - cracks * 0.32);
+        rough = clamp(0.80 - quartz * 0.3, 0.42, 0.94);
+      }
+      break;
+    }
+
+    case TILE_INDEX.TORCH: {
+      // Wooden shaft (bottom 62%), forged iron collar (62-72%), glowing ember/flame tip (72-100%)
+      const woodGrain = directionalStreaks(u, v, 0.04, 4, 24, 3203, 8);
+      if (v >= 0.74) {
+        const core = smoothstep(0.45, 0.0, Math.abs(u - 0.5)) * smoothstep(0.74, 0.96, v);
+        const ember = clamp(0.35 + meso * 0.4 + core * 0.55, 0, 1);
+        const col = gradientRamp(ember, [
+          [0.0, [160, 48, 12]],
+          [0.45, [245, 132, 26]],
+          [0.8, [255, 208, 68]],
+          [1.0, [255, 250, 195]],
+        ]);
+        r = col[0];
+        g = col[1];
+        b = col[2];
+        h = 0.78 + core * 0.2;
+        ao = 1.0;
+        rough = 0.25;
+      } else if (v >= 0.64) {
+        // Dark iron binding collar
+        const iron = 58 + meso * 24;
+        r = iron;
+        g = iron + 2;
+        b = iron + 6;
+        h = 0.76;
+        ao = 0.9;
+        rough = 0.42;
+        metal = 0.82;
+      } else {
+        // Seasoned oak handle
+        r = 136 + woodGrain * 34;
+        g = 90 + woodGrain * 24;
+        b = 48 + woodGrain * 14;
+        h = 0.55 + woodGrain * 0.2;
+        ao = 0.92;
+        rough = 0.68;
+      }
+      break;
+    }
   }
 
   return {
@@ -1396,7 +1492,7 @@ export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBR
   const imgO = ctxO.createImageData(atlasPx, atlasPx);
   const imgH = ctxH.createImageData(atlasPx, atlasPx);
 
-  const numTiles = 37;
+  const numTiles = 39;
   const tileAvgColors: THREE.Color[] = [];
   const heightBuf = new Float32Array(tileSize * tileSize);
 

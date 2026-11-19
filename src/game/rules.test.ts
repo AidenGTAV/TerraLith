@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   BLOCK_IDS,
   BLOCKS,
+  DEFAULT_KEY_BINDINGS,
+  DEFAULT_SETTINGS,
   FLOWER_BLOCK_IDS,
   ITEMS,
   PLACEABLE_BLOCK_IDS,
@@ -20,6 +22,7 @@ import { injectSaveIntoStandaloneHtml } from './exportHtml';
 import {
   addItemToInventory,
   applyArmorDamageReduction,
+  BOW_FULL_DRAW_SEC,
   CACTUS_CONTACT_DAMAGE,
   CACTUS_INSET,
   canPlaceBlockAt,
@@ -27,9 +30,13 @@ import {
   clampWeatherIntensity,
   computeArmorDamageReductionPercent,
   computeArmorDefense,
+  computeBowShotParams,
   computeDayNightAtmosphere,
+  computeHostileNightCap,
   computeSunDirection,
+  consumeItemById,
   countInventoryItems,
+  countItemById,
   craftFromGrid,
   createBoatPhysicsState,
   createFurnaceState,
@@ -54,13 +61,16 @@ import {
   getMiningDuration,
   getRuinSiteForRegion,
   getSnowLayerHeight,
+  getVitalIconState,
   getWeatherIntensityFactor,
   handleArmorSlotClick,
   handleSlotInteraction,
+  HUNGER_BASE_DRAIN_PER_SEC,
   isCactusSupportedOn,
   isEdibleNow,
   isLandPlantSupportedOn,
   isSnowLayerSupportedOn,
+  isTorchSupportedOn,
   isValidFuel,
   isWaterLoggedPlantSupportedOn,
   MAX_AIR,
@@ -72,6 +82,7 @@ import {
   SNOW_NATURAL_MAX_LAYERS,
   smootherstep01,
   stepBoatPhysics,
+  stepBowDraw,
   stepDrowningVitals,
   stepEatingProgress,
   stepFurnace,
@@ -79,6 +90,7 @@ import {
   stepSnowLayerMelt,
   stepSurvivalVitals,
 } from './rules';
+import { stepArrowKinematics } from './projectiles';
 import {
   getBiomeLabel,
   getBlockName,
@@ -91,11 +103,26 @@ import {
   computePreferredStyle,
   createDefaultDirectorStats,
   createDefaultProfile,
+  createWorldRecord,
   deleteSaveFromStorage,
+  deleteWorldFromStorage,
   loadGameFromStorage,
+  loadGlobalSettings,
+  loadWorldsFromStorage,
+  parseWorldSeed,
   saveGameToStorage,
+  saveGlobalSettings,
+  updateWorldMetadata,
+  upsertWorldInStorage,
   type SaveGameData,
 } from './storage';
+import {
+  formatKeyCode,
+  isActionHeldInSet,
+  matchesAction,
+  normalizeKeyBindings,
+  rebindAction,
+} from './keybindings';
 
 test('exact 9 placeable blocks and all quality/weather presets exist', () => {
   assert.equal(PLACEABLE_BLOCK_IDS.length, 9);
@@ -358,6 +385,7 @@ test('storage round-trips save data cleanly using in-memory Storage mock', () =>
       cameraShake: true,
       masterVolume: 0.7,
       language: 'de',
+      keyBindings: { ...DEFAULT_KEY_BINDINGS },
     },
     chunkDiffs: [['0,0', [[1234, BLOCK_IDS.WOOD]]]],
     playerProfile: profile,
@@ -492,6 +520,7 @@ test('injectSaveIntoStandaloneHtml strips runtime external scripts like /_aistud
       cameraShake: true,
       masterVolume: 0.65,
       language: 'de',
+      keyBindings: { ...DEFAULT_KEY_BINDINGS },
     },
     chunkDiffs: [['</script><script>alert(1)</script>', [[10, 4]]]],
     playerProfile: createDefaultProfile(),
@@ -1444,5 +1473,395 @@ test('flowers and land plants cannot be built on flowers, tall grass, air, or in
   world.setBlock(bx, groundY, bz, BLOCK_IDS.STONE, true, false);
   assert.equal(world.getBlock(bx, groundY + 1, bz), BLOCK_IDS.AIR);
 });
+
+test('flint drops from gravel, bow and arrows craft in 3x3 Werkbank, and bow ballistics work reliably', () => {
+  assert.ok(ITEMS.flint && ITEMS.arrow && ITEMS.bow);
+  assert.equal(ITEMS.bow.toolKind, 'bow');
+  assert.equal(ITEMS.bow.maxDurability, 160);
+
+  // Bilingual DE/EN names & UI labels
+  assert.equal(getItemName('bow', 'de'), 'Bogen');
+  assert.equal(getItemName('bow', 'en'), 'Bow');
+  assert.equal(getItemName('arrow', 'de'), 'Pfeil');
+  assert.equal(getItemName('arrow', 'en'), 'Arrow');
+  assert.equal(getItemName('flint', 'de'), 'Flint');
+  assert.equal(getItemName('flint', 'en'), 'Flint');
+  assert.ok(getUI('de').toastNoArrows.length > 0 && getUI('en').toastNoArrows.length > 0);
+
+  // Gravel drops Flint deterministically based on RNG & gets boosted with Shovel
+  assert.equal(getBlockDrop(BLOCK_IDS.GRAVEL, null, () => 0.1), 'flint');
+  assert.equal(getBlockDrop(BLOCK_IDS.GRAVEL, null, () => 0.42), 'gravel');
+  assert.equal(getBlockDrop(BLOCK_IDS.GRAVEL, 'shovel', () => 0.42), 'flint');
+  assert.equal(getBlockDrop(BLOCK_IDS.GRAVEL, 'wooden_shovel', () => 0.48), 'flint');
+  assert.equal(getBlockDrop(BLOCK_IDS.GRAVEL, 'shovel', () => 0.75), 'gravel');
+
+  // Arrow recipe: Flint + Stick + Feather vertical -> 4x Arrow (3x3 table required)
+  const arrowGrid = [
+    null, { itemId: 'flint', count: 1 }, null,
+    null, { itemId: 'sticks', count: 1 }, null,
+    null, { itemId: 'feather', count: 1 }, null,
+  ];
+  const matchedArrow = matchCraftingRecipe(arrowGrid, 3);
+  assert.equal(matchedArrow?.id, 'craft_arrow');
+  const craftedArrow = craftFromGrid(arrowGrid, 3);
+  assert.equal(craftedArrow.output?.itemId, 'arrow');
+  assert.equal(craftedArrow.output?.count, 4);
+
+  // Bow recipe: 3x Sticks + 3x Wool (normal and mirrored) -> 1x Bow
+  const bowGrid = [
+    null, { itemId: 'sticks', count: 1 }, { itemId: 'wool', count: 1 },
+    { itemId: 'sticks', count: 1 }, null, { itemId: 'wool', count: 1 },
+    null, { itemId: 'sticks', count: 1 }, { itemId: 'wool', count: 1 },
+  ];
+  assert.equal(matchCraftingRecipe(bowGrid, 3)?.id, 'craft_bow');
+
+  const bowGridMirrored = [
+    { itemId: 'wool', count: 1 }, { itemId: 'sticks', count: 1 }, null,
+    { itemId: 'wool', count: 1 }, null, { itemId: 'sticks', count: 1 },
+    { itemId: 'wool', count: 1 }, { itemId: 'sticks', count: 1 }, null,
+  ];
+  assert.equal(matchCraftingRecipe(bowGridMirrored, 3)?.id, 'craft_bow');
+
+  // Quick-craft bow & arrows, then consume arrows cleanly
+  let slots = createInitialInventory();
+  slots = addItemToInventory(slots, 'sticks', 4).slots;
+  slots = addItemToInventory(slots, 'wool', 3).slots;
+  slots = addItemToInventory(slots, 'flint', 1).slots;
+  slots = addItemToInventory(slots, 'feather', 1).slots;
+
+  const bowRec = RECIPES.find((r) => r.id === 'craft_bow')!;
+  const arrRec = RECIPES.find((r) => r.id === 'craft_arrow')!;
+  const qBow = executeQuickCraft(slots, bowRec);
+  assert.equal(qBow.crafted, true);
+  const qArr = executeQuickCraft(qBow.slots, arrRec);
+  assert.equal(qArr.crafted, true);
+  assert.equal(countItemById(qArr.slots, 'arrow'), 4);
+
+  const afterShot = consumeItemById(qArr.slots, 'arrow', 1);
+  assert.equal(afterShot.consumed, true);
+  assert.equal(countItemById(afterShot.slots, 'arrow'), 3);
+  assert.equal(consumeItemById(afterShot.slots, 'arrow', 10).consumed, false);
+
+  // Bow draw state machine & velocity/damage scaling
+  let prog = 0;
+  let ready = false;
+  for (let i = 0; i < 11; i++) {
+    const res = stepBowDraw(prog, true, true, BOW_FULL_DRAW_SEC / 10);
+    prog = res.progress;
+    ready = res.readyToFire;
+  }
+  assert.equal(prog, 1);
+  assert.equal(ready, true);
+  assert.equal(stepBowDraw(0.5, true, false, 0.1).progress, 0);
+
+  const weakShot = computeBowShotParams(0.2);
+  const fullShot = computeBowShotParams(1.0);
+  assert.ok(fullShot.speed > weakShot.speed * 1.5);
+  assert.ok(fullShot.damage >= 9.5 && fullShot.crit === true);
+  assert.equal(weakShot.crit, false);
+
+  // Arrow projectile kinematics: gravity pulls arrow downward; water slows horizontal velocity faster
+  const airStep = stepArrowKinematics({ x: 0, y: 10, z: 0 }, { x: 25, y: 2, z: 0 }, 0.05, false);
+  assert.ok(airStep.pos.x > 1.0 && airStep.vel.y < 2);
+  const waterStep = stepArrowKinematics({ x: 0, y: 10, z: 0 }, { x: 25, y: 0, z: 0 }, 0.05, true);
+  assert.ok(waterStep.vel.x < airStep.vel.x);
+
+  // Sword bonus applies to skeletons too; night cap is moderated
+  assert.ok(getMeleeDamage('sword', 'skeleton') > getMeleeDamage('wooden_sword', 'skeleton'));
+  assert.ok(computeHostileNightCap(0.5, true, 1.0) <= 6);
+  assert.ok(computeHostileNightCap(1.0, true, 1.0) <= 7);
+  assert.equal(computeHostileNightCap(1.0, false, 1.0), 1);
+});
+
+test('hunger bar first drumstick fills completely after eating, saturation buffers drain, and drain is moderated', () => {
+  // Regression test: previously hunger = 19.9997 right after eating caused i=0 drumstick to stay "half"
+  assert.equal(getVitalIconState(20, 0, true), 'full');
+  assert.equal(getVitalIconState(19.999, 0, true), 'full');
+  assert.equal(getVitalIconState(19.6, 0, true), 'full');
+  assert.equal(getVitalIconState(19.2, 0, true), 'half');
+  assert.equal(getVitalIconState(18.0, 0, true), 'empty');
+  assert.equal(getVitalIconState(18.0, 1, true), 'full');
+  assert.equal(getVitalIconState(0, 9, true), 'empty');
+
+  // Health bar (left-to-right) also fills cleanly at 19.99
+  assert.equal(getVitalIconState(19.99, 9, false), 'full');
+  assert.equal(getVitalIconState(19.0, 9, false), 'half');
+
+  // Eating check aligns with rounded HUD state (20 = full, 19 = edible)
+  assert.equal(isEdibleNow('cooked_beef', 19.95, false), false);
+  assert.equal(isEdibleNow('cooked_beef', 19.2, false), true);
+
+  // Moderated base hunger drain (< 0.01/sec -> >30 minutes to starve while idle)
+  assert.ok(HUNGER_BASE_DRAIN_PER_SEC < 0.008);
+
+  // Saturation absorbs hunger drain cleanly right after eating so hunger stays at 20
+  const buffered = stepSurvivalVitals({
+    health: 20,
+    hunger: 20,
+    saturation: 2.0,
+    sprinting: true,
+    jumping: false,
+    dt: 5.0,
+  });
+  assert.equal(buffered.hunger, 20);
+  assert.ok(buffered.saturation < 2.0 && buffered.saturation > 1.5);
+
+  // Without saturation, hunger drains slowly
+  const unbuffered = stepSurvivalVitals({
+    health: 20,
+    hunger: 20,
+    saturation: 0,
+    sprinting: false,
+    jumping: false,
+    dt: 10.0,
+  });
+  assert.ok(unbuffered.hunger > 19.9 && unbuffered.hunger < 20);
+});
+
+test('coal ore worldgen, coal fuel, torch crafting (2x2 & 3x3), and floor/wall torch support work reliably', async () => {
+  const { VoxelWorld } = await import('./world');
+
+  // Block & item definitions + DE/EN i18n
+  assert.ok(BLOCKS[BLOCK_IDS.COAL_ORE] && BLOCKS[BLOCK_IDS.TORCH]);
+  assert.ok(ITEMS.coal_ore && ITEMS.coal && ITEMS.torch);
+  assert.equal(getItemName('coal_ore', 'de'), 'Kohleerz');
+  assert.equal(getItemName('coal_ore', 'en'), 'Coal Ore');
+  assert.equal(getItemName('coal', 'de'), 'Kohle');
+  assert.equal(getItemName('coal', 'en'), 'Coal');
+  assert.equal(getItemName('torch', 'de'), 'Fackel');
+  assert.equal(getItemName('torch', 'en'), 'Torch');
+
+  // Coal Ore requires pickaxe and drops coal; Coal burns as furnace fuel
+  assert.equal(getBlockDrop(BLOCK_IDS.COAL_ORE, null), null);
+  assert.equal(getBlockDrop(BLOCK_IDS.COAL_ORE, 'wooden_pickaxe'), 'coal');
+  assert.equal(getBlockDrop(BLOCK_IDS.COAL_ORE, 'pickaxe'), 'coal');
+  assert.equal(getBlockDrop(BLOCK_IDS.TORCH, null), 'torch');
+  assert.equal(isValidFuel('coal'), true);
+
+  // Both coal + sticks and charcoal + sticks craft 4x Torch in 2x2 inventory AND 3x3 crafting table
+  const coalTorch2x2 = [
+    { itemId: 'coal', count: 1 }, null,
+    { itemId: 'sticks', count: 1 }, null,
+  ];
+  assert.equal(matchCraftingRecipe(coalTorch2x2, 2)?.id, 'craft_torch_coal');
+  const craftedCoalTorch = craftFromGrid(coalTorch2x2, 2);
+  assert.equal(craftedCoalTorch.output?.itemId, 'torch');
+  assert.equal(craftedCoalTorch.output?.count, 4);
+
+  const charcoalTorch2x2 = [
+    null, { itemId: 'charcoal', count: 1 },
+    null, { itemId: 'sticks', count: 1 },
+  ];
+  assert.equal(matchCraftingRecipe(charcoalTorch2x2, 2)?.id, 'craft_torch_charcoal');
+
+  // Support rules & placement checks
+  assert.equal(isTorchSupportedOn(BLOCK_IDS.STONE), true);
+  assert.equal(isTorchSupportedOn(BLOCK_IDS.COAL_ORE), true);
+  assert.equal(isTorchSupportedOn(BLOCK_IDS.TORCH), false);
+  assert.equal(isTorchSupportedOn(BLOCK_IDS.LEAVES), false);
+  assert.equal(isTorchSupportedOn(BLOCK_IDS.WATER), false);
+  assert.equal(canPlaceBlockAt(BLOCK_IDS.TORCH, BLOCK_IDS.AIR, BLOCK_IDS.STONE), true);
+  assert.equal(canPlaceBlockAt(BLOCK_IDS.TORCH, BLOCK_IDS.AIR, BLOCK_IDS.AIR), false);
+  assert.equal(canSnowAccumulateOn(BLOCK_IDS.COAL_ORE), true);
+
+  // Worldgen spawns Coal Ore veins underground + floor/wall torch cascading & persistence
+  const world = new VoxelWorld(424242, null as never, null as never, null as never, null as never);
+  let coalOreCount = 0;
+  for (let cz = -1; cz <= 1; cz++) {
+    for (let cx = -1; cx <= 1; cx++) {
+      world.generateChunkData(cx, cz);
+      for (let lz = 0; lz < 16; lz++) {
+        for (let lx = 0; lx < 16; lx++) {
+          const wx = cx * 16 + lx;
+          const wz = cz * 16 + lz;
+          for (let y = 2; y < 56; y++) {
+            if (world.getBlock(wx, y, wz) === BLOCK_IDS.COAL_ORE) coalOreCount++;
+          }
+        }
+      }
+    }
+  }
+  assert.ok(coalOreCount >= 40, `Expected underground Coal Ore veins, found only ${coalOreCount}`);
+
+  // Floor torch & wall torch placement, tracking, export, and support-break cascade
+  const bx = 4;
+  const by = 45;
+  const bz = 4;
+  world.setBlock(bx, by, bz, BLOCK_IDS.STONE, true, true);
+  world.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, true, false);
+  world.setBlock(bx + 1, by, bz, BLOCK_IDS.AIR, true, false);
+
+  world.blockMeta.set(`${bx},${by + 1},${bz}`, { facing: 'UP' });
+  world.setBlock(bx, by + 1, bz, BLOCK_IDS.TORCH, true, true);
+  world.blockMeta.set(`${bx + 1},${by},${bz}`, { facing: 'E' });
+  world.setBlock(bx + 1, by, bz, BLOCK_IDS.TORCH, true, true);
+
+  assert.equal(world.torchPositions.has(`${bx},${by + 1},${bz}`), true);
+  assert.equal(world.torchPositions.has(`${bx + 1},${by},${bz}`), true);
+  const exported = world.exportTorchFacings();
+  assert.ok(exported.some(([k, f]) => k === `${bx + 1},${by},${bz}` && f === 'E'));
+
+  // Breaking the supporting stone block cascades and removes both the floor torch above and the wall torch on +X
+  world.setBlock(bx, by, bz, BLOCK_IDS.AIR, true, true);
+  assert.equal(world.getBlock(bx, by + 1, bz), BLOCK_IDS.AIR);
+  assert.equal(world.getBlock(bx + 1, by, bz), BLOCK_IDS.AIR);
+  assert.equal(world.torchPositions.has(`${bx},${by + 1},${bz}`), false);
+  assert.equal(world.torchPositions.has(`${bx + 1},${by},${bz}`), false);
+});
+
+test('multi-world manager supports seed parsing, create/edit/delete, persistence, and legacy save migration', () => {
+  const store = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  // Deterministic numeric & text seed parsing
+  assert.equal(parseWorldSeed('424242').seed, 424242);
+  assert.equal(parseWorldSeed('-98765').seed, 98765);
+  const textSeedA = parseWorldSeed('Dracheninsel');
+  const textSeedB = parseWorldSeed('Dracheninsel');
+  assert.equal(textSeedA.seed, textSeedB.seed);
+  assert.equal(textSeedA.seedInput, 'Dracheninsel');
+  assert.ok(textSeedA.seed > 0);
+  assert.notEqual(textSeedA.seed, parseWorldSeed('Bergdorf').seed);
+
+  // Create & save two worlds
+  const w1 = createWorldRecord({ name: 'Meine Insel', seedInput: 'Dracheninsel', mode: 'survival' });
+  const w2 = createWorldRecord({ name: 'Kreativ-Stadt', seedInput: '777123', mode: 'creative' });
+  upsertWorldInStorage(w1, mockStorage);
+  const afterCreate = upsertWorldInStorage(w2, mockStorage);
+  assert.equal(afterCreate.length, 2);
+
+  const loaded = loadWorldsFromStorage(mockStorage);
+  assert.equal(loaded.length, 2);
+  assert.ok(loaded.some((w) => w.name === 'Meine Insel' && w.seedInput === 'Dracheninsel' && w.mode === 'survival'));
+  assert.ok(loaded.some((w) => w.name === 'Kreativ-Stadt' && w.seed === 777123 && w.mode === 'creative'));
+
+  // Edit world name & mode (keeping seed immutable)
+  const afterEdit = updateWorldMetadata(w1.id, { name: 'Drachenreich', mode: 'creative' }, mockStorage);
+  const edited = afterEdit.find((w) => w.id === w1.id)!;
+  assert.equal(edited.name, 'Drachenreich');
+  assert.equal(edited.mode, 'creative');
+  assert.equal(edited.seed, w1.seed);
+  assert.equal(edited.seedInput, 'Dracheninsel');
+
+  // Delete one world, then delete the last world
+  const afterDeleteOne = deleteWorldFromStorage(w2.id, mockStorage);
+  assert.equal(afterDeleteOne.length, 1);
+  assert.equal(afterDeleteOne[0].id, w1.id);
+
+  const afterDeleteAll = deleteWorldFromStorage(w1.id, mockStorage);
+  assert.equal(afterDeleteAll.length, 0);
+
+  // Legacy single-save migration into multi-world list
+  store.clear();
+  const legacySave: SaveGameData = {
+    version: 1,
+    savedAt: '2026-11-19T12:00:00.000Z',
+    seed: 555333,
+    mode: 'survival',
+    player: { x: 2, y: 30, z: 2, yaw: 0, pitch: 0, health: 20, hunger: 20, flying: false },
+    hotbarIndex: 0,
+    inventory: createInitialInventory(),
+    timeOfDay: 0.3,
+    weather: { current: 'sunny', next: 'sunny', transition: 0, wetness: 0, snowAmount: 0 },
+    settings: { ...DEFAULT_SETTINGS },
+    chunkDiffs: [],
+    playerProfile: createDefaultProfile(),
+    directorStats: createDefaultDirectorStats(),
+  };
+  saveGameToStorage(legacySave, mockStorage);
+  const migrated = loadWorldsFromStorage(mockStorage, 'de');
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0].seed, 555333);
+  assert.equal(migrated[0].mode, 'survival');
+  assert.ok(migrated[0].save && migrated[0].save.seed === 555333);
+
+  // DE & EN UI strings for world manager exist
+  const de = getUI('de');
+  const en = getUI('en');
+  assert.equal(de.worldsMenuButton, 'Welten verwalten');
+  assert.equal(en.worldsMenuButton, 'Manage Worlds');
+  assert.ok(de.worldSeedLabel.length > 0 && en.worldSeedLabel.length > 0);
+});
+
+test('keybindings default to ControlLeft for sneak and ShiftLeft for sprint, support conflict swapping and persistence', () => {
+  // User-requested defaults: STRG = Sneak, SHIFT = Sprint
+  assert.equal(DEFAULT_KEY_BINDINGS.sneak, 'ControlLeft');
+  assert.equal(DEFAULT_KEY_BINDINGS.sprint, 'ShiftLeft');
+  assert.equal(formatKeyCode(DEFAULT_KEY_BINDINGS.sneak, 'de'), 'STRG');
+  assert.equal(formatKeyCode(DEFAULT_KEY_BINDINGS.sneak, 'en'), 'Ctrl');
+  assert.equal(formatKeyCode(DEFAULT_KEY_BINDINGS.sprint, 'de'), 'SHIFT');
+  assert.equal(formatKeyCode(DEFAULT_KEY_BINDINGS.sprint, 'en'), 'Shift');
+  assert.equal(formatKeyCode('Space', 'de'), 'Leertaste');
+
+  // Modifier mirroring works when right side is unbound
+  assert.equal(matchesAction('ControlLeft', 'sneak', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(matchesAction('ControlRight', 'sneak', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(matchesAction('ShiftLeft', 'sprint', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(matchesAction('ShiftRight', 'sprint', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(isActionHeldInSet(new Set(['ControlLeft']), 'sneak', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(isActionHeldInSet(new Set(['ShiftLeft']), 'sprint', DEFAULT_KEY_BINDINGS), true);
+
+  // Escape is reserved and cannot be bound
+  const escAttempt = rebindAction(DEFAULT_KEY_BINDINGS, 'jump', 'Escape');
+  assert.equal(escAttempt.rejected, true);
+  assert.equal(escAttempt.bindings.jump, 'Space');
+
+  // Rebinding to an already-used key swaps cleanly so no action becomes unbound
+  const swapped = rebindAction(DEFAULT_KEY_BINDINGS, 'sneak', 'ShiftLeft');
+  assert.equal(swapped.rejected, false);
+  assert.equal(swapped.swappedWith, 'sprint');
+  assert.equal(swapped.bindings.sneak, 'ShiftLeft');
+  assert.equal(swapped.bindings.sprint, 'ControlLeft');
+
+  // Custom keybinding (e.g. KeyC for sneak) & normalization
+  const custom = rebindAction(DEFAULT_KEY_BINDINGS, 'sneak', 'KeyC');
+  assert.equal(custom.swappedWith, null);
+  assert.equal(custom.bindings.sneak, 'KeyC');
+  assert.equal(matchesAction('KeyC', 'sneak', custom.bindings), true);
+  assert.equal(matchesAction('ControlLeft', 'sneak', custom.bindings), false);
+
+  // Normalize fills missing actions with defaults
+  const hydrated = normalizeKeyBindings({ inventory: 'Tab' });
+  assert.equal(hydrated.inventory, 'Tab');
+  assert.equal(hydrated.sneak, 'ControlLeft');
+  assert.equal(hydrated.sprint, 'ShiftLeft');
+
+  // Persist & reload via saveGlobalSettings / loadGlobalSettings
+  const store = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+  saveGlobalSettings({ ...DEFAULT_SETTINGS, keyBindings: custom.bindings }, mockStorage);
+  const reloaded = loadGlobalSettings(mockStorage);
+  assert.ok(reloaded);
+  assert.equal(reloaded.keyBindings.sneak, 'KeyC');
+  assert.equal(reloaded.keyBindings.sprint, 'ShiftLeft');
+});
+
+
 
 

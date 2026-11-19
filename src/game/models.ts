@@ -570,6 +570,68 @@ function buildSharedMaterialLib() {
     };
   });
 
+  // Sharp chipped dark flint with glassy conchoidal ridge highlights
+  const flintMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const chip = fbm2D(u * 9, v * 9, 3, 2.0, 0.52, 2609);
+    const edgeHi = Math.min(u, 1 - u, v, 1 - v) < 0.14 ? 32 : 0;
+    const ridge = Math.abs(fbm2D(u * 6, v * 10, 2, 2.0, 0.5, 2621) - 0.5) < 0.08 ? 22 : 0;
+    const base = 36 + chip * 38 + edgeHi + ridge;
+    return {
+      r: base,
+      g: base + 3,
+      b: base + 10,
+      rough: clamp(0.36 - edgeHi * 0.004 + chip * 0.14, 0.18, 0.62),
+      metal: 0.24,
+      h: 0.45 + chip * 0.38 + ridge * 0.01,
+    };
+  });
+
+  // Weathered ivory skeleton bone with subtle porous pitting and hairline fractures
+  const skeletonBoneMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const tone = fbm2D(u * 7, v * 7, 3, 2.0, 0.5, 2707);
+    const crack = Math.abs(fbm2D(u * 12, v * 12, 2, 2.0, 0.5, 2719) - 0.5) < 0.032 ? 1 : 0;
+    const pore = speckle(u, v, 22, 0.82, 2731);
+    const shade = (212 + tone * 28 - pore * 18) * (crack ? 0.72 : 1.0);
+    return {
+      r: shade,
+      g: shade - 5,
+      b: shade - 18,
+      rough: clamp(0.64 - tone * 0.12 + pore * 0.12, 0.42, 0.85),
+      metal: 0.0,
+      h: 0.54 + tone * 0.22 - crack * 0.28 - pore * 0.12,
+    };
+  });
+
+  // Rich polished dark walnut wood for sculpted recurve bow riser & laminations
+  const bowRiserWoodMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const grain = directionalStreaks(u, v, 0.08, 5, 24, 2801, 8);
+    const tone = fbm2D(u * 6, v * 6, 2, 2.0, 0.5, 2819);
+    return {
+      r: 82 + grain * 34 + tone * 14,
+      g: 46 + grain * 22 + tone * 10,
+      b: 24 + grain * 12 + tone * 6,
+      rough: clamp(0.46 - grain * 0.12, 0.28, 0.64),
+      metal: 0.02,
+      h: 0.48 + grain * 0.34,
+    };
+  });
+
+  // Faceted gleaming anthracite coal chunk (richer/darker sheen than charcoal)
+  const coalMaps = makeProceduralPBRMaps(32, (u, v) => {
+    const facet = Math.abs(fbm2D(u * 8, v * 8, 3, 2.0, 0.5, 2903) - 0.5) * 2;
+    const edgeHi = Math.min(u, 1 - u, v, 1 - v) < 0.14 ? 42 : 0;
+    const glint = speckle(u, v, 20, 0.82, 2917) * 48;
+    const tone = 24 + facet * 34 + edgeHi + glint;
+    return {
+      r: tone,
+      g: tone + 2,
+      b: tone + 8,
+      rough: clamp(0.36 - glint * 0.004, 0.14, 0.62),
+      metal: 0.32,
+      h: 0.46 + facet * 0.4,
+    };
+  });
+
   return {
     toolWood: makeMaterialFromMaps(toolWoodMaps),
     toolWoodBlade: makeMaterialFromMaps(toolWoodBladeMaps),
@@ -601,6 +663,32 @@ function buildSharedMaterialLib() {
     armorLeather: makeMaterialFromMaps(armorLeatherMaps),
     armorStone: makeMaterialFromMaps(armorStoneMaps),
     parchment: makeMaterialFromMaps(parchmentMaps),
+    flint: makeMaterialFromMaps(flintMaps),
+    skeletonBone: makeMaterialFromMaps(skeletonBoneMaps),
+    bowRiserWood: makeMaterialFromMaps(bowRiserWoodMaps),
+    coal: makeMaterialFromMaps(coalMaps),
+    bowString: new THREE.MeshStandardMaterial({ color: 0xe6dcc8, roughness: 0.72, metalness: 0.0 }),
+    torchFlame: new THREE.MeshStandardMaterial({
+      color: 0xffb732,
+      emissive: 0xff7b00,
+      emissiveIntensity: 1.7,
+      roughness: 0.25,
+      metalness: 0.0,
+    }),
+    torchCore: new THREE.MeshStandardMaterial({
+      color: 0xfff8d6,
+      emissive: 0xffe066,
+      emissiveIntensity: 2.1,
+      roughness: 0.15,
+      metalness: 0.0,
+    }),
+    skeletonEye: new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.45,
+      roughness: 0.35,
+      metalness: 0.0,
+    }),
     gold: new THREE.MeshStandardMaterial({ color: 0xf6c431, roughness: 0.26, metalness: 0.85, envMapIntensity: 1.15 }),
     aquamarine: new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
@@ -759,8 +847,8 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
   const lib = getSharedMaterialLib();
   const group = new THREE.Group();
 
-  // 1. Placeable Block Mini-Voxel
-  if (def?.blockId !== undefined) {
+  // 1. Placeable Block Mini-Voxel (Torch uses a custom sculpted 3D model below)
+  if (def?.blockId !== undefined && itemId !== 'torch') {
     const bdef = BLOCKS[def.blockId as BlockId];
     if (bdef?.crossBillboard) {
       const rect = getTileUVRect(bdef.tileTop, atlas);
@@ -892,6 +980,94 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       addPart(0.078, 0.048, 0.23, 0, -0.13, 0, bladeMat); // Crossguard
       addPart(0.034, 0.37, 0.084, 0, 0.08, 0, bladeMat); // Blade body facing forward/back
       addPart(0.024, 0.11, 0.052, 0, 0.30, 0, bladeMat); // Tapered tip
+      break;
+    }
+    case 'bow': {
+      // Sculpted multi-segment laminated recurve hunter's bow (-Z forward arch, +Z bowstring)
+      // Central dark-walnut ergonomic riser + stitched leather grip + brass/gold ferrules + arrow rest
+      addPart(0.054, 0.17, 0.066, 0, 0, -0.125, lib.bowRiserWood); // Sculpted riser core
+      addPart(0.062, 0.105, 0.074, 0, 0, -0.125, lib.leather); // Leather grip wrap
+      addPart(0.068, 0.022, 0.078, 0, 0.064, -0.125, lib.gold); // Upper brass collar ferrule
+      addPart(0.068, 0.022, 0.078, 0, -0.064, -0.125, lib.gold); // Lower brass collar ferrule
+      addPart(0.044, 0.018, 0.056, -0.044, 0.048, -0.125, lib.toolWoodBlade); // Carved arrow rest shelf
+
+      // Laminated gracefully curved upper & lower limbs (4 tapered segments each + horn recurve tips)
+      for (const sy of [1, -1]) {
+        // Segment 1: Inner fade limb (walnut + oak lamination)
+        addPart(0.048, 0.115, 0.046, 0, sy * 0.125, -0.112, lib.bowRiserWood, sy * -0.18, 0, 0);
+        addPart(0.036, 0.11, 0.018, 0, sy * 0.125, -0.136, lib.toolWoodBlade, sy * -0.18, 0, 0);
+        // Segment 2: Mid flex limb
+        addPart(0.042, 0.115, 0.038, 0, sy * 0.225, -0.082, lib.toolWood, sy * -0.42, 0, 0);
+        addPart(0.032, 0.11, 0.014, 0, sy * 0.225, -0.102, lib.toolWoodBlade, sy * -0.42, 0, 0);
+        // Segment 3: Outer sweeping limb
+        addPart(0.035, 0.11, 0.030, 0, sy * 0.308, -0.024, lib.toolWoodBlade, sy * -0.72, 0, 0);
+        // Brass decorative limb band
+        addPart(0.042, 0.016, 0.038, 0, sy * 0.268, -0.056, lib.gold, sy * -0.56, 0, 0);
+        // Segment 4: Recurve reflex tip curving slightly back forward + carved ivory horn nock
+        addPart(0.028, 0.078, 0.026, 0, sy * 0.366, 0.034, lib.bowRiserWood, sy * -0.46, 0, 0);
+        addPart(0.034, 0.038, 0.042, 0, sy * 0.398, 0.056, lib.boneTooth, sy * -0.35, 0, 0);
+      }
+
+      // Two-segment articulated bowstring (meets at nock point y=0, z=+0.068; flexes into V when drawn!)
+      const stringUpper = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.39, 0.012), lib.bowString);
+      stringUpper.position.set(0, 0.195, 0.068);
+      group.add(stringUpper);
+
+      const stringLower = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.39, 0.012), lib.bowString);
+      stringLower.position.set(0, -0.195, 0.068);
+      group.add(stringLower);
+
+      // Nocked arrow resting across the shelf (visible & slides back smoothly during RMB draw!)
+      const nockedArrow = new THREE.Group();
+      nockedArrow.visible = false;
+      nockedArrow.position.set(-0.038, 0.056, -0.12);
+      const aPart = (w: number, h: number, d: number, x: number, y: number, z: number, mat: THREE.Material) => {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+        m.position.set(x, y, z);
+        nockedArrow.add(m);
+      };
+      aPart(0.024, 0.024, 0.56, 0, 0, -0.02, lib.toolWood); // Shaft pointing -Z
+      aPart(0.068, 0.028, 0.10, 0, 0, -0.30, lib.flint); // Flint head
+      aPart(0.038, 0.022, 0.06, 0, 0, -0.36, lib.flint); // Sharp tip
+      aPart(0.095, 0.012, 0.11, 0, 0, 0.21, lib.feather); // Horizontal fletching
+      aPart(0.012, 0.095, 0.11, 0, 0, 0.21, lib.feather); // Vertical fletching
+      group.add(nockedArrow);
+
+      group.userData.bowParts = { stringUpper, stringLower, nockedArrow };
+      break;
+    }
+    case 'coal': {
+      // Glossy faceted anthracite coal nuggets
+      addPart(0.26, 0.22, 0.24, 0, -0.02, 0, lib.coal, 0.18, 0.35, 0.12);
+      addPart(0.20, 0.26, 0.18, 0.05, 0.06, 0.03, lib.coal, -0.22, 0.48, -0.16);
+      addPart(0.17, 0.17, 0.22, -0.07, -0.03, -0.04, lib.coal, 0.32, -0.25, 0.28);
+      addPart(0.12, 0.14, 0.12, 0.02, 0.15, -0.03, lib.coal, 0.1, 0.6, 0.2);
+      break;
+    }
+    case 'torch': {
+      // Sculpted wooden torch with forged iron collar & glowing multi-layer flame head
+      addPart(0.09, 0.42, 0.09, 0, -0.10, 0, lib.toolWood); // Oak handle shaft
+      addPart(0.11, 0.045, 0.11, 0, -0.28, 0, lib.leather); // Grip butt cap
+      addPart(0.115, 0.065, 0.115, 0, 0.12, 0, lib.toolMetal); // Forged iron collar bracket
+      addPart(0.105, 0.08, 0.105, 0, 0.18, 0, lib.coal); // Burning coal head base
+      addPart(0.115, 0.115, 0.115, 0, 0.24, 0, lib.torchFlame); // Outer warm amber flame
+      addPart(0.075, 0.135, 0.075, 0, 0.27, 0, lib.torchCore); // Bright inner flame tongue
+      break;
+    }
+    case 'flint': {
+      // Chipped faceted dark flint stone
+      addPart(0.24, 0.22, 0.12, 0, -0.03, 0, lib.flint, 0.08, 0.18, 0.12);
+      addPart(0.18, 0.24, 0.10, 0.03, 0.06, 0.01, lib.flint, -0.08, -0.12, -0.18);
+      addPart(0.11, 0.14, 0.07, 0.06, 0.15, 0.0, lib.flint, 0, 0.1, -0.28);
+      break;
+    }
+    case 'arrow': {
+      // Flint-tipped wooden arrow with crossed white feather fletching
+      addPart(0.034, 0.44, 0.034, 0, -0.02, 0, lib.toolWood); // Shaft
+      addPart(0.085, 0.11, 0.032, 0, 0.23, 0, lib.flint); // Flint arrowhead body
+      addPart(0.045, 0.07, 0.028, 0, 0.30, 0, lib.flint); // Sharp tip
+      addPart(0.11, 0.12, 0.014, 0, -0.20, 0, lib.feather); // Fletching vane X
+      addPart(0.014, 0.12, 0.11, 0, -0.20, 0, lib.feather); // Fletching vane Z
       break;
     }
     case 'charcoal': {
@@ -1069,6 +1245,38 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
   }
 
   return group;
+}
+
+/** Animates the articulated 3D bowstring (V-bend) and nocked arrow on a bow item model. */
+export function updateBowDrawVisuals(
+  bowHolder: THREE.Object3D,
+  drawProgress: number,
+  showArrow: boolean
+): void {
+  const bowModel = bowHolder.children[0];
+  if (!bowModel) return;
+  const parts = bowModel.userData?.bowParts as
+    | { stringUpper: THREE.Mesh; stringLower: THREE.Mesh; nockedArrow: THREE.Group }
+    | undefined;
+  if (!parts) return;
+
+  const p = clamp(drawProgress, 0, 1);
+  const pullZ = p * 0.19; // Nock point pulls back along +Z
+  const halfH = 0.39;
+  const len = Math.hypot(halfH, pullZ);
+  const scaleY = len / halfH;
+  const tilt = Math.atan2(pullZ, halfH);
+
+  parts.stringUpper.position.set(0, halfH * 0.5, 0.068 + pullZ * 0.5);
+  parts.stringUpper.scale.set(1, scaleY, 1);
+  parts.stringUpper.rotation.x = -tilt;
+
+  parts.stringLower.position.set(0, -halfH * 0.5, 0.068 + pullZ * 0.5);
+  parts.stringLower.scale.set(1, scaleY, 1);
+  parts.stringLower.rotation.x = tilt;
+
+  parts.nockedArrow.visible = showArrow;
+  parts.nockedArrow.position.set(-0.038, 0.056, -0.10 + pullZ);
 }
 
 // ============================================================================
@@ -1279,6 +1487,14 @@ export function renderAllItemIcons(
       model.rotation.set(0.18, Math.PI * 0.42, -0.34);
     } else if (def.toolKind === 'sword') {
       model.rotation.set(0.15, Math.PI * 0.42, -0.4);
+    } else if (def.toolKind === 'bow') {
+      model.scale.setScalar(0.86);
+      model.rotation.set(0.08, Math.PI * 0.44, -0.24);
+    } else if (itemId === 'arrow') {
+      model.rotation.set(0.12, 0.32, -0.62);
+    } else if (itemId === 'torch') {
+      model.scale.setScalar(0.95);
+      model.rotation.set(0.12, 0.4, -0.18);
     } else {
       model.rotation.set(0.08, 0.45, 0);
     }
@@ -1740,6 +1956,221 @@ export function createZombieRig(variantSeed: number): CreatureRig {
     hip.add(knee);
     box(knee, 0.17, 0.32, 0.17, 0, -0.16, 0, skin); // Bare shin
     box(knee, 0.19, 0.09, 0.26, 0, -0.35, 0.04, lib.hoofDark); // Boot/foot
+    legs.push({ hip, knee });
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot,
+    eyelids,
+    tailPivot: null,
+    ears: [],
+    legs,
+    arms,
+    wingPivots: [],
+    boxCount,
+    materials,
+  };
+}
+
+// ============================================================================
+// 3D FLYING / STUCK ARROW PROJECTILE MESH (+Z points forward along velocity)
+// ============================================================================
+
+export function createArrowProjectileMesh(): THREE.Group {
+  const lib = getSharedMaterialLib();
+  const group = new THREE.Group();
+
+  const part = (
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.Material
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    group.add(m);
+    return m;
+  };
+
+  // Wooden shaft along Z (-0.30 to +0.26)
+  part(0.036, 0.036, 0.56, 0, 0, -0.02, lib.toolWood);
+  // Sharp chipped flint arrowhead at +Z tip
+  part(0.095, 0.042, 0.12, 0, 0, 0.28, lib.flint);
+  part(0.052, 0.034, 0.075, 0, 0, 0.36, lib.flint);
+  // Crossed white feather fletching at -Z tail
+  part(0.13, 0.016, 0.14, 0, 0, -0.25, lib.feather);
+  part(0.016, 0.13, 0.14, 0, 0, -0.25, lib.feather);
+
+  return group;
+}
+
+// ============================================================================
+// SKELETON VOXEL MODEL (28+ BOXES: RIBCAGE, SPINE, SKULL + BOW OR SWORD)
+// ============================================================================
+
+export type SkeletonWeapon = 'bow' | 'sword';
+
+export function createSkeletonRig(variantSeed: number, weapon: SkeletonWeapon): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const bone = lib.skeletonBone;
+
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const eyelids: THREE.Object3D[] = [];
+  const legs: Array<{ hip: THREE.Group; knee: THREE.Group | null }> = [];
+  const arms: Array<{ shoulder: THREE.Group; elbow: THREE.Group | null }> = [];
+  let boxCount = 0;
+  const materials: THREE.MeshStandardMaterial[] = [];
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    trackFlash = true,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    if (trackFlash && !materials.includes(mat)) materials.push(mat);
+    return m;
+  };
+
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.78, 0);
+  torso.rotation.x = variantSeed % 3 === 0 ? 0.09 : 0.04;
+  bodyPivot.add(torso);
+
+  // Pelvis + Central Spine + Sternum + Collarbone + 4 Articulated Rib Pairs
+  box(torso, 0.36, 0.10, 0.18, 0, 0.05, 0, bone); // Pelvis
+  box(torso, 0.10, 0.62, 0.10, 0, 0.36, -0.02, bone); // Vertebral column
+  box(torso, 0.10, 0.34, 0.06, 0, 0.44, 0.10, bone); // Front sternum
+  box(torso, 0.50, 0.065, 0.10, 0, 0.63, 0, bone); // Clavicle / shoulder bar
+  for (let r = 0; r < 4; r++) {
+    const ry = 0.28 + r * 0.095;
+    const rw = r === 0 ? 0.36 : 0.42;
+    box(torso, rw, 0.046, 0.055, 0, ry, 0.09, bone); // Front rib arch
+    box(torso, 0.055, 0.046, 0.18, -rw * 0.5, ry, 0.02, bone); // Right rib side
+    box(torso, 0.055, 0.046, 0.18, rw * 0.5, ry, 0.02, bone); // Left rib side
+  }
+
+  // Leather belt & optional archer quiver strapped across the back (-Z)
+  box(torso, 0.38, 0.065, 0.20, 0, 0.08, 0, lib.leather);
+  if (weapon === 'bow') {
+    const quiver = new THREE.Group();
+    quiver.position.set(0.05, 0.44, -0.14);
+    quiver.rotation.z = 0.32;
+    torso.add(quiver);
+    box(quiver, 0.13, 0.42, 0.11, 0, 0, 0, lib.leather);
+    box(quiver, 0.026, 0.14, 0.026, -0.025, 0.25, 0, lib.feather);
+    box(quiver, 0.026, 0.14, 0.026, 0.025, 0.26, 0.015, lib.feather);
+  }
+
+  // Cervical Spine + Detailed Hollow-Socket Skull + Hinged Jaw
+  box(torso, 0.10, 0.12, 0.10, 0, 0.72, 0, bone);
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.78, 0.02);
+  torso.add(headPivot);
+
+  box(headPivot, 0.42, 0.32, 0.42, 0, 0.24, 0, bone); // Cranium
+  box(headPivot, 0.44, 0.075, 0.43, 0, 0.34, 0.01, bone); // Brow ridge
+  box(headPivot, 0.07, 0.08, 0.04, 0, 0.16, 0.205, lib.darkDetail); // Nasal cavity
+  for (const sx of [-1, 1]) {
+    box(headPivot, 0.115, 0.095, 0.05, sx * 0.105, 0.24, 0.202, lib.darkDetail); // Hollow socket
+    box(headPivot, 0.048, 0.045, 0.03, sx * 0.105, 0.24, 0.218, lib.skeletonEye, false); // Faint pale eye glint
+    box(headPivot, 0.11, 0.06, 0.05, sx * 0.12, 0.15, 0.195, bone); // Cheekbone
+  }
+
+  const jawPivot = new THREE.Group();
+  jawPivot.position.set(0, 0.09, 0.03);
+  headPivot.add(jawPivot);
+  box(jawPivot, 0.30, 0.085, 0.32, 0, -0.02, 0.02, bone);
+  for (const tx of [-0.08, -0.025, 0.03, 0.085]) {
+    box(jawPivot, 0.038, 0.042, 0.028, tx, 0.038, 0.175, lib.boneTooth);
+  }
+
+  // Slender Bony Arms + Equipped 3D Bow or Stone Sword on Right Hand (i === 0, sx = -1)
+  for (let i = 0; i < 2; i++) {
+    const sx = i === 0 ? -1 : 1;
+    const shoulder = new THREE.Group();
+    shoulder.position.set(sx * 0.29, 0.61, 0);
+    torso.add(shoulder);
+    box(shoulder, 0.10, 0.28, 0.10, 0, -0.14, 0, bone); // Humerus
+    const elbow = new THREE.Group();
+    elbow.position.set(0, -0.28, 0);
+    shoulder.add(elbow);
+    box(elbow, 0.088, 0.28, 0.088, 0, -0.14, 0, bone); // Radius/Ulna
+    box(elbow, 0.09, 0.08, 0.09, 0, -0.30, 0.01, bone); // Bony hand
+
+    if (i === 0) {
+      const weaponHolder = new THREE.Group();
+      weaponHolder.position.set(0, -0.30, 0.08);
+      elbow.add(weaponHolder);
+
+      if (weapon === 'bow') {
+        // High-detail sculpted recurve bow pointing forward (+Z) when skeleton aims
+        box(weaponHolder, 0.048, 0.16, 0.06, 0, 0, 0.13, lib.bowRiserWood);
+        box(weaponHolder, 0.056, 0.10, 0.068, 0, 0, 0.13, lib.leather);
+        box(weaponHolder, 0.062, 0.02, 0.072, 0, 0.062, 0.13, lib.gold);
+        box(weaponHolder, 0.062, 0.02, 0.072, 0, -0.062, 0.13, lib.gold);
+        for (const sy of [1, -1]) {
+          box(weaponHolder, 0.044, 0.12, 0.044, 0, sy * 0.125, 0.115, lib.bowRiserWood, true, sy * 0.18, 0, 0);
+          box(weaponHolder, 0.038, 0.12, 0.036, 0, sy * 0.225, 0.082, lib.toolWood, true, sy * 0.42, 0, 0);
+          box(weaponHolder, 0.032, 0.11, 0.028, 0, sy * 0.308, 0.022, lib.toolWoodBlade, true, sy * 0.72, 0, 0);
+          box(weaponHolder, 0.03, 0.05, 0.038, 0, sy * 0.382, -0.052, lib.boneTooth, true, sy * 0.38, 0, 0);
+        }
+        box(weaponHolder, 0.014, 0.74, 0.014, 0, 0, -0.062, lib.bowString);
+        // Nocked arrow pointing +Z
+        box(weaponHolder, 0.024, 0.024, 0.50, 0, 0.03, 0.14, lib.toolWood);
+        box(weaponHolder, 0.068, 0.028, 0.095, 0, 0.03, 0.40, lib.flint);
+        box(weaponHolder, 0.085, 0.014, 0.10, 0, 0.03, -0.08, lib.feather);
+      } else {
+        // 3D Stone Sword extending forward (+Z) from bony hand
+        weaponHolder.rotation.x = Math.PI * 0.42;
+        box(weaponHolder, 0.052, 0.16, 0.052, 0, -0.08, 0, lib.leather); // Grip
+        box(weaponHolder, 0.075, 0.045, 0.075, 0, -0.17, 0, lib.toolMetal); // Pommel
+        box(weaponHolder, 0.07, 0.045, 0.22, 0, 0.02, 0, lib.toolMetal); // Crossguard
+        box(weaponHolder, 0.032, 0.42, 0.08, 0, 0.25, 0, lib.toolMetal); // Stone blade
+        box(weaponHolder, 0.024, 0.12, 0.052, 0, 0.50, 0, lib.toolMetal); // Tip
+      }
+    }
+
+    arms.push({ shoulder, elbow });
+  }
+
+  // Slender Articulated Skeletal Legs
+  for (const sx of [-1, 1]) {
+    const hip = new THREE.Group();
+    hip.position.set(sx * 0.12, 0.76, 0);
+    bodyPivot.add(hip);
+    box(hip, 0.105, 0.36, 0.105, 0, -0.18, 0, bone); // Femur
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.36, 0);
+    hip.add(knee);
+    box(knee, 0.11, 0.075, 0.115, 0, 0, 0.01, bone); // Patella / knee joint
+    box(knee, 0.092, 0.34, 0.092, 0, -0.17, 0, bone); // Tibia
+    box(knee, 0.13, 0.07, 0.22, 0, -0.36, 0.04, bone); // Bony foot
     legs.push({ hip, knee });
   }
 
