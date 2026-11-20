@@ -646,7 +646,7 @@ export class WeatherSystem {
     // 2. Smooth Wetness & Snow Shader Frost
     const wetRate = (this.blended.wetnessTarget > this.wetness ? 0.12 : 0.05) * (0.65 + 0.65 * intFactor);
     this.wetness = THREE.MathUtils.lerp(this.wetness, this.blended.wetnessTarget, Math.min(1, dt * wetRate));
-    const snowRate = (this.blended.snowTarget > this.snowAmount ? 0.08 : 0.035) * (0.65 + 0.65 * intFactor);
+    const snowRate = (this.blended.snowTarget > this.snowAmount ? 0.04 : 0.035) * (0.65 + 0.65 * intFactor);
     this.snowAmount = THREE.MathUtils.lerp(this.snowAmount, this.blended.snowTarget, Math.min(1, dt * snowRate));
 
     // 3. Perlin-modulated Wind Vector with Sweeping Gusts
@@ -822,11 +822,11 @@ export class WeatherSystem {
       this.snowMesh.instanceMatrix.needsUpdate = true;
       this.snowFadeAttr.needsUpdate = true;
 
-      // Uniform Bayer-ordered world-wide snow accumulation across all loaded chunks
-      this.snowAccumTimer += dt * pInt * (0.55 + 0.9 * intFactor);
-      if (this.snowAccumTimer >= 0.55) {
+      // Organic randomized world-wide snow accumulation across all loaded chunks (gentle pace)
+      this.snowAccumTimer += dt * pInt * (0.42 + 0.72 * intFactor);
+      if (this.snowAccumTimer >= 1.2) {
         this.snowAccumTimer = 0;
-        const colsPerChunk = Math.max(4, Math.round(5 + 10 * intFactor));
+        const colsPerChunk = Math.max(2, Math.round(2 + 5 * intFactor));
         world.stepSnowAccumulation(playerPos.x, playerPos.z, colsPerChunk);
       }
     } else {

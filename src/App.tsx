@@ -705,6 +705,10 @@ function TerraLithShell() {
           engine.exitPointerLock();
           return 'inventory';
         });
+      } else if (matchesAction(e.code, 'dropItem', kb)) {
+        if (subModal !== 'none') return;
+        e.preventDefault();
+        engine.dropHeldItem(e.ctrlKey);
       } else if (matchesAction(e.code, 'toggleMute', kb)) {
         const muted = engine.toggleMute();
         showToast(

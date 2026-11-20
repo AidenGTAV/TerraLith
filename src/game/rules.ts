@@ -1384,30 +1384,53 @@ export function isSnowLayerSupportedOn(belowBlockId: number, biomeBlend = 0): bo
   return canSnowAccumulateOn(belowBlockId, biomeBlend);
 }
 
-// 16x16 Bayer-ordered column permutation (indices 0..255 => lx = idx & 15, lz = idx >> 4)
-// Used to sweep snow accumulation and melting uniformly across every loaded chunk
-function buildBayerSweepOrder16(): Uint8Array {
-  const bayer4 = [
-    0, 8, 2, 10,
-    12, 4, 14, 6,
-    3, 11, 1, 9,
-    15, 7, 13, 5,
-  ];
-  const entries: Array<{ idx: number; rank: number }> = [];
-  for (let z = 0; z < 16; z++) {
-    for (let x = 0; x < 16; x++) {
-      const coarse = bayer4[(z & 3) * 4 + (x & 3)];
-      const fine = bayer4[((z >> 2) & 3) * 4 + ((x >> 2) & 3)];
-      entries.push({ idx: z * 16 + x, rank: coarse * 16 + fine });
-    }
-  }
-  entries.sort((a, b) => a.rank - b.rank);
+// 16x16 shuffled column permutation (indices 0..255 => lx = idx & 15, lz = idx >> 4)
+// Combined with per-chunk, per-epoch bijective scrambling so snow falls/melts organically
+// without any visible Bayer/checkerboard grid pattern while still covering every column uniformly.
+function buildShuffledSnowSweepOrder16(): Uint8Array {
   const out = new Uint8Array(256);
-  for (let i = 0; i < 256; i++) out[i] = entries[i].idx;
+  for (let i = 0; i < 256; i++) out[i] = i;
+  let state = 0x9e3779b9;
+  for (let i = 255; i > 0; i--) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const tmp = out[i];
+    out[i] = out[j];
+    out[j] = tmp;
+  }
   return out;
 }
 
-export const SNOW_SWEEP_ORDER: Readonly<Uint8Array> = buildBayerSweepOrder16();
+export const SNOW_SWEEP_ORDER: Readonly<Uint8Array> = buildShuffledSnowSweepOrder16();
+
+/**
+ * Pure bijective column selector for chunk (cx, cz) at sweep step `cursor` (0..255).
+ * For any fixed (cx, cz, epoch, seed), sweeping cursor 0..255 visits every column 0..255
+ * exactly once in an organic, chunk-unique pseudo-random order (zero repeating grid pattern).
+ */
+export function getChunkSnowSweepColumn(
+  cx: number,
+  cz: number,
+  cursor: number,
+  epoch = 0,
+  seed = 0
+): number {
+  let h =
+    (Math.imul(cx | 0, 374761393) ^
+      Math.imul(cz | 0, 668265263) ^
+      Math.imul(epoch | 0, 2246822519) ^
+      Math.imul(seed | 0, 3266489917)) >>>
+    0;
+  h = Math.imul(h ^ (h >>> 15), 2246822519) >>> 0;
+  h = (h ^ (h >>> 13)) >>> 0;
+
+  const offset = h & 255;
+  // Odd stride guarantees gcd(stride, 256) === 1 -> exact bijection on 0..255
+  const stride = (((h >>> 8) & 127) << 1) | 1;
+  const xorMask = (h >>> 16) & 255;
+  const permuted = SNOW_SWEEP_ORDER[(Math.imul(cursor & 255, stride) + offset) & 255];
+  return SNOW_SWEEP_ORDER[(permuted ^ xorMask) & 255];
+}
 
 export function stepSnowLayerGrowth(
   topBlockId: number,
@@ -1494,6 +1517,119 @@ export function computeAnimalWaterMotion(input: AnimalWaterMotionInput): AnimalW
     velZ,
     knockbackTimer: nextKnockbackTimer,
   };
+}
+
+// ============================================================================
+// CREATURE SNOW-AWARE HORIZONTAL STEPPING & LEDGE CLIMBING (PURE)
+// ============================================================================
+
+export interface CreatureStepInput {
+  posY: number;
+  onGround: boolean;
+  inWater: boolean;
+  bodyHeight?: number;
+  gravity?: number;
+  /** Returns `{ topY, isSnow }` if cell `cellY` in the target column is solid, or `null` if passable. */
+  sampleCell: (cellY: number) => { topY: number; isSnow: boolean } | null;
+}
+
+export interface CreatureStepResult {
+  moved: boolean;
+  nextY: number;
+  jumpVelY: number | null;
+}
+
+export function resolveCreatureHorizontalStep(input: CreatureStepInput): CreatureStepResult {
+  const posY = input.posY;
+  const bodyHeight = input.bodyHeight ?? 1.15;
+  const gravity = input.gravity ?? 24;
+  const eps = 0.04;
+
+  // Scan the target column for the lowest walkable surface that has full headroom
+  let standY = posY;
+  let landingIsSnow = false;
+  let obstructed = false;
+
+  const minCell = Math.floor(posY) - 1;
+  const maxCell = Math.floor(posY + 2.2 + bodyHeight);
+
+  // Check if any solid cell overlaps our current vertical span [posY + eps, posY + bodyHeight]
+  const findOverlapTop = (baseY: number): { topY: number; isSnow: boolean } | null => {
+    const spanBot = baseY + eps;
+    const spanTop = baseY + bodyHeight;
+    let highest: { topY: number; isSnow: boolean } | null = null;
+    for (let cy = Math.max(minCell, Math.floor(spanBot) - 1); cy <= Math.min(maxCell, Math.floor(spanTop)); cy++) {
+      const cell = input.sampleCell(cy);
+      if (!cell) continue;
+      if (cell.topY > spanBot && cy < spanTop) {
+        if (!highest || cell.topY > highest.topY) {
+          highest = cell;
+        }
+      }
+    }
+    return highest;
+  };
+
+  const initialHit = findOverlapTop(posY);
+  if (!initialHit) {
+    // Completely clear horizontally at current elevation
+    return { moved: true, nextY: posY, jumpVelY: null };
+  }
+
+  // Climb upward across stacked solid/snow cells until headroom is clear or climb limit exceeded
+  standY = initialHit.topY;
+  landingIsSnow = initialHit.isSnow;
+  for (let iter = 0; iter < 3; iter++) {
+    const delta = standY - posY;
+    if (delta > 1.82) {
+      obstructed = true;
+      break;
+    }
+    const nextHit = findOverlapTop(standY);
+    if (!nextHit) {
+      obstructed = false;
+      break;
+    }
+    if (nextHit.topY <= standY + 0.001) {
+      obstructed = true;
+      break;
+    }
+    standY = nextHit.topY;
+    landingIsSnow = nextHit.isSnow;
+    obstructed = iter === 2;
+  }
+
+  if (obstructed || findOverlapTop(standY)) {
+    return { moved: false, nextY: posY, jumpVelY: null };
+  }
+
+  const deltaY = standY - posY;
+  // Smooth step-up for thin/medium snow layers (up to 5 layers = 0.625m) or mid-jump ledge top-out
+  if (deltaY <= 0.635) {
+    return { moved: true, nextY: Math.max(posY, standY), jumpVelY: null };
+  }
+
+  // Maximum climbable ledge: 1-block solid step (<= 1.38m), or 1-block step topped with deep snow (<= 1.78m)
+  // Full 2-block solid walls (deltaY >= 2.0m) stay strictly blocked.
+  const maxClimb = landingIsSnow ? 1.78 : 1.38;
+  if (deltaY > maxClimb) {
+    return { moved: false, nextY: posY, jumpVelY: null };
+  }
+
+  // Shore climb-out directly onto bank when swimming
+  if (input.inWater && deltaY <= 1.15) {
+    return { moved: true, nextY: Math.max(posY, standY + 0.02), jumpVelY: 2.4 };
+  }
+
+  // Initiate a clean jump sized to reach above the snow-covered ledge so mid-air step-up completes smoothly
+  if (input.onGround || input.inWater) {
+    const neededApex = Math.max(1.18, deltaY - 0.32 + 0.56);
+    const rawVel = Math.sqrt(2 * gravity * neededApex);
+    const jumpVelY = Math.max(input.inWater ? 6.6 : 7.3, Math.min(9.35, rawVel));
+    return { moved: false, nextY: posY, jumpVelY };
+  }
+
+  return { moved: false, nextY: posY, jumpVelY: null };
 }
 
 export function stepSnowLayerMelt(

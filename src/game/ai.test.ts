@@ -460,3 +460,102 @@ test('Zombies never path/dig through soft dirt walls, night spawns are moderated
   assert.equal(computePreferredStyle(prof), 'fighter');
 });
 
+test('PathServer routes smoothly over deep snow ledges and AIManager despawns dropped items after 3 minutes', async () => {
+  const { AIManager } = await import('./ai');
+  const { DROPPED_ITEM_DESPAWN_SEC } = await import('./constants');
+  const { createDefaultDirectorStats } = await import('./storage');
+
+  // 1. Mock world with a 1-block elevation step at x >= 4 AND 6 layers of snow everywhere
+  const ps = new PathServer();
+  const snowyStepWorld = {
+    worldVersion: 7,
+    seed: 42,
+    chunks: new Map(),
+    getSurfaceY(wx: number): number {
+      return Math.floor(wx) >= 4 ? 26.75 : 25.75;
+    },
+    getSnowLayers(): number {
+      return 6;
+    },
+    getBlock(wx: number, wy: number): number {
+      const bx = Math.floor(wx);
+      const by = Math.floor(wy);
+      const groundTop = bx >= 4 ? 25 : 24;
+      if (by <= groundTop) return BLOCK_IDS.GRASS_BLOCK;
+      if (by === groundTop + 1) return BLOCK_IDS.SNOW_LAYER;
+      return BLOCK_IDS.AIR;
+    },
+    isSolid(wx: number, wy: number): boolean {
+      const b = this.getBlock(wx, wy);
+      return b === BLOCK_IDS.GRASS_BLOCK || b === BLOCK_IDS.SNOW_LAYER;
+    },
+    sampleSolidTopY(wx: number, wy: number): number | null {
+      const by = Math.floor(wy);
+      const b = this.getBlock(wx, by);
+      if (b === BLOCK_IDS.GRASS_BLOCK) return by + 1;
+      if (b === BLOCK_IDS.SNOW_LAYER) return by + 0.75;
+      return null;
+    },
+    isSkyExposed(): boolean {
+      return true;
+    },
+    isWater(): boolean {
+      return false;
+    },
+  };
+
+  const snowPath = ps.findPathHPA(
+    snowyStepWorld as never,
+    {
+      agentId: 77,
+      start: new THREE.Vector3(1.5, 25.75, 0.5),
+      goal: new THREE.Vector3(7.5, 26.75, 0.5),
+      allowDig: false,
+      allowTwoBlockDrop: false,
+      dangerMap: [],
+      priority: 10,
+      callback: () => {},
+    },
+    10
+  );
+  assert.ok(snowPath !== null && snowPath.length >= 2, 'PathServer must find path climbing deep-snow 1-block step');
+  const endPt = snowPath[snowPath.length - 1];
+  assert.ok(endPt.x >= 6, `Expected path to reach upper snowy ledge, ended at x=${endPt.x}`);
+  assert.ok(Math.abs(endPt.y - 26.75) < 0.05, `Expected final path elevation 26.75, got ${endPt.y}`);
+
+  // 2. Dropped item despawns cleanly after DROPPED_ITEM_DESPAWN_SEC (180 seconds)
+  const scene = new THREE.Scene();
+  const mockAudio = { playUIClick: () => {}, playDamage: () => {} };
+  const mockParticles = { spawn: () => {}, spawnBurst: () => {} };
+  const ai = new AIManager(
+    scene,
+    snowyStepWorld as never,
+    mockParticles as never,
+    mockAudio as never,
+    createDefaultProfile(),
+    createDefaultDirectorStats()
+  );
+
+  const dropGroup = new THREE.Group();
+  const dropMesh = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), new THREE.MeshBasicMaterial());
+  dropGroup.add(dropMesh);
+  ai.spawnDroppedItem('stone', 3, new THREE.Vector3(2.5, 26.5, 2.5), dropGroup, false, {
+    vel: new THREE.Vector3(2, 1, 0),
+    pickupDelay: 1.35,
+  });
+  assert.equal(ai.droppedItems.length, 1);
+  assert.equal(ai.droppedItems[0].pickupDelay, 1.35);
+
+  const playerPos = new THREE.Vector3(10, 26, 10);
+  const lookDir = new THREE.Vector3(0, 0, -1);
+  // Step to just under 180s -> item must still exist
+  ai.droppedItems[0].age = DROPPED_ITEM_DESPAWN_SEC - 0.4;
+  ai.update(0.1, playerPos, lookDir, 20, 20, 0.5, false, 1, () => new THREE.Group(), () => {});
+  assert.equal(ai.droppedItems.length, 1, 'Dropped item should still exist just before 3 minutes');
+
+  // Step past 180s -> item must despawn and be removed from scene
+  ai.update(0.5, playerPos, lookDir, 20, 20, 0.5, false, 1, () => new THREE.Group(), () => {});
+  assert.equal(ai.droppedItems.length, 0, 'Dropped item must despawn after 3 minutes (180s)');
+  assert.equal(scene.children.includes(dropGroup), false, 'Despawned item mesh must be removed from scene');
+});
+

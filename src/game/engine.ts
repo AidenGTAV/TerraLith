@@ -755,6 +755,7 @@ export class TerraLithEngine {
       syncCenterX?: number;
       syncCenterZ?: number;
       waterLevels?: Array<[string, number]>;
+      coveredPlants?: Array<[string, number]>;
     }
   ): void {
     this.seed = seed;
@@ -777,6 +778,9 @@ export class TerraLithEngine {
     }
     if (snowLayers && snowLayers.length > 0) {
       this.world.loadSnowLayers(snowLayers);
+    }
+    if (opts?.coveredPlants && opts.coveredPlants.length > 0) {
+      this.world.loadCoveredPlants(opts.coveredPlants);
     }
     if (torchFacings && torchFacings.length > 0) {
       this.world.loadTorchFacings(torchFacings);
@@ -1154,6 +1158,7 @@ export class TerraLithEngine {
       syncCenterX: save.player.x,
       syncCenterZ: save.player.z,
       waterLevels: save.waterLevels,
+      coveredPlants: save.coveredPlants,
     });
     this.furnaces.clear();
     this.activeFurnaceKey = null;
@@ -1309,6 +1314,7 @@ export class TerraLithEngine {
       settings: this.settings,
       chunkDiffs: this.world.exportDiffs(),
       snowLayers: this.world.exportSnowLayers(),
+      coveredPlants: this.world.exportCoveredPlants(),
       torchFacings: this.world.exportTorchFacings(),
       waterLevels: this.world.exportWaterLevels(),
       furnaces: furnacesRecord,
@@ -1596,6 +1602,65 @@ export class TerraLithEngine {
     this.slots = slots;
     this.syncHeldItemModel();
     this.emitInventorySignal();
+  }
+
+  /**
+   * Drops 1 item (or the entire stack when `dropWholeStack` is true) from the active hotbar slot
+   * in front of the player along their camera look direction.
+   */
+  public dropHeldItem(dropWholeStack = false): boolean {
+    if (this.playState !== 'playing') return false;
+    const slot = this.slots[this.hotbarIndex];
+    if (!slot || slot.count <= 0) return false;
+
+    const dropCount = dropWholeStack ? slot.count : 1;
+    const itemId = slot.itemId;
+    const durability = slot.durability;
+    const treasureTarget = slot.treasureTarget;
+
+    const nextSlots = cloneSlots(this.slots);
+    const active = nextSlots[this.hotbarIndex];
+    if (!active) return false;
+    active.count -= dropCount;
+    if (active.count <= 0) {
+      nextSlots[this.hotbarIndex] = null;
+    }
+    this.slots = nextSlots;
+
+    // Throw forward from chest/eye height in camera look direction with pickup cooldown
+    const cosP = Math.cos(this.pitch);
+    const lookX = -Math.sin(this.yaw) * cosP;
+    const lookY = Math.sin(this.pitch);
+    const lookZ = -Math.cos(this.yaw) * cosP;
+
+    const spawnPos = new THREE.Vector3(
+      this.playerPos.x + lookX * 0.65,
+      this.playerPos.y + 1.32 + lookY * 0.25,
+      this.playerPos.z + lookZ * 0.65
+    );
+    const throwVel = new THREE.Vector3(
+      lookX * 6.2 + (Math.random() - 0.5) * 0.45,
+      clamp(lookY * 4.5 + 2.1, 0.8, 5.4),
+      lookZ * 6.2 + (Math.random() - 0.5) * 0.45
+    );
+
+    const dropMesh = createItemModel(itemId, this.atlas);
+    if (treasureTarget) {
+      this.droppedTreasureTargets.set(dropMesh, treasureTarget);
+    }
+    this.aiManager.spawnDroppedItem(itemId, dropCount, spawnPos, dropMesh, Boolean(ITEMS[itemId]?.rareGlow), {
+      vel: throwVel,
+      pickupDelay: 1.35,
+      durability,
+    });
+
+    this.swingTimer = Math.max(this.swingTimer, 0.22);
+    this.resetEatingState();
+    this.resetBowState();
+    this.audio.playUIClick(0.88);
+    this.syncHeldItemModel();
+    this.emitInventorySignal();
+    return true;
   }
 
   public captureScreenshotDataUrl(): string {
@@ -3124,7 +3189,7 @@ export class TerraLithEngine {
     _tmpVecA.y += 0.9;
     for (let i = this.aiManager.droppedItems.length - 1; i >= 0; i--) {
       const d = this.aiManager.droppedItems[i];
-      if (d.age < 0.35) continue;
+      if (d.age < (d.pickupDelay ?? 0.35)) continue;
       const dist = d.pos.distanceTo(this.playerPos);
       if (dist < 2.8) {
         _tmpVecB.subVectors(_tmpVecA, d.pos).normalize();
@@ -3137,7 +3202,7 @@ export class TerraLithEngine {
           this.slots,
           d.itemId,
           d.count,
-          undefined,
+          d.durability,
           treasureTarget
         );
         if (remaining < d.count) {

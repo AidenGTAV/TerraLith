@@ -357,6 +357,10 @@ export const ControlsModal: React.FC<{
     [language === 'en' ? 'Right Click' : 'Rechte Maustaste', ui.ctrlPlace],
     [language === 'en' ? 'Wheel / 1–9' : 'Mausrad / 1–9', ui.ctrlHotbar],
     [k('inventory'), ui.ctrlInventory],
+    [
+      `${k('dropItem')} / ${language === 'en' ? 'Ctrl' : 'Strg'}+${k('dropItem')}`,
+      language === 'en' ? 'Drop 1 item / whole stack' : '1 Item / ganzen Stapel fallen lassen',
+    ],
     [k('togglePerspective'), ui.ctrlPerspective],
     ['Esc', ui.ctrlPause],
     [k('toggleMute'), ui.keyActionLabels.toggleMute],

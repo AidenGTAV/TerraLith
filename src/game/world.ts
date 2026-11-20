@@ -18,8 +18,8 @@ import { getBiomeBlend, getTerrainHeight } from './noise';
 import {
   SNOW_MAX_LAYERS,
   SNOW_NATURAL_MAX_LAYERS,
-  SNOW_SWEEP_ORDER,
   canSnowAccumulateOn,
+  getChunkSnowSweepColumn,
   getSnowLayerHeight,
   isCactusSupportedOn,
   isLandPlantSupportedOn,
@@ -177,8 +177,10 @@ export class VoxelWorld {
   private lightPriorityEdit = false;
   private coveredPlants = new Map<string, BlockId>(); // "wx,wy,wz" -> flower/tall grass buried under snow
   private snowSweepCursor = 0;
+  private snowSweepEpoch = 0;
   private snowSweepTargetLayer = 1;
   private meltSweepCursor = 0;
+  private meltSweepEpoch = 0;
   public activeSnowBlanketLayers = 0;
   private simTime = 0;
   private randomTickAccum = 0;
@@ -327,6 +329,24 @@ export class VoxelWorld {
 
   public exportSnowLayers(): Array<[string, number]> {
     return Array.from(this.snowLayers.entries());
+  }
+
+  public getCoveredPlant(wx: number, wy: number, wz: number): BlockId | undefined {
+    return this.coveredPlants.get(`${Math.floor(wx)},${Math.floor(wy)},${Math.floor(wz)}`);
+  }
+
+  public loadCoveredPlants(entries?: Array<[string, number]>): void {
+    this.coveredPlants.clear();
+    if (!entries) return;
+    for (const [posKey, blockId] of entries) {
+      if (isLandPlant(blockId)) {
+        this.coveredPlants.set(posKey, blockId as BlockId);
+      }
+    }
+  }
+
+  public exportCoveredPlants(): Array<[string, number]> {
+    return Array.from(this.coveredPlants.entries());
   }
 
   public loadTorchFacings(entries?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>): void {
@@ -1488,14 +1508,14 @@ export class VoxelWorld {
   }
 
   /**
-   * Uniform world-wide snow accumulation: sweeps Bayer-ordered columns simultaneously
-   * across EVERY loaded generated chunk so snow builds evenly across all visible hills,
-   * meadows, flowers, grass, and distant terrain (never confined to a player bubble).
+   * Uniform world-wide snow accumulation: sweeps chunk-unique randomized columns simultaneously
+   * across EVERY loaded generated chunk so snow builds organically without any visible grid pattern
+   * across all visible hills, meadows, flowers, grass, and distant terrain.
    */
   public stepSnowAccumulation(
     _px: number,
     _pz: number,
-    columnsPerChunk = 8,
+    columnsPerChunk = 6,
     maxLayers = SNOW_NATURAL_MAX_LAYERS
   ): number {
     const capMax = Math.max(1, Math.min(SNOW_MAX_LAYERS, maxLayers));
@@ -1506,12 +1526,17 @@ export class VoxelWorld {
     let changed = 0;
 
     for (let s = 0; s < steps; s++) {
-      const colIdx = SNOW_SWEEP_ORDER[this.snowSweepCursor];
-      const lx = colIdx & 15;
-      const lz = colIdx >> 4;
-
       for (const chunk of this.chunks.values()) {
         if (!chunk.generated) continue;
+        const colIdx = getChunkSnowSweepColumn(
+          chunk.cx,
+          chunk.cz,
+          this.snowSweepCursor,
+          this.snowSweepEpoch,
+          this.seed
+        );
+        const lx = colIdx & 15;
+        const lz = colIdx >> 4;
         const bx = chunk.cx * CHUNK_SIZE + lx;
         const bz = chunk.cz * CHUNK_SIZE + lz;
         if (this.depositSnowAt(bx, bz, this.snowSweepTargetLayer)) {
@@ -1522,6 +1547,7 @@ export class VoxelWorld {
       this.snowSweepCursor++;
       if (this.snowSweepCursor >= 256) {
         this.snowSweepCursor = 0;
+        this.snowSweepEpoch++;
         this.activeSnowBlanketLayers = Math.max(this.activeSnowBlanketLayers, this.snowSweepTargetLayer);
         if (this.snowSweepTargetLayer < capMax) {
           this.snowSweepTargetLayer++;
@@ -1532,20 +1558,25 @@ export class VoxelWorld {
   }
 
   /**
-   * Uniform world-wide snow melting across all loaded chunks. Restores buried flowers
-   * and tall grass when the final snow layer melts back to bare ground.
+   * Uniform world-wide snow melting across all loaded chunks using chunk-unique randomized columns.
+   * Restores buried flowers and tall grass when the final snow layer melts back to bare ground.
    */
   public stepSnowMelting(_px: number, _pz: number, columnsPerChunk = 6): number {
     const steps = Math.max(1, Math.min(32, Math.round(columnsPerChunk)));
     let changed = 0;
 
     for (let s = 0; s < steps; s++) {
-      const colIdx = SNOW_SWEEP_ORDER[this.meltSweepCursor];
-      const lx = colIdx & 15;
-      const lz = colIdx >> 4;
-
       for (const chunk of this.chunks.values()) {
         if (!chunk.generated) continue;
+        const colIdx = getChunkSnowSweepColumn(
+          chunk.cx,
+          chunk.cz,
+          this.meltSweepCursor,
+          this.meltSweepEpoch + 7919,
+          this.seed
+        );
+        const lx = colIdx & 15;
+        const lz = colIdx >> 4;
         const bx = chunk.cx * CHUNK_SIZE + lx;
         const bz = chunk.cz * CHUNK_SIZE + lz;
         for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
@@ -1579,6 +1610,7 @@ export class VoxelWorld {
       this.meltSweepCursor++;
       if (this.meltSweepCursor >= 256) {
         this.meltSweepCursor = 0;
+        this.meltSweepEpoch++;
         if (this.activeSnowBlanketLayers > 0) {
           this.activeSnowBlanketLayers--;
         }
@@ -1836,6 +1868,19 @@ export class VoxelWorld {
       }
     }
 
+    const coveredPlants: Array<[number, number, number, BlockId]> = [];
+    if (this.coveredPlants.size > 0) {
+      for (const [posKey, plantId] of this.coveredPlants.entries()) {
+        const parts = posKey.split(',');
+        const wx = Number(parts[0]);
+        const wy = Number(parts[1]);
+        const wz = Number(parts[2]);
+        if (wx >= baseWx && wx < baseWx + CHUNK_SIZE && wz >= baseWz && wz < baseWz + CHUNK_SIZE) {
+          coveredPlants.push([wx, wy, wz, plantId]);
+        }
+      }
+    }
+
     const blockMeta: Array<[number, number, number, 'UP' | 'N' | 'S' | 'E' | 'W', boolean]> = [];
     if (this.blockMeta.size > 0) {
       for (const [posKey, meta] of this.blockMeta.entries()) {
@@ -1885,6 +1930,7 @@ export class VoxelWorld {
       neighborLoadedMask,
       atlasLayout: this.getAtlasLayout(),
       snowLayers,
+      coveredPlants,
       blockMeta,
       grazed,
       waterLevels,

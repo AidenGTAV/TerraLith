@@ -8,6 +8,7 @@ import {
   BLOCK_IDS,
   CHUNK_HEIGHT,
   CHUNK_SIZE,
+  DROPPED_ITEM_DESPAWN_SEC,
   WATER_LEVEL,
 } from './constants';
 import { clamp, getBiomeBlend, getOceanBlend, hash2D } from './noise';
@@ -43,7 +44,12 @@ import {
   stepTurtleLifecycle,
   type TurtleLifecycleState,
 } from './turtle';
-import { computeAnimalWaterMotion, computeHostileNightCap, getSnowLayerHeight } from './rules';
+import {
+  computeAnimalWaterMotion,
+  computeHostileNightCap,
+  getSnowLayerHeight,
+  resolveCreatureHorizontalStep,
+} from './rules';
 import { type VoxelWorld } from './world';
 import { type ParticleSystem } from './particles';
 import { type ProceduralAudioEngine } from './audio';
@@ -206,6 +212,8 @@ export interface DroppedItemEntity {
   mesh: THREE.Group;
   age: number;
   rareGlow: boolean;
+  pickupDelay?: number;
+  durability?: number;
 }
 
 export interface TurtleNestEntity {
@@ -332,6 +340,41 @@ export class PathServer {
     return performance.now() - t0;
   }
 
+  private getCellTopY(world: VoxelWorld, bx: number, by: number, bz: number): number | null {
+    if (typeof world.sampleSolidTopY === 'function') {
+      return world.sampleSolidTopY(bx, by, bz);
+    }
+    if (!world.isSolid(bx, by, bz)) return null;
+    if (world.getBlock(bx, by, bz) === BLOCK_IDS.SNOW_LAYER) {
+      const layers = typeof world.getSnowLayers === 'function' ? world.getSnowLayers(bx, by, bz) : 1;
+      return by + getSnowLayerHeight(layers);
+    }
+    return by + 1;
+  }
+
+  private sampleColumnWalkableY(world: VoxelWorld, bx: number, bz: number, y: number): number | null {
+    if (y <= 1 || y >= CHUNK_HEIGHT - 2) return null;
+    const blockAt = world.getBlock(bx, y, bz);
+    if (blockAt === BLOCK_IDS.SNOW_LAYER) {
+      const layers = typeof world.getSnowLayers === 'function' ? world.getSnowLayers(bx, y, bz) : 1;
+      const surfY = y + getSnowLayerHeight(layers);
+      const above1 = world.getBlock(bx, y + 1, bz);
+      if (world.isSolid(bx, y + 1, bz) || above1 === BLOCK_IDS.WATER) return null;
+      if (layers >= 5) {
+        const above2 = world.getBlock(bx, y + 2, bz);
+        if (world.isSolid(bx, y + 2, bz) || above2 === BLOCK_IDS.WATER) return null;
+      }
+      return surfY;
+    }
+    const belowId = world.getBlock(bx, y - 1, bz);
+    const belowSolid = world.isSolid(bx, y - 1, bz) && belowId !== BLOCK_IDS.SNOW_LAYER;
+    const headBlock = world.getBlock(bx, y + 1, bz);
+    const feetClear = !world.isSolid(bx, y, bz) && blockAt !== BLOCK_IDS.WATER;
+    const headClear = !world.isSolid(bx, y + 1, bz) && headBlock !== BLOCK_IDS.WATER;
+    if (belowSolid && feetClear && headClear) return y;
+    return null;
+  }
+
   private findColumnFloor(
     world: VoxelWorld,
     bx: number,
@@ -342,15 +385,15 @@ export class PathServer {
     allowWater = false
   ): number | null {
     const base = Math.floor(refY);
-    for (let dy = maxUp; dy >= -maxDown; dy--) {
+    for (let dy = maxUp + 1; dy >= -maxDown - 1; dy--) {
       const y = base + dy;
-      if (y <= 1 || y >= CHUNK_HEIGHT - 2) continue;
-      const belowSolid = world.isSolid(bx, y - 1, bz);
-      const feetBlock = world.getBlock(bx, y, bz);
-      const headBlock = world.getBlock(bx, y + 1, bz);
-      const feetClear = !world.isSolid(bx, y, bz) && feetBlock !== BLOCK_IDS.WATER;
-      const headClear = !world.isSolid(bx, y + 1, bz) && headBlock !== BLOCK_IDS.WATER;
-      if (belowSolid && feetClear && headClear) return y;
+      const surfY = this.sampleColumnWalkableY(world, bx, bz, y);
+      if (surfY === null) continue;
+      const isSnow = world.getBlock(bx, y, bz) === BLOCK_IDS.SNOW_LAYER;
+      const upLimit = isSnow ? maxUp + 0.78 : maxUp + 0.38;
+      if (surfY - refY <= upLimit && refY - surfY <= maxDown + 0.55) {
+        return surfY;
+      }
     }
     if (allowWater) {
       for (let dy = maxUp + 1; dy >= -maxDown; dy--) {
@@ -409,7 +452,7 @@ export class PathServer {
       world.getBlock(sx, sy, sz) === BLOCK_IDS.WATER ||
       world.getBlock(sx, Math.floor(req.start.y + 0.4), sz) === BLOCK_IDS.WATER ||
       world.getBlock(sx, sy - 1, sz) === BLOCK_IDS.WATER;
-    const startY = this.findColumnFloor(world, sx, sz, sy, 2, 2, startInWater) ?? sy;
+    const startY = this.findColumnFloor(world, sx, sz, req.start.y, 2, 2, startInWater) ?? req.start.y;
     open.push({
       x: sx,
       y: startY,
@@ -448,31 +491,44 @@ export class PathServer {
         break;
       }
 
-      const ck = `${cur.x},${cur.y},${cur.z}`;
+      const ck = `${cur.x},${Math.round(cur.y * 8)},${cur.z}`;
       if (closed.has(ck)) continue;
       closed.set(ck, curIdx);
 
       for (const [dx, dz] of dirs) {
         const nx = cur.x + dx;
         const nz = cur.z + dz;
-        // Prevent diagonal corner cutting through solid blocks
+        // Prevent diagonal corner cutting through solid walls (while allowing smooth snow layers)
         if (dx !== 0 && dz !== 0) {
-          if (world.isSolid(cur.x + dx, cur.y, cur.z) || world.isSolid(cur.x, cur.y, cur.z + dz)) continue;
+          const cy = Math.floor(cur.y + 0.05);
+          const topA = this.getCellTopY(world, cur.x + dx, cy, cur.z);
+          const topB = this.getCellTopY(world, cur.x, cy, cur.z + dz);
+          const topA2 = this.getCellTopY(world, cur.x + dx, cy + 1, cur.z);
+          const topB2 = this.getCellTopY(world, cur.x, cy + 1, cur.z + dz);
+          if (
+            (topA !== null && topA > cur.y + 0.64) ||
+            (topB !== null && topB > cur.y + 0.64) ||
+            (topA2 !== null && topA2 > cur.y + 0.64) ||
+            (topB2 !== null && topB2 > cur.y + 0.64)
+          ) {
+            continue;
+          }
         }
 
         const ny = this.findColumnFloor(world, nx, nz, cur.y, 1, req.allowTwoBlockDrop ? 2 : 1, startInWater);
         let stepCost = dx !== 0 && dz !== 0 ? 1.414 : 1.0;
 
         if (ny === null) continue;
-        const tileIsWater = world.getBlock(nx, ny, nz) === BLOCK_IDS.WATER;
+        const nyCell = Math.floor(ny);
+        const tileIsWater = world.getBlock(nx, nyCell, nz) === BLOCK_IDS.WATER;
         // Animals avoid steep cliffs > 2 ahead on dry land
-        if (!tileIsWater && !req.allowTwoBlockDrop && !world.isSolid(nx, ny - 2, nz) && !world.isSolid(nx, ny - 1, nz)) {
+        if (!tileIsWater && !req.allowTwoBlockDrop && !world.isSolid(nx, nyCell - 2, nz) && !world.isSolid(nx, nyCell - 1, nz) && !world.isSolid(nx, nyCell, nz)) {
           continue;
         }
         // Prefer dry shore over staying in water so swimming animals naturally head for land
         if (tileIsWater) stepCost += 2.2;
 
-        const nk = `${nx},${ny},${nz}`;
+        const nk = `${nx},${Math.round(ny * 8)},${nz}`;
         if (closed.has(nk)) continue;
 
         // Slope cost
@@ -578,12 +634,12 @@ export class PathServer {
   private isFlatWalkableLine(world: VoxelWorld, a: THREE.Vector3, b: THREE.Vector3): boolean {
     const dist = Math.hypot(b.x - a.x, b.z - a.z);
     const steps = Math.ceil(dist * 2);
-    const y = Math.floor(a.y);
     for (let s = 1; s < steps; s++) {
       const t = s / steps;
       const x = a.x + (b.x - a.x) * t;
       const z = a.z + (b.z - a.z) * t;
-      if (!world.isSolid(x, y - 1, z) || world.isSolid(x, y, z) || world.isSolid(x, y + 1, z)) {
+      const floorY = this.findColumnFloor(world, Math.floor(x), Math.floor(z), a.y, 0, 0, false);
+      if (floorY === null || Math.abs(floorY - a.y) > 0.52) {
         return false;
       }
     }
@@ -1551,7 +1607,14 @@ export class AIManager {
     return agent;
   }
 
-  public spawnDroppedItem(itemId: string, count: number, pos: THREE.Vector3, mesh: THREE.Group, rareGlow = false): void {
+  public spawnDroppedItem(
+    itemId: string,
+    count: number,
+    pos: THREE.Vector3,
+    mesh: THREE.Group,
+    rareGlow = false,
+    options?: { vel?: THREE.Vector3; pickupDelay?: number; durability?: number }
+  ): void {
     mesh.position.copy(pos);
     this.scene.add(mesh);
     this.droppedItems.push({
@@ -1559,10 +1622,14 @@ export class AIManager {
       itemId,
       count,
       pos: pos.clone(),
-      vel: new THREE.Vector3((Math.random() - 0.5) * 2.2, 3.2, (Math.random() - 0.5) * 2.2),
+      vel: options?.vel
+        ? options.vel.clone()
+        : new THREE.Vector3((Math.random() - 0.5) * 2.2, 3.2, (Math.random() - 0.5) * 2.2),
       mesh,
       age: 0,
       rareGlow,
+      pickupDelay: options?.pickupDelay,
+      durability: options?.durability,
     });
   }
 
@@ -1854,21 +1921,56 @@ export class AIManager {
       this.updateLocomotionAndAnim(a, dt, playerPos, isDawnOrDay, createItemMeshFn);
     }
 
-    // 10. Dropped Item Physics & Magnetic Pickup handled in GameCanvas (we step physics here)
-    for (const d of this.droppedItems) {
+    // 10. Dropped Item Physics, Despawn Timer (~3 min) & Magnetic Pickup (handled in GameEngine)
+    for (let i = this.droppedItems.length - 1; i >= 0; i--) {
+      const d = this.droppedItems[i];
       d.age += dt;
+      if (d.age >= DROPPED_ITEM_DESPAWN_SEC) {
+        this.scene.remove(d.mesh);
+        d.mesh.traverse((o) => {
+          if ((o as THREE.Mesh).isMesh) (o as THREE.Mesh).geometry.dispose();
+        });
+        this.droppedItems.splice(i, 1);
+        continue;
+      }
+
       d.vel.y -= 18 * dt;
       const nx = d.pos.x + d.vel.x * dt;
-      const ny = d.pos.y + d.vel.y * dt;
       const nz = d.pos.z + d.vel.z * dt;
-      if (this.world.isSolid(nx, ny - 0.16, nz) && d.vel.y < 0) {
-        d.vel.y = 0;
-        d.vel.x *= 0.72;
-        d.vel.z *= 0.72;
-        d.pos.y = Math.floor(ny - 0.16) + 1.18;
+      // Separate-axis horizontal wall check so player-thrown items bounce softly off walls
+      const checkY = Math.floor(d.pos.y);
+      const wallTopX = this.world.sampleSolidTopY(nx, checkY, d.pos.z);
+      if (wallTopX !== null && wallTopX > d.pos.y + 0.08) {
+        d.vel.x *= -0.25;
       } else {
-        d.pos.set(nx, ny, nz);
+        d.pos.x = nx;
       }
+      const wallTopZ = this.world.sampleSolidTopY(d.pos.x, checkY, nz);
+      if (wallTopZ !== null && wallTopZ > d.pos.y + 0.08) {
+        d.vel.z *= -0.25;
+      } else {
+        d.pos.z = nz;
+      }
+
+      const ny = d.pos.y + d.vel.y * dt;
+      const groundCellY = Math.floor(ny - 0.16);
+      const groundTop = this.world.sampleSolidTopY(d.pos.x, groundCellY, d.pos.z);
+      if (groundTop !== null && d.vel.y <= 0 && ny - 0.16 <= groundTop + 0.04) {
+        d.vel.y = 0;
+        d.vel.x *= Math.pow(0.08, dt);
+        d.vel.z *= Math.pow(0.08, dt);
+        d.pos.y = groundTop + 0.18;
+      } else {
+        d.pos.y = Math.max(1.2, ny);
+      }
+
+      // Gentle shrink-out fade in the final 0.6s before 3-minute despawn
+      const remainingLife = DROPPED_ITEM_DESPAWN_SEC - d.age;
+      if (remainingLife < 0.6) {
+        const s = clamp(remainingLife / 0.6, 0.01, 1);
+        d.mesh.scale.setScalar(s);
+      }
+
       d.mesh.position.set(d.pos.x, d.pos.y + Math.sin(d.age * 3.2) * 0.08, d.pos.z);
       d.mesh.rotation.y += dt * 1.8;
     }
@@ -3058,39 +3160,33 @@ export class AIManager {
       a.vel.y -= 24 * dt;
     }
 
-    // Separate-axis horizontal collision + smooth snow stepping + shore climb-out
-    const probeY = Math.floor(a.pos.y + (inWater ? 0.35 : 0.08));
+    // Separate-axis horizontal collision + snow-aware smooth stepping & ledge jumping + shore climb-out
+    const bodyHeight = isHostileKind(a.kind) ? 1.65 : a.species === 'chicken' || a.isBaby ? 0.75 : 1.15;
     const tryMoveAxis = (tx: number, tz: number): boolean => {
-      const pBlock = this.world.getBlock(tx, probeY, tz);
-      if (pBlock === BLOCK_IDS.SNOW_LAYER) {
-        const snowTop = probeY + getSnowLayerHeight(this.world.getSnowLayers(tx, probeY, tz));
-        if (snowTop - a.pos.y <= 0.56) {
-          a.pos.x = tx;
-          a.pos.z = tz;
-          if (snowTop > a.pos.y) a.pos.y = snowTop;
-          return true;
-        }
-      }
-      if (!this.world.isSolid(tx, probeY, tz)) {
+      const step = resolveCreatureHorizontalStep({
+        posY: a.pos.y,
+        onGround: a.onGround,
+        inWater,
+        bodyHeight,
+        gravity: 24,
+        sampleCell: (cellY) => {
+          const topY = this.world.sampleSolidTopY(tx, cellY, tz);
+          if (topY === null) return null;
+          return {
+            topY,
+            isSnow: this.world.getBlock(tx, cellY, tz) === BLOCK_IDS.SNOW_LAYER,
+          };
+        },
+      });
+      if (step.moved) {
         a.pos.x = tx;
         a.pos.z = tz;
+        if (step.nextY > a.pos.y) a.pos.y = step.nextY;
+        if (step.jumpVelY !== null) a.vel.y = Math.max(a.vel.y, step.jumpVelY);
         return true;
       }
-      // 1-block ledge step-up or shore climb-out from water
-      if (
-        !this.world.isSolid(tx, probeY + 1, tz) &&
-        !this.world.isSolid(tx, probeY + 2, tz) &&
-        (a.onGround || inWater)
-      ) {
-        if (inWater && probeY + 1 - a.pos.y <= 0.85) {
-          // Climb smoothly onto shore bank
-          a.pos.x = tx;
-          a.pos.z = tz;
-          a.pos.y = Math.max(a.pos.y, probeY + 1.02);
-          a.vel.y = Math.max(a.vel.y, 2.2);
-          return true;
-        }
-        a.vel.y = inWater ? 6.4 : 7.0;
+      if (step.jumpVelY !== null) {
+        a.vel.y = step.jumpVelY;
         a.onGround = false;
       }
       return false;
@@ -3799,41 +3895,58 @@ export class AIManager {
     const wasInWater = inWater;
     const nx = a.pos.x + a.vel.x * dt;
     const nz = a.pos.z + a.vel.z * dt;
-    const footY = Math.floor(a.pos.y + 0.08);
     const canClimbShore = inWater && a.turtle.phase === 'return_home';
 
-    // X movement + beach step-up (including 1-2 block shoreline climb when returning ashore)
-    if (!this.world.isSolid(nx, footY, a.pos.z)) {
-      a.pos.x = nx;
-    } else if (!this.world.isSolid(nx, footY + 1, a.pos.z) && !this.world.isSolid(nx, footY + 2, a.pos.z)) {
-      a.pos.x = nx;
-      a.pos.y = footY + 1.02;
-    } else if (
-      canClimbShore &&
-      !this.world.isSolid(nx, footY + 2, a.pos.z) &&
-      !this.world.isSolid(nx, footY + 3, a.pos.z)
-    ) {
-      a.pos.x = nx;
-      a.pos.y = footY + 2.02;
-    } else {
+    // X & Z movement + snow-aware beach step-up (including 1-2 block shoreline climb when returning ashore)
+    const tryTurtleStep = (tx: number, tz: number): boolean => {
+      const step = resolveCreatureHorizontalStep({
+        posY: a.pos.y,
+        onGround: true,
+        inWater,
+        bodyHeight: 0.72,
+        gravity: 24,
+        sampleCell: (cellY) => {
+          const topY = this.world.sampleSolidTopY(tx, cellY, tz);
+          if (topY === null) return null;
+          return {
+            topY,
+            isSnow: this.world.getBlock(tx, cellY, tz) === BLOCK_IDS.SNOW_LAYER,
+          };
+        },
+      });
+      if (step.moved) {
+        a.pos.x = tx;
+        a.pos.z = tz;
+        if (step.nextY > a.pos.y) a.pos.y = step.nextY;
+        return true;
+      }
+      if (step.jumpVelY !== null) {
+        const surfY = this.world.getSurfaceY(tx, tz);
+        if (surfY - a.pos.y <= 1.78) {
+          a.pos.x = tx;
+          a.pos.z = tz;
+          a.pos.y = Math.max(a.pos.y, surfY + 0.02);
+          return true;
+        }
+      }
+      const curFootY = Math.floor(a.pos.y + 0.08);
+      if (
+        canClimbShore &&
+        !this.world.isSolid(tx, curFootY + 2, tz) &&
+        !this.world.isSolid(tx, curFootY + 3, tz)
+      ) {
+        a.pos.x = tx;
+        a.pos.z = tz;
+        a.pos.y = curFootY + 2.02;
+        return true;
+      }
+      return false;
+    };
+
+    if (!tryTurtleStep(nx, a.pos.z)) {
       a.yaw += Math.PI * 0.45;
     }
-
-    // Z movement + beach step-up
-    const curFootY = Math.floor(a.pos.y + 0.08);
-    if (!this.world.isSolid(a.pos.x, curFootY, nz)) {
-      a.pos.z = nz;
-    } else if (!this.world.isSolid(a.pos.x, curFootY + 1, nz) && !this.world.isSolid(a.pos.x, curFootY + 2, nz)) {
-      a.pos.z = nz;
-      a.pos.y = curFootY + 1.02;
-    } else if (
-      canClimbShore &&
-      !this.world.isSolid(a.pos.x, curFootY + 2, nz) &&
-      !this.world.isSolid(a.pos.x, curFootY + 3, nz)
-    ) {
-      a.pos.z = nz;
-      a.pos.y = curFootY + 2.02;
-    } else {
+    if (!tryTurtleStep(a.pos.x, nz)) {
       a.yaw += Math.PI * 0.45;
     }
 

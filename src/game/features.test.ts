@@ -602,11 +602,21 @@ test('Procedural background music: mood selection, MIDI tuning, phrase generatio
   };
 
   const phrase = generateMusicPhrase('meadow_day', rng);
-  assert.ok(phrase.durationSec >= 12);
+  assert.ok(phrase.durationSec >= 60, `Expected extended music piece >= 60s, got ${phrase.durationSec.toFixed(1)}s`);
   assert.ok(phrase.events.some((e) => e.voice === 'piano'));
   assert.ok(phrase.events.some((e) => e.voice === 'pad'));
+  assert.ok(phrase.events.some((e) => e.voice === 'harp'));
+  assert.ok(phrase.events.some((e) => e.voice === 'cello'));
+  assert.ok(phrase.events.some((e) => e.voice === 'bell'));
   for (let i = 1; i < phrase.events.length; i++) {
     assert.ok(phrase.events[i].delaySec >= phrase.events[i - 1].delaySec, 'Events must be sorted by delaySec');
+  }
+
+  // Verify every mood generates an extended rich piece >= 60s
+  for (const mood of ['meadow_day', 'golden_dusk', 'starlight_night', 'coastal_breeze', 'desert_stillness'] as const) {
+    const p = generateMusicPhrase(mood, rng);
+    assert.ok(p.durationSec >= 60, `Expected ${mood} piece >= 60s, got ${p.durationSec.toFixed(1)}s`);
+    assert.ok(p.events.length >= 60, `Expected rich multi-section events for ${mood}, got ${p.events.length}`);
   }
 
   // Scheduler triggers phrase after intro silence, then enters 22-46s silent interlude
@@ -630,10 +640,158 @@ test('Procedural background music: mood selection, MIDI tuning, phrase generatio
   assert.equal(sched.phase, 'playing');
   assert.equal(sched.phraseCount, 1);
 
-  // Advance until phrase completes and transitions back to silence
-  for (let i = 0; i < 300 && sched.phase === 'playing'; i++) {
+  // Advance until extended piece completes and transitions back to silence
+  for (let i = 0; i < 700 && sched.phase === 'playing'; i++) {
     sched = stepMusicScheduler(sched, 0.2, env, rng).state;
   }
   assert.equal(sched.phase, 'silence');
   assert.ok(sched.timerSec >= 22 && sched.timerSec <= 46, `Expected 22-46s silence, got ${sched.timerSec}`);
+});
+
+// ============================================================================
+// 6. RANDOMIZED SNOW PATTERN, VISIBLE SNOW-COVERED PLANTS, Q DROP & DESPAWN
+// ============================================================================
+
+test('Snow pattern is randomized per chunk/epoch, covered plants stay visible in chunk mesh, and Q drop + 3-min despawn configured', async () => {
+  const {
+    DEFAULT_KEY_BINDINGS,
+    DROPPED_ITEM_DESPAWN_SEC,
+  } = await import('./constants');
+  const { getChunkSnowSweepColumn, resolveCreatureHorizontalStep } = await import('./rules');
+  const { buildChunkMeshBuffers } = await import('./chunkCore');
+  const { getUI } = await import('./i18n');
+
+  // 1. Q drop keybinding & 3-minute despawn constant
+  assert.equal(DEFAULT_KEY_BINDINGS.dropItem, 'KeyQ');
+  assert.equal(DROPPED_ITEM_DESPAWN_SEC, 180);
+  assert.ok(getUI('de').keyActionLabels.dropItem.length > 0);
+  assert.ok(getUI('en').keyActionLabels.dropItem.length > 0);
+
+  // 2. Per-chunk snow sweep is an exact 0..255 bijection AND distinct across neighboring chunks & epochs
+  const seqA: number[] = [];
+  const seqB: number[] = [];
+  const seqAEpoch1: number[] = [];
+  for (let i = 0; i < 256; i++) {
+    seqA.push(getChunkSnowSweepColumn(0, 0, i, 0, 12345));
+    seqB.push(getChunkSnowSweepColumn(1, 0, i, 0, 12345));
+    seqAEpoch1.push(getChunkSnowSweepColumn(0, 0, i, 1, 12345));
+  }
+  assert.equal(new Set(seqA).size, 256, 'Chunk (0,0) sweep must cover every column 0..255 exactly once');
+  assert.equal(new Set(seqB).size, 256, 'Chunk (1,0) sweep must cover every column 0..255 exactly once');
+  assert.equal(new Set(seqAEpoch1).size, 256, 'Epoch 1 sweep must cover every column 0..255 exactly once');
+  let diffsAB = 0;
+  let diffsEpoch = 0;
+  for (let i = 0; i < 256; i++) {
+    if (seqA[i] !== seqB[i]) diffsAB++;
+    if (seqA[i] !== seqAEpoch1[i]) diffsEpoch++;
+  }
+  assert.ok(diffsAB > 200, `Expected distinct random order across neighboring chunks, got ${diffsAB}/256 diffs`);
+  assert.ok(diffsEpoch > 200, `Expected distinct random order across epochs, got ${diffsEpoch}/256 diffs`);
+
+  // 3. Snow-covered plants (tall grass & flowers) still emit visible cutout geometry while snow is 1..6 layers,
+  // and only disappear when completely buried under full 8-layer snow
+  const world = new VoxelWorld(777111, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+  const testY = 40;
+  for (let y = testY + 1; y <= testY + 8; y++) {
+    world.setBlock(4, y, 4, BLOCK_IDS.AIR, true, false);
+    world.setBlock(5, y, 4, BLOCK_IDS.AIR, true, false);
+  }
+  world.setBlock(4, testY, 4, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(4, testY + 1, 4, BLOCK_IDS.TALL_GRASS, true, false);
+  world.setBlock(5, testY, 4, BLOCK_IDS.GRASS_BLOCK, true, false);
+  world.setBlock(5, testY + 1, 4, BLOCK_IDS.ROSE, true, false);
+
+  // Deposit snow onto the plants (layers 1..4)
+  for (let step = 0; step < 4; step++) {
+    world.depositSnowAt(4, 4, 6);
+    world.depositSnowAt(5, 4, 6);
+  }
+  assert.equal(world.getBlock(4, testY + 1, 4), BLOCK_IDS.SNOW_LAYER);
+  assert.equal(world.getCoveredPlant(4, testY + 1, 4), BLOCK_IDS.TALL_GRASS);
+  assert.equal(world.getCoveredPlant(5, testY + 1, 4), BLOCK_IDS.ROSE);
+
+  // Build isolated chunk mesh containing ONLY snow-covered rose at (4, 10, 4)
+  const paddedBlocks = new Uint8Array(18 * 128 * 18);
+  const paddedSkyTop = new Uint8Array(18 * 18);
+  const pIdx = (lx: number, ly: number, lz: number) => ((ly * 18 + (lz + 1)) * 18) + (lx + 1);
+  paddedBlocks[pIdx(4, 9, 4)] = BLOCK_IDS.GRASS_BLOCK;
+  paddedBlocks[pIdx(4, 10, 4)] = BLOCK_IDS.SNOW_LAYER;
+  const atlasLayout = { tileSize: 32, pad: 2, gridCols: 8, atlasPx: 288 };
+
+  const meshPartialSnow = buildChunkMeshBuffers({
+    cx: 0,
+    cz: 0,
+    seed: 1,
+    paddedBlocks,
+    paddedSkyTop,
+    neighborLoadedMask: 15,
+    atlasLayout,
+    snowLayers: [[4, 10, 4, 4]], // 0.5m snow -> plant still pokes out!
+    coveredPlants: [[4, 10, 4, BLOCK_IDS.ROSE]],
+    blockMeta: [],
+    grazed: [],
+  });
+  assert.ok(meshPartialSnow.cutout !== null && meshPartialSnow.cutout.pos.length > 0, 'Snow-covered flower must render visible cutout mesh at 4 layers');
+
+  const meshDeepBuried = buildChunkMeshBuffers({
+    cx: 0,
+    cz: 0,
+    seed: 1,
+    paddedBlocks,
+    paddedSkyTop,
+    neighborLoadedMask: 15,
+    atlasLayout,
+    snowLayers: [[4, 10, 4, 8]], // 1.0m full block snow -> flower completely buried
+    coveredPlants: [[4, 10, 4, BLOCK_IDS.ROSE]],
+    blockMeta: [],
+    grazed: [],
+  });
+  assert.equal(meshDeepBuried.cutout, null, 'Plant completely buried under 8-layer full snow should not poke out');
+
+  // 4. Animal snow-aware climbing: climbing a 1-block ledge with 6 layers of snow succeeds cleanly,
+  // while a solid 2-block stone wall remains blocked
+  const ledgeWithDeepSnow = (cellY: number) => {
+    if (cellY <= 25) return { topY: cellY + 1, isSnow: false };
+    if (cellY === 26) return { topY: 26.75, isSnow: true }; // 6 layers of snow on top of ledge
+    return null;
+  };
+  // Standing on 6-layer snow (25.75) facing 1-block ledge + 6-layer snow (26.75) -> must initiate jump!
+  const climbFromSnow = resolveCreatureHorizontalStep({
+    posY: 25.75,
+    onGround: true,
+    inWater: false,
+    sampleCell: ledgeWithDeepSnow,
+  });
+  assert.ok(climbFromSnow.jumpVelY !== null && climbFromSnow.jumpVelY >= 7.3, 'Animal must jump onto snow-covered 1-block ledge');
+
+  // Mid-air near jump apex (26.3) -> smoothly steps onto 26.75 snow top!
+  const topOut = resolveCreatureHorizontalStep({
+    posY: 26.3,
+    onGround: false,
+    inWater: false,
+    sampleCell: ledgeWithDeepSnow,
+  });
+  assert.equal(topOut.moved, true);
+  assert.equal(topOut.nextY, 26.75);
+
+  // Standing on bare ground (25.0) facing 1-block ledge + 6-layer snow (26.75) -> still jumps cleanly!
+  const climbFromBare = resolveCreatureHorizontalStep({
+    posY: 25.0,
+    onGround: true,
+    inWater: false,
+    sampleCell: ledgeWithDeepSnow,
+  });
+  assert.ok(climbFromBare.jumpVelY !== null && climbFromBare.jumpVelY >= 8.0, 'Animal must jump from bare ground onto deep-snow ledge');
+
+  // Full 2-block solid stone wall (25.0 -> 27.0) must remain strictly blocked
+  const solidTwoWall = (cellY: number) => (cellY <= 26 ? { topY: cellY + 1, isSnow: false } : null);
+  const wallBlocked = resolveCreatureHorizontalStep({
+    posY: 25.0,
+    onGround: true,
+    inWater: false,
+    sampleCell: solidTwoWall,
+  });
+  assert.equal(wallBlocked.moved, false);
+  assert.equal(wallBlocked.jumpVelY, null);
 });

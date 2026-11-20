@@ -89,10 +89,13 @@ export class ProceduralAudioEngine {
   private frogCooldown = 2.5;
   private lastAmbienceMix: AmbienceMix | null = null;
 
-  // Gentle Procedural Ambient/Piano Background Music Bus
+  // Lush Procedural Background Music Bus (felt piano, warm pad, harp, cello & celesta)
   private musicBus: GainNode | null = null;
   private musicFilter: BiquadFilterNode | null = null;
   private musicScheduler: MusicSchedulerState = createInitialMusicSchedulerState();
+  private activeMusicPhrase: MusicPhrase | null = null;
+  private musicPhraseElapsedSec = 0;
+  private musicEventCursor = 0;
 
   private noiseBuffer: AudioBuffer | null = null;
   private pinkNoiseBuffer: AudioBuffer | null = null;
@@ -495,11 +498,11 @@ export class ProceduralAudioEngine {
     this.desertSandFilter = desertSand.filter;
     this.desertSandGain = desertSand.gain;
 
-    // Gentle Procedural Background Music Bus (felt piano + soft ambient pad into warm hall reverb)
+    // Lush Procedural Background Music Bus (felt piano, pad, harp, cello & celesta into hall reverb)
     this.musicFilter = this.ctx.createBiquadFilter();
     this.musicFilter.type = 'lowpass';
-    this.musicFilter.frequency.value = 4400;
-    this.musicFilter.Q.value = 0.65;
+    this.musicFilter.frequency.value = 5200;
+    this.musicFilter.Q.value = 0.6;
 
     this.musicBus = this.ctx.createGain();
     this.musicBus.gain.value = 0.0;
@@ -508,7 +511,7 @@ export class ProceduralAudioEngine {
     this.musicBus.connect(musicDry);
     if (musicWet) {
       const musicRev = this.ctx.createGain();
-      musicRev.gain.value = 0.52;
+      musicRev.gain.value = 0.62;
       this.musicBus.connect(musicRev);
       musicRev.connect(musicWet);
     }
@@ -2276,94 +2279,162 @@ export class ProceduralAudioEngine {
   }
 
   /**
-   * Drives calm, occasional ambient/felt-piano musical phrases complementing the biome soundscape.
+   * Drives extended, lyrical procedural compositions (felt piano, warm pad, harp, cello & celesta)
+   * using progressive lookahead scheduling so long pieces pause and resume seamlessly.
    */
   public updateBackgroundMusic(dt: number, env: MusicEnvironmentInput): void {
     if (!this.ctx || !this.musicBus || !this.musicFilter) return;
     const now = this.ctx.currentTime;
     const active = env.active && this.isCategoryAudible('music') && this.ctx.state === 'running';
-    const targetGain = active ? (env.eyesUnderwater ? 0.14 : 0.28) : 0.0;
+    const targetGain = active ? (env.eyesUnderwater ? 0.16 : 0.32) : 0.0;
     this.musicBus.gain.setTargetAtTime(targetGain, now, active ? 0.85 : 0.32);
-    this.musicFilter.frequency.setTargetAtTime(env.eyesUnderwater ? 760 : 4400, now, 0.35);
+    this.musicFilter.frequency.setTargetAtTime(env.eyesUnderwater ? 780 : 5200, now, 0.35);
 
     if (!active) return;
 
-    const step = stepMusicScheduler(this.musicScheduler, dt, env);
+    const clampedDt = Math.min(Math.max(dt, 0), 0.25);
+    const step = stepMusicScheduler(this.musicScheduler, clampedDt, env);
     this.musicScheduler = step.state;
     if (step.triggeredPhrase) {
-      this.scheduleMusicPhrase(step.triggeredPhrase);
+      this.activeMusicPhrase = step.triggeredPhrase;
+      this.musicPhraseElapsedSec = 0;
+      this.musicEventCursor = 0;
+    }
+
+    if (this.activeMusicPhrase) {
+      this.musicPhraseElapsedSec += clampedDt;
+      const lookaheadSec = 0.45;
+      const horizon = this.musicPhraseElapsedSec + lookaheadSec;
+      const events = this.activeMusicPhrase.events;
+      while (this.musicEventCursor < events.length && events[this.musicEventCursor].delaySec <= horizon) {
+        const ev = events[this.musicEventCursor++];
+        const offsetFromNow = Math.max(0.02, ev.delaySec - this.musicPhraseElapsedSec + 0.04);
+        this.scheduleMusicNote(now + offsetFromNow, ev);
+      }
+      if (
+        this.musicEventCursor >= events.length &&
+        this.musicPhraseElapsedSec >= this.activeMusicPhrase.durationSec
+      ) {
+        this.activeMusicPhrase = null;
+      }
     }
   }
 
-  private scheduleMusicPhrase(phrase: MusicPhrase): void {
+  private connectToMusicBus(node: AudioNode, pan: number): void {
     if (!this.ctx || !this.musicFilter) return;
-    const baseTime = this.ctx.currentTime + 0.05;
-    for (const ev of phrase.events) {
-      if (ev.voice === 'piano') {
-        this.scheduleFeltPianoNote(baseTime + ev.delaySec, ev);
-      } else {
-        this.scheduleAmbientPadNote(baseTime + ev.delaySec, ev);
-      }
+    if (typeof this.ctx.createStereoPanner === 'function') {
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = THREE.MathUtils.clamp(pan, -0.7, 0.7);
+      node.connect(panner);
+      panner.connect(this.musicFilter);
+    } else {
+      node.connect(this.musicFilter);
+    }
+  }
+
+  private scheduleMusicNote(startTime: number, ev: MusicNoteEvent): void {
+    switch (ev.voice) {
+      case 'piano':
+        this.scheduleFeltPianoNote(startTime, ev);
+        break;
+      case 'pad':
+        this.scheduleAmbientPadNote(startTime, ev);
+        break;
+      case 'harp':
+        this.scheduleHarpNote(startTime, ev);
+        break;
+      case 'cello':
+        this.scheduleCelloNote(startTime, ev);
+        break;
+      case 'bell':
+        this.scheduleCelestaBellNote(startTime, ev);
+        break;
     }
   }
 
   private scheduleFeltPianoNote(startTime: number, ev: MusicNoteEvent): void {
     if (!this.ctx || !this.musicFilter) return;
     const freq = midiToHz(ev.midi);
-    const dur = Math.max(0.6, ev.durationSec);
-    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.16;
+    // Natural acoustic piano decay: lower strings sustain longer, higher strings sing crisply
+    const registerScale = THREE.MathUtils.clamp(1.25 - (ev.midi - 48) * 0.014, 0.72, 1.35);
+    const dur = Math.max(0.85, ev.durationSec * registerScale);
+    const vel = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0);
+    const peak = vel * 0.165;
 
-    // Warm felt piano: fundamental sine + gentle 2nd harmonic + delicate 3rd triangle overtone
-    const osc1 = this.ctx.createOscillator();
-    osc1.type = 'sine';
-    osc1.frequency.setValueAtTime(freq, startTime);
+    // Warm felt piano: slightly detuned unison fundamental pair + rich 2nd + delicate 3rd overtone
+    const osc1a = this.ctx.createOscillator();
+    osc1a.type = 'sine';
+    osc1a.frequency.setValueAtTime(freq * 0.9994, startTime);
+
+    const osc1b = this.ctx.createOscillator();
+    osc1b.type = 'sine';
+    osc1b.frequency.setValueAtTime(freq * 1.0006, startTime);
+    const g1b = this.ctx.createGain();
+    g1b.gain.value = 0.55;
 
     const osc2 = this.ctx.createOscillator();
     osc2.type = 'sine';
     osc2.frequency.setValueAtTime(freq * 2.0, startTime);
     const g2 = this.ctx.createGain();
-    g2.gain.value = 0.24;
+    g2.gain.value = 0.22 + vel * 0.08;
 
     const osc3 = this.ctx.createOscillator();
     osc3.type = 'triangle';
-    osc3.frequency.setValueAtTime(freq * 3.0, startTime);
+    osc3.frequency.setValueAtTime(freq * 3.001, startTime);
     const g3 = this.ctx.createGain();
-    g3.gain.value = 0.065;
+    g3.gain.value = 0.045 + vel * 0.035;
 
+    // Velocity-sensitive warm lowpass filter modeling felt hammer damping
     const lp = this.ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(Math.min(5200, freq * 5.2), startTime);
-    lp.frequency.exponentialRampToValueAtTime(Math.max(260, freq * 1.45), startTime + dur * 0.85);
-    lp.Q.value = 0.7;
+    const openCutoff = Math.min(5400, freq * (3.6 + vel * 2.8));
+    lp.frequency.setValueAtTime(openCutoff, startTime);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(240, freq * 1.35), startTime + dur * 0.88);
+    lp.Q.value = 0.65;
 
     const env = this.ctx.createGain();
     env.gain.setValueAtTime(0.0001, startTime);
-    // Soft felt hammer onset (~16ms), smooth acoustic string decay
-    env.gain.linearRampToValueAtTime(peak, startTime + 0.016);
-    env.gain.exponentialRampToValueAtTime(peak * 0.34, startTime + dur * 0.32);
+    env.gain.linearRampToValueAtTime(peak, startTime + 0.018);
+    env.gain.exponentialRampToValueAtTime(peak * 0.38, startTime + dur * 0.34);
     env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
 
-    osc1.connect(lp);
+    osc1a.connect(lp);
+    osc1b.connect(g1b);
+    g1b.connect(lp);
     osc2.connect(g2);
     g2.connect(lp);
     osc3.connect(g3);
     g3.connect(lp);
     lp.connect(env);
 
-    if (typeof this.ctx.createStereoPanner === 'function') {
-      const panner = this.ctx.createStereoPanner();
-      panner.pan.value = THREE.MathUtils.clamp(ev.pan, -0.7, 0.7);
-      env.connect(panner);
-      panner.connect(this.musicFilter);
-    } else {
-      env.connect(this.musicFilter);
+    // Subtle soft felt-hammer thump transient for tactile acoustic intimacy
+    if (this.pinkNoiseBuffer && vel > 0.25) {
+      const hammer = this.ctx.createBufferSource();
+      hammer.buffer = this.pinkNoiseBuffer;
+      const hBp = this.ctx.createBiquadFilter();
+      hBp.type = 'bandpass';
+      hBp.frequency.setValueAtTime(Math.min(1800, freq * 1.8), startTime);
+      hBp.Q.value = 1.4;
+      const hGain = this.ctx.createGain();
+      hGain.gain.setValueAtTime(0.0001, startTime);
+      hGain.gain.linearRampToValueAtTime(peak * 0.075, startTime + 0.004);
+      hGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.026);
+      hammer.connect(hBp);
+      hBp.connect(hGain);
+      hGain.connect(env);
+      hammer.start(startTime);
+      hammer.stop(startTime + 0.035);
     }
 
-    osc1.start(startTime);
+    this.connectToMusicBus(env, ev.pan);
+
+    const stopAt = startTime + dur + 0.08;
+    osc1a.start(startTime);
+    osc1b.start(startTime);
     osc2.start(startTime);
     osc3.start(startTime);
-    const stopAt = startTime + dur + 0.08;
-    osc1.stop(stopAt);
+    osc1a.stop(stopAt);
+    osc1b.stop(stopAt);
     osc2.stop(stopAt);
     osc3.stop(stopAt);
   }
@@ -2371,28 +2442,37 @@ export class ProceduralAudioEngine {
   private scheduleAmbientPadNote(startTime: number, ev: MusicNoteEvent): void {
     if (!this.ctx || !this.musicFilter) return;
     const freq = midiToHz(ev.midi);
-    const dur = Math.max(2.0, ev.durationSec);
-    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.075;
+    const dur = Math.max(2.4, ev.durationSec);
+    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.068;
 
-    // Lush slow-breathing detuned pair for warm ambient bed
+    // Lush 3-oscillator slow-breathing choir/string pad with gentle filter bloom
     const oscA = this.ctx.createOscillator();
     oscA.type = 'sine';
-    oscA.frequency.setValueAtTime(freq * 0.9975, startTime);
+    oscA.frequency.setValueAtTime(freq * 0.997, startTime);
 
     const oscB = this.ctx.createOscillator();
     oscB.type = 'triangle';
-    oscB.frequency.setValueAtTime(freq * 1.0025, startTime);
+    oscB.frequency.setValueAtTime(freq * 1.003, startTime);
     const gB = this.ctx.createGain();
-    gB.gain.value = 0.35;
+    gB.gain.value = 0.34;
+
+    const oscC = this.ctx.createOscillator();
+    oscC.type = 'sine';
+    oscC.frequency.setValueAtTime(freq * 2.001, startTime);
+    const gC = this.ctx.createGain();
+    gC.gain.value = 0.11;
+
+    const attack = Math.min(2.4, dur * 0.36);
+    const holdEnd = Math.max(attack + 0.25, dur * 0.66);
 
     const lp = this.ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(Math.max(240, freq * 2.2), startTime);
-    lp.Q.value = 0.6;
+    lp.frequency.setValueAtTime(Math.max(220, freq * 1.5), startTime);
+    lp.frequency.linearRampToValueAtTime(Math.max(380, freq * 2.65), startTime + attack * 1.1);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(200, freq * 1.35), startTime + dur);
+    lp.Q.value = 0.55;
 
     const env = this.ctx.createGain();
-    const attack = Math.min(2.2, dur * 0.35);
-    const holdEnd = Math.max(attack + 0.2, dur * 0.65);
     env.gain.setValueAtTime(0.0001, startTime);
     env.gain.linearRampToValueAtTime(peak, startTime + attack);
     env.gain.setValueAtTime(peak * 0.88, startTime + holdEnd);
@@ -2401,22 +2481,170 @@ export class ProceduralAudioEngine {
     oscA.connect(lp);
     oscB.connect(gB);
     gB.connect(lp);
+    oscC.connect(gC);
+    gC.connect(lp);
     lp.connect(env);
 
-    if (typeof this.ctx.createStereoPanner === 'function') {
-      const panner = this.ctx.createStereoPanner();
-      panner.pan.value = THREE.MathUtils.clamp(ev.pan, -0.6, 0.6);
-      env.connect(panner);
-      panner.connect(this.musicFilter);
-    } else {
-      env.connect(this.musicFilter);
-    }
+    this.connectToMusicBus(env, ev.pan);
 
+    const stopAt = startTime + dur + 0.12;
     oscA.start(startTime);
     oscB.start(startTime);
-    const stopAt = startTime + dur + 0.1;
+    oscC.start(startTime);
     oscA.stop(stopAt);
     oscB.stop(stopAt);
+    oscC.stop(stopAt);
+  }
+
+  private scheduleHarpNote(startTime: number, ev: MusicNoteEvent): void {
+    if (!this.ctx || !this.musicFilter) return;
+    const freq = midiToHz(ev.midi);
+    const dur = Math.max(1.2, ev.durationSec);
+    const vel = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0);
+    const peak = vel * 0.115;
+
+    // Warm plucked acoustic harp: triangle fundamental + shimmering 2nd sine harmonic
+    const osc1 = this.ctx.createOscillator();
+    osc1.type = 'triangle';
+    osc1.frequency.setValueAtTime(freq, startTime);
+
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(freq * 2.0, startTime);
+    const g2 = this.ctx.createGain();
+    g2.gain.value = 0.28;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.min(4800, freq * 5.0), startTime);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(260, freq * 1.4), startTime + dur * 0.78);
+    lp.Q.value = 0.75;
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, startTime);
+    env.gain.linearRampToValueAtTime(peak, startTime + 0.009);
+    env.gain.exponentialRampToValueAtTime(peak * 0.26, startTime + dur * 0.36);
+    env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+    osc1.connect(lp);
+    osc2.connect(g2);
+    g2.connect(lp);
+    lp.connect(env);
+
+    this.connectToMusicBus(env, ev.pan);
+
+    const stopAt = startTime + dur + 0.08;
+    osc1.start(startTime);
+    osc2.start(startTime);
+    osc1.stop(stopAt);
+    osc2.stop(stopAt);
+  }
+
+  private scheduleCelloNote(startTime: number, ev: MusicNoteEvent): void {
+    if (!this.ctx || !this.musicFilter) return;
+    const freq = midiToHz(ev.midi);
+    const dur = Math.max(2.0, ev.durationSec);
+    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.092;
+
+    // Warm bowed low cello/contrabass with gentle natural vibrato
+    const oscSaw = this.ctx.createOscillator();
+    oscSaw.type = 'sawtooth';
+    oscSaw.frequency.setValueAtTime(freq, startTime);
+
+    const oscSub = this.ctx.createOscillator();
+    oscSub.type = 'sine';
+    oscSub.frequency.setValueAtTime(freq, startTime);
+    const gSaw = this.ctx.createGain();
+    gSaw.gain.value = 0.26;
+    const gSub = this.ctx.createGain();
+    gSub.gain.value = 0.78;
+
+    // Subtle slow expressive vibrato fading in after bow attack
+    const vibLfo = this.ctx.createOscillator();
+    vibLfo.type = 'sine';
+    vibLfo.frequency.setValueAtTime(4.6, startTime);
+    const vibGain = this.ctx.createGain();
+    vibGain.gain.setValueAtTime(0.0001, startTime);
+    vibGain.gain.linearRampToValueAtTime(freq * 0.0042, startTime + Math.min(1.4, dur * 0.4));
+    vibLfo.connect(vibGain);
+    vibGain.connect(oscSaw.frequency);
+    vibGain.connect(oscSub.frequency);
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.max(260, freq * 3.1), startTime);
+    lp.Q.value = 0.75;
+
+    const attack = Math.min(0.95, dur * 0.24);
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, startTime);
+    env.gain.linearRampToValueAtTime(peak, startTime + attack);
+    env.gain.setValueAtTime(peak * 0.85, startTime + Math.max(attack + 0.15, dur * 0.7));
+    env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+    oscSaw.connect(gSaw);
+    gSaw.connect(lp);
+    oscSub.connect(gSub);
+    gSub.connect(lp);
+    lp.connect(env);
+
+    this.connectToMusicBus(env, ev.pan);
+
+    const stopAt = startTime + dur + 0.12;
+    oscSaw.start(startTime);
+    oscSub.start(startTime);
+    vibLfo.start(startTime);
+    oscSaw.stop(stopAt);
+    oscSub.stop(stopAt);
+    vibLfo.stop(stopAt);
+  }
+
+  private scheduleCelestaBellNote(startTime: number, ev: MusicNoteEvent): void {
+    if (!this.ctx || !this.musicFilter) return;
+    const freq = midiToHz(ev.midi);
+    const dur = Math.max(1.8, ev.durationSec);
+    const peak = THREE.MathUtils.clamp(ev.velocity, 0.05, 1.0) * 0.062;
+
+    // Crystalline music-box / celesta shimmer: pure sine + delicate high bell partial
+    const osc1 = this.ctx.createOscillator();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(freq, startTime);
+
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'sine';
+    osc2.frequency.setValueAtTime(freq * 2.0, startTime);
+    const g2 = this.ctx.createGain();
+    g2.gain.setValueAtTime(0.24, startTime);
+    g2.gain.exponentialRampToValueAtTime(0.001, startTime + dur * 0.45);
+
+    const osc3 = this.ctx.createOscillator();
+    osc3.type = 'sine';
+    osc3.frequency.setValueAtTime(freq * 3.99, startTime);
+    const g3 = this.ctx.createGain();
+    g3.gain.setValueAtTime(0.06, startTime);
+    g3.gain.exponentialRampToValueAtTime(0.0005, startTime + dur * 0.22);
+
+    const env = this.ctx.createGain();
+    env.gain.setValueAtTime(0.0001, startTime);
+    env.gain.linearRampToValueAtTime(peak, startTime + 0.012);
+    env.gain.exponentialRampToValueAtTime(peak * 0.3, startTime + dur * 0.35);
+    env.gain.exponentialRampToValueAtTime(0.0001, startTime + dur);
+
+    osc1.connect(env);
+    osc2.connect(g2);
+    g2.connect(env);
+    osc3.connect(g3);
+    g3.connect(env);
+
+    this.connectToMusicBus(env, ev.pan);
+
+    const stopAt = startTime + dur + 0.1;
+    osc1.start(startTime);
+    osc2.start(startTime);
+    osc3.start(startTime);
+    osc1.stop(stopAt);
+    osc2.stop(stopAt);
+    osc3.stop(stopAt);
   }
 
   public dispose(): void {

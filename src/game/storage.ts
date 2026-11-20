@@ -97,6 +97,7 @@ export interface SaveGameData {
   // Only edited block diffs: [chunkKey, [[localIndex, blockId], ...]]
   chunkDiffs: Array<[string, Array<[number, number]>]>;
   snowLayers?: Array<[string, number]>;
+  coveredPlants?: Array<[string, number]>;
   torchFacings?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>;
   waterLevels?: Array<[string, number]>;
   furnaces?: Record<string, FurnaceState>;

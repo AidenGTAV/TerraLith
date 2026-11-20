@@ -95,6 +95,8 @@ export interface ChunkMeshInput {
   atlasLayout: AtlasLayout;
   /** [wx, wy, wz, layers] entries within chunk + 1-block border */
   snowLayers: Array<[number, number, number, number]>;
+  /** [wx, wy, wz, plantBlockId] flowers / tall grass covered by snow layers within chunk */
+  coveredPlants?: Array<[number, number, number, BlockId]>;
   /** [wx, wy, wz, facing, lit] entries within chunk */
   blockMeta: Array<[number, number, number, 'UP' | 'N' | 'S' | 'E' | 'W', boolean]>;
   /** [wx, wy, wz] grazed grass blocks within chunk */
@@ -655,6 +657,12 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
   for (const [wx, wy, wz, layers] of input.snowLayers) {
     snowMap.set(`${wx},${wy},${wz}`, layers);
   }
+  const coveredPlantMap = new Map<string, BlockId>();
+  if (input.coveredPlants) {
+    for (const [wx, wy, wz, plantId] of input.coveredPlants) {
+      coveredPlantMap.set(`${wx},${wy},${wz}`, plantId);
+    }
+  }
   const metaMap = new Map<string, { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
   for (const [wx, wy, wz, facing, lit] of input.blockMeta) {
     metaMap.set(`${wx},${wy},${wz}`, { facing, lit });
@@ -828,6 +836,90 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
   const hasS = (neighborLoadedMask & NEIGHBOR_MASK_S) !== 0;
   const hasN = (neighborLoadedMask & NEIGHBOR_MASK_N) !== 0;
 
+  const pushCrossPlant = (
+    plantId: BlockId,
+    lx: number,
+    ly: number,
+    lz: number,
+    wx: number,
+    wz: number,
+    snowCoverH = 0
+  ): void => {
+    const plantDef = BLOCKS[plantId];
+    if (!plantDef || !plantDef.crossBillboard) return;
+
+    const isSubmerged = isWaterLoggedPlant(plantId);
+    const flowerScale =
+      plantId === BLOCK_IDS.LAVENDER
+        ? 0.98
+        : plantId === BLOCK_IDS.DANDELION || plantId === BLOCK_IDS.DAISY
+        ? 0.86
+        : 0.93;
+    const topH = isSubmerged
+      ? 0.78 + hash2D(wx, wz, 137) * 0.24
+      : plantId === BLOCK_IDS.TALL_GRASS
+      ? 0.95
+      : flowerScale + (hash2D(wx, wz, 137) - 0.5) * 0.08;
+
+    // Fully buried beneath deep player-stacked snow (e.g. 8 layers = 1.0m)
+    if (snowCoverH >= topH - 0.03) return;
+
+    const rect = getTileUVRectFromLayout(plantDef.tileTop, atlasLayout);
+    const rw = rect.u1 - rect.u0;
+    const rh = rect.v1 - rect.v0;
+    const skyExposed = isSkyFast(lx, snowCoverH > 0 ? ly + 1 : ly, lz) ? 1.0 : 0.45;
+    const baseTint: [number, number, number] = plantDef.tintTop ? sampleGrassTint(wx, wz, ly) : [1.0, 1.0, 1.0];
+    const frostMix = snowCoverH > 0 ? clamp(0.06 + snowCoverH * 0.24, 0.06, 0.22) : 0;
+    const tint: [number, number, number] =
+      frostMix > 0
+        ? [
+            lerp(baseTint[0], 0.93, frostMix),
+            lerp(baseTint[1], 0.96, frostMix),
+            lerp(baseTint[2], 1.0, frostMix),
+          ]
+        : baseTint;
+
+    const jx = (hash2D(wx, wz, 51) - 0.5) * 0.24;
+    const jz = (hash2D(wx, wz, 79) - 0.5) * 0.24;
+    const swayDamp = snowCoverH > 0 ? clamp(1.0 - snowCoverH * 0.85, 0.14, 0.9) : 1.0;
+    const topSway = (isSubmerged ? (plantId === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) : 1.0) * swayDamp;
+    const planes: [[number, number], [number, number]][] = [
+      [
+        [0.15, 0.15],
+        [0.85, 0.85],
+      ],
+      [
+        [0.15, 0.85],
+        [0.85, 0.15],
+      ],
+    ];
+    const plantGlow = blockLightToGlow(
+      snowCoverH > 0 ? Math.max(getLightFast(lx, ly, lz), getLightFast(lx, ly + 1, lz)) : getLightFast(lx, ly, lz)
+    );
+    for (const [p0, p1] of planes) {
+      const vStart = cPos.length / 3;
+      const pts: [number, number, number, number, number, number][] = [
+        [lx + p0[0] + jx, ly, lz + p0[1] + jz, rect.u0, rect.v1, 0.0],
+        [lx + p1[0] + jx, ly, lz + p1[1] + jz, rect.u1, rect.v1, 0.0],
+        [lx + p1[0] + jx, ly + topH, lz + p1[1] + jz, rect.u1, rect.v0, topSway],
+        [lx + p0[0] + jx, ly + topH, lz + p0[1] + jz, rect.u0, rect.v0, topSway],
+      ];
+      for (const [px, py, pz, u, v, sway] of pts) {
+        cPos.push(px, py, pz);
+        cNorm.push(0, 1, 0);
+        cUv.push(u, v);
+        cAO.push(sway > 0.05 ? 1.0 : 0.72);
+        cSky.push(skyExposed);
+        cBlockLight.push(plantGlow);
+        cTint.push(tint[0], tint[1], tint[2]);
+        cSway.push(sway);
+        cSnowWeight.push(0.0);
+        cUvRect.push(rect.u0, rect.v0, rw, rh);
+      }
+      cIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+    }
+  };
+
   for (let ly = 0; ly < CHUNK_HEIGHT; ly++) {
     for (let lz = 0; lz < CHUNK_SIZE; lz++) {
       const wz = baseWz + lz;
@@ -966,60 +1058,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
 
         // 2. Cross-Billboard plants
         if (def.crossBillboard) {
-          const rect = getTileUVRectFromLayout(def.tileTop, atlasLayout);
-          const rw = rect.u1 - rect.u0;
-          const rh = rect.v1 - rect.v0;
-          const isSubmerged = isWaterLoggedPlant(bid);
-          const skyExposed = isSkyFast(lx, ly, lz) ? 1.0 : 0.45;
-          const tint: [number, number, number] = def.tintTop ? sampleGrassTint(wx, wz, ly) : [1.0, 1.0, 1.0];
-
-          const jx = (hash2D(wx, wz, 51) - 0.5) * 0.24;
-          const jz = (hash2D(wx, wz, 79) - 0.5) * 0.24;
-          const flowerScale =
-            bid === BLOCK_IDS.LAVENDER
-              ? 0.98
-              : bid === BLOCK_IDS.DANDELION || bid === BLOCK_IDS.DAISY
-              ? 0.86
-              : 0.93;
-          const topH = isSubmerged
-            ? 0.78 + hash2D(wx, wz, 137) * 0.24
-            : bid === BLOCK_IDS.TALL_GRASS
-            ? 0.95
-            : flowerScale + (hash2D(wx, wz, 137) - 0.5) * 0.08;
-          const topSway = isSubmerged ? (bid === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) : 1.0;
-          const planes: [[number, number], [number, number]][] = [
-            [
-              [0.15, 0.15],
-              [0.85, 0.85],
-            ],
-            [
-              [0.15, 0.85],
-              [0.85, 0.15],
-            ],
-          ];
-          const plantGlow = blockLightToGlow(getLightFast(lx, ly, lz));
-          for (const [p0, p1] of planes) {
-            const vStart = cPos.length / 3;
-            const pts: [number, number, number, number, number, number][] = [
-              [lx + p0[0] + jx, ly, lz + p0[1] + jz, rect.u0, rect.v1, 0.0],
-              [lx + p1[0] + jx, ly, lz + p1[1] + jz, rect.u1, rect.v1, 0.0],
-              [lx + p1[0] + jx, ly + topH, lz + p1[1] + jz, rect.u1, rect.v0, topSway],
-              [lx + p0[0] + jx, ly + topH, lz + p0[1] + jz, rect.u0, rect.v0, topSway],
-            ];
-            for (const [px, py, pz, u, v, sway] of pts) {
-              cPos.push(px, py, pz);
-              cNorm.push(0, 1, 0);
-              cUv.push(u, v);
-              cAO.push(sway > 0.1 ? 1.0 : 0.72);
-              cSky.push(skyExposed);
-              cBlockLight.push(plantGlow);
-              cTint.push(tint[0], tint[1], tint[2]);
-              cSway.push(sway);
-              cSnowWeight.push(0.0);
-              cUvRect.push(rect.u0, rect.v0, rw, rh);
-            }
-            cIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
-          }
+          pushCrossPlant(bid, lx, ly, lz, wx, wz, 0);
           continue;
         }
 
@@ -1427,6 +1466,11 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
             } else {
               oIdx.push(vStart + 1, vStart + 2, vStart + 3, vStart + 1, vStart + 3, vStart);
             }
+          }
+          // Render flowers / tall grass poking out through the snow layer so plants stay visible while partially covered
+          const coveredPlantId = coveredPlantMap.get(`${wx},${ly},${wz}`);
+          if (coveredPlantId !== undefined) {
+            pushCrossPlant(coveredPlantId, lx, ly, lz, wx, wz, topH);
           }
           continue;
         }

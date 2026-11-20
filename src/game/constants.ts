@@ -24,6 +24,7 @@ export const WALK_SPEED = 4.6;
 export const SPRINT_SPEED = 7.1;
 export const FLY_SPEED = 11.5;
 export const MAX_STACK = 64;
+export const DROPPED_ITEM_DESPAWN_SEC = 180;
 export const SAVE_STORAGE_KEY = 'terralith_save_v1';
 export const WORLDS_STORAGE_KEY = 'terralith_worlds_v1';
 export const SETTINGS_STORAGE_KEY = 'terralith_settings_v1';
@@ -37,6 +38,7 @@ export type KeyAction =
   | 'sprint'
   | 'sneak'
   | 'inventory'
+  | 'dropItem'
   | 'togglePerspective'
   | 'toggleMute'
   | 'toggleHud'
@@ -56,6 +58,7 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   sprint: 'ShiftLeft',
   sneak: 'ControlLeft',
   inventory: 'KeyE',
+  dropItem: 'KeyQ',
   togglePerspective: 'F5',
   toggleMute: 'KeyM',
   toggleHud: 'F1',
