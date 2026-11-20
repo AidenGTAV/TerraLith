@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ITEMS, type Language } from '../game/constants';
+import { DEFAULT_KEY_BINDINGS, ITEMS, type KeyBindings, type Language } from '../game/constants';
 import { type EngineTelemetry } from '../game/engine';
 import { getItemDescription, getItemName, getQualityLabel, getUI } from '../game/i18n';
+import { formatKeyCode, formatPointerLockPrompt } from '../game/keybindings';
 import { getDurabilityInfo, getVitalIconState } from '../game/rules';
 import { AirBubbleIcon, ArmorIcon, DirectorSectorRadar, HeartIcon, HungerIcon } from './HudIcons';
 import { TreasureMapSheet } from './TreasureMapSheet';
@@ -10,6 +11,7 @@ interface HUDProps {
   telemetry: EngineTelemetry;
   icons: Record<string, string>;
   language: Language;
+  keyBindings?: KeyBindings;
   hudHidden: boolean;
   showF3: boolean;
   showF6: boolean;
@@ -29,6 +31,7 @@ export const HUD: React.FC<HUDProps> = ({
   telemetry,
   icons,
   language,
+  keyBindings = DEFAULT_KEY_BINDINGS,
   hudHidden,
   showF3,
   showF6,
@@ -40,6 +43,12 @@ export const HUD: React.FC<HUDProps> = ({
   const ui = getUI(language);
   const [hoverSlot, setHoverSlot] = useState<number | null>(null);
   const [tooltipSlot, setTooltipSlot] = useState<number | null>(null);
+
+  const perspectiveKey = formatKeyCode(keyBindings.togglePerspective, language);
+  const inventoryKey = formatKeyCode(keyBindings.inventory, language);
+  const debugKey = formatKeyCode(keyBindings.toggleDebug, language);
+  const aiDebugKey = formatKeyCode(keyBindings.toggleAiDebug, language);
+  const pointerLockHint = formatPointerLockPrompt(keyBindings, language);
 
   useEffect(() => {
     if (hoverSlot === null) {
@@ -157,7 +166,7 @@ export const HUD: React.FC<HUDProps> = ({
       <div className="absolute top-3 right-3 flex items-center gap-2 pointer-events-auto">
         {cameraLabel && (
           <div className="glass-hud rounded-lg px-2.5 py-1.5 text-[11px] text-sky-200 border border-sky-400/30 font-mono-tabular">
-            F5 · {cameraLabel}
+            {perspectiveKey} · {cameraLabel}
           </div>
         )}
         <div className="glass-hud rounded-lg px-3 py-1.5 text-xs flex items-center gap-2.5 text-slate-200 font-mono-tabular">
@@ -179,7 +188,7 @@ export const HUD: React.FC<HUDProps> = ({
           aria-label={ui.inventoryTitle}
           className="glass-hud game-btn px-2.5 py-1.5 text-xs"
         >
-          {language === 'en' ? 'Inventory (E)' : 'Inventar (E)'}
+          {language === 'en' ? `Inventory (${inventoryKey})` : `Inventar (${inventoryKey})`}
         </button>
         <button
           type="button"
@@ -199,20 +208,18 @@ export const HUD: React.FC<HUDProps> = ({
             onClick={onRequestLock}
             className="glass-hud game-btn px-4 py-1.5 text-xs text-amber-200"
           >
-            {language === 'en'
-              ? 'Click into the world for mouse look (WASD · LMB Mine · RMB Place · F5 Camera)'
-              : 'Klicke in die Welt für Maus-Steuerung (WASD · LMB Abbau · RMB Platzieren · F5 Kamera)'}
+            {pointerLockHint}
           </button>
         </div>
       )}
 
-      {/* F3 Full Debug Overlay (Top-Left) */}
+      {/* Debug Overlay (Top-Left) */}
       {showF3 && (
         <aside
-          aria-label="F3 Debug-Anzeige"
+          aria-label={`${debugKey} Debug`}
           className="glass-hud absolute top-3 left-3 rounded-lg p-3 text-[11px] leading-relaxed font-mono-tabular text-slate-100 max-w-sm"
         >
-          <div className="text-amber-300 font-semibold mb-1">TerraLith Debug (F3)</div>
+          <div className="text-amber-300 font-semibold mb-1">TerraLith Debug ({debugKey})</div>
           <div>
             FPS: <span className="text-emerald-300">{telemetry.fps}</span> (1%-Low: {telemetry.low1Fps}) · Scale:{' '}
             {(telemetry.renderScale * 100).toFixed(0)}%
@@ -246,15 +253,15 @@ export const HUD: React.FC<HUDProps> = ({
         </aside>
       )}
 
-      {/* F6 Adaptive AI Inspector Overlay */}
+      {/* Adaptive AI Inspector Overlay */}
       {showF6 && (
         <aside
-          aria-label="F6 AI Inspector"
+          aria-label={`${aiDebugKey} AI Inspector`}
           className="glass-hud absolute top-16 right-3 rounded-lg p-3 text-[11px] font-mono-tabular text-slate-100 w-80"
         >
           <div className="flex items-center justify-between mb-2">
             <span className="text-amber-300 font-semibold">
-              {language === 'en' ? 'AI Inspector (F6)' : 'KI-Inspektor (F6)'}
+              {language === 'en' ? `AI Inspector (${aiDebugKey})` : `KI-Inspektor (${aiDebugKey})`}
             </span>
             <span className="text-sky-300">Aggression: {(ai.directorAggression * 100).toFixed(0)}%</span>
           </div>

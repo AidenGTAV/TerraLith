@@ -12,6 +12,7 @@ interface PlayerStorageGridProps {
   title?: string;
   onSlotMouseDown: (slotIndex: number, e: React.MouseEvent) => void;
   onHoverChange: (slot: InventorySlot | null, itemId: string | null) => void;
+  onSlotHoverIndex?: (slotIndex: number | null) => void;
 }
 
 /** Unified 3x9 Backpack + 1x9 Hotbar grid shared by Inventory, Chest, and Furnace modals. */
@@ -23,8 +24,14 @@ export const PlayerStorageGrid: React.FC<PlayerStorageGridProps> = ({
   title,
   onSlotMouseDown,
   onHoverChange,
+  onSlotHoverIndex,
 }) => {
   const ui = getUI(language);
+
+  const handleItemHover = (slotIndex: number, slot: InventorySlot | null, itemId: string | null) => {
+    onHoverChange(slot, itemId);
+    onSlotHoverIndex?.(slot !== null || itemId !== null ? slotIndex : null);
+  };
 
   return (
     <section className="voxel-card-inset rounded-xl p-2.5">
@@ -46,7 +53,7 @@ export const PlayerStorageGrid: React.FC<PlayerStorageGridProps> = ({
             language={language}
             label={`Bag ${i + 1}`}
             onMouseDown={(e) => onSlotMouseDown(i + 9, e)}
-            onHoverChange={onHoverChange}
+            onHoverChange={(s, id) => handleItemHover(i + 9, s, id)}
           />
         ))}
       </div>
@@ -70,7 +77,7 @@ export const PlayerStorageGrid: React.FC<PlayerStorageGridProps> = ({
             hotbarNum={i + 1}
             isActiveHotbar={i === activeHotbarIndex}
             onMouseDown={(e) => onSlotMouseDown(i, e)}
-            onHoverChange={onHoverChange}
+            onHoverChange={(s, id) => handleItemHover(i, s, id)}
           />
         ))}
       </div>

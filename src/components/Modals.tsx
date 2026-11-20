@@ -151,7 +151,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Quality Preset */}
           <div>
-            <div className="text-xs font-semibold text-slate-300 mb-1.5">{ui.graphicsPreset} (F4)</div>
+            <div className="text-xs font-semibold text-slate-300 mb-1.5">
+              {ui.graphicsPreset} ({formatKeyCode(settings.keyBindings.cycleQuality, lang)})
+            </div>
             <div className="grid grid-cols-4 gap-1.5">
               {QUALITY_ORDER.map((q: QualityPresetName) => (
                 <button

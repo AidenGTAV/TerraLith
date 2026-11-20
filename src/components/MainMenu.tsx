@@ -1,6 +1,7 @@
 import React from 'react';
-import type { Language } from '../game/constants';
+import { DEFAULT_KEY_BINDINGS, type KeyBindings, type Language } from '../game/constants';
 import { getUI } from '../game/i18n';
+import { formatMainMenuControlsHint } from '../game/keybindings';
 import { formatSaveTimestamp, type WorldRecord } from '../game/storage';
 import { TerraLithEmblem } from './HudIcons';
 
@@ -8,6 +9,7 @@ interface MainMenuProps {
   worlds: WorldRecord[];
   exportingHtml?: boolean;
   language: Language;
+  keyBindings?: KeyBindings;
   onChangeLanguage: (lang: Language) => void;
   onContinueLatest: () => void;
   onOpenWorlds: () => void;
@@ -21,6 +23,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   worlds,
   exportingHtml = false,
   language,
+  keyBindings = DEFAULT_KEY_BINDINGS,
   onChangeLanguage,
   onContinueLatest,
   onOpenWorlds,
@@ -31,6 +34,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 }) => {
   const ui = getUI(language);
   const latestWorld = worlds[0] ?? null;
+  const controlsHint = formatMainMenuControlsHint(keyBindings, language);
 
   return (
     <main className="fixed inset-0 z-30 flex items-center justify-center p-6 pointer-events-auto bg-gradient-to-b from-slate-950/35 via-slate-950/20 to-slate-950/75">
@@ -143,7 +147,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           </button>
         </div>
 
-        <p className="text-[11px] text-slate-400 text-center mt-5">{ui.controlsShort}</p>
+        <p className="text-[11px] text-slate-400 text-center mt-5">{controlsHint}</p>
       </section>
     </main>
   );

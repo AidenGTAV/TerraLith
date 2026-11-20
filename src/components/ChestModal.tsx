@@ -1,10 +1,19 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ITEMS, MAX_STACK, type GameMode, type Language } from '../game/constants';
+import {
+  DEFAULT_KEY_BINDINGS,
+  ITEMS,
+  type GameMode,
+  type KeyBindings,
+  type Language,
+} from '../game/constants';
 import { getUI } from '../game/i18n';
+import { formatKeyCode, matchesAction, matchesInventoryCloseKey } from '../game/keybindings';
 import {
   addItemToInventory,
   cloneSlots,
+  extractDropFromSlot,
   handleSlotInteraction,
+  quickTransferChestSlot,
   type InventorySlot,
   type SlotArray,
 } from '../game/rules';
@@ -21,12 +30,18 @@ interface ChestModalProps {
   mode: GameMode;
   language: Language;
   activeHotbarIndex?: number;
-  inventoryKeyCode?: string;
+  keyBindings?: KeyBindings;
   onUpdateChest: (next: SlotArray) => void;
   onUpdatePlayerSlots: (next: SlotArray) => void;
+  onDropItem?: (slot: InventorySlot) => void;
   onPlayLootSound?: () => void;
   onClose: () => void;
 }
+
+type ChestHoveredTarget =
+  | { kind: 'chest'; index: number }
+  | { kind: 'player'; index: number }
+  | null;
 
 export const ChestModal: React.FC<ChestModalProps> = ({
   chestSlots,
@@ -35,31 +50,47 @@ export const ChestModal: React.FC<ChestModalProps> = ({
   mode,
   language,
   activeHotbarIndex = 0,
-  inventoryKeyCode = 'KeyE',
+  keyBindings = DEFAULT_KEY_BINDINGS,
   onUpdateChest,
   onUpdatePlayerSlots,
+  onDropItem,
   onPlayLootSound,
   onClose,
 }) => {
   const ui = getUI(language);
+  const invKeyLabel = formatKeyCode(keyBindings.inventory, language);
   const [cursor, setCursor] = useState<InventorySlot | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoverSlot, setHoverSlot] = useState<InventorySlot | null>(null);
   const [hoverItemId, setHoverItemId] = useState<string | null>(null);
+  const [hoveredTarget, setHoveredTarget] = useState<ChestHoveredTarget>(null);
   const [tooltipItemId, setTooltipItemId] = useState<string | null>(null);
 
+  const normalizedChest = useMemo<SlotArray>(
+    () => Array.from({ length: 27 }, (_, i) => chestSlots[i] ?? null),
+    [chestSlots]
+  );
+
+  const liveHoveredSlot: InventorySlot | null =
+    hoveredTarget?.kind === 'chest'
+      ? normalizedChest[hoveredTarget.index] ?? null
+      : hoveredTarget?.kind === 'player'
+      ? playerSlots[hoveredTarget.index] ?? null
+      : hoverSlot;
+  const effectiveHoverItemId = hoveredTarget ? liveHoveredSlot?.itemId ?? null : hoverItemId;
+
   useEffect(() => {
-    if (!hoverItemId) {
+    if (!effectiveHoverItemId) {
       setTooltipItemId(null);
       return;
     }
-    const t = window.setTimeout(() => setTooltipItemId(hoverItemId), 280);
+    const t = window.setTimeout(() => setTooltipItemId(effectiveHoverItemId), 280);
     return () => window.clearTimeout(t);
-  }, [hoverItemId]);
+  }, [effectiveHoverItemId]);
 
-  const inspectedSlot = hoverSlot ?? cursor;
+  const inspectedSlot = liveHoveredSlot ?? cursor;
   const inspectedItem = inspectedSlot ? ITEMS[inspectedSlot.itemId] : null;
-  const isEmpty = useMemo(() => chestSlots.every((s) => s === null), [chestSlots]);
+  const isEmpty = useMemo(() => normalizedChest.every((s) => s === null), [normalizedChest]);
 
   const handleClose = () => {
     if (cursor) {
@@ -75,17 +106,66 @@ export const ChestModal: React.FC<ChestModalProps> = ({
     onClose();
   };
 
+  const handleDropActiveOrHovered = (dropWholeStack: boolean) => {
+    if (!onDropItem) return;
+    if (cursor) {
+      const { dropped, remaining } = extractDropFromSlot(cursor, dropWholeStack);
+      if (dropped) {
+        setCursor(remaining);
+        onDropItem(dropped);
+      }
+      return;
+    }
+    if (!hoveredTarget) return;
+    if (hoveredTarget.kind === 'chest') {
+      const src = normalizedChest[hoveredTarget.index];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        const nextChest = cloneSlots(normalizedChest);
+        nextChest[hoveredTarget.index] = remaining;
+        onUpdateChest(nextChest);
+        onDropItem(dropped);
+      }
+    } else if (hoveredTarget.kind === 'player') {
+      const src = playerSlots[hoveredTarget.index];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        const nextPlayer = cloneSlots(playerSlots);
+        nextPlayer[hoveredTarget.index] = remaining;
+        onUpdatePlayerSlots(nextPlayer);
+        onDropItem(dropped);
+      }
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape' || e.code === inventoryKeyCode) {
+      if (matchesInventoryCloseKey(e.code, keyBindings)) {
         e.preventDefault();
         e.stopPropagation();
         handleClose();
+        return;
+      }
+      if (matchesAction(e.code, 'dropItem', keyBindings)) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleDropActiveOrHovered(e.ctrlKey);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   });
+
+  const handleBackdropMouseDown = (e: React.MouseEvent) => {
+    if (e.target !== e.currentTarget || !cursor || !onDropItem) return;
+    e.preventDefault();
+    const dropWholeStack = e.button !== 2;
+    const { dropped, remaining } = extractDropFromSlot(cursor, dropWholeStack);
+    if (dropped) {
+      setCursor(remaining);
+      onDropItem(dropped);
+    }
+  };
 
   const handleSlotHover = (slot: InventorySlot | null, itemId: string | null) => {
     setHoverSlot(slot);
@@ -94,65 +174,29 @@ export const ChestModal: React.FC<ChestModalProps> = ({
 
   const handleChestMouseDown = (index: number, e: React.MouseEvent) => {
     e.preventDefault();
-    const target = chestSlots[index];
-    if (e.shiftKey && target) {
-      const added = addItemToInventory(
-        playerSlots,
-        target.itemId,
-        target.count,
-        target.durability,
-        target.treasureTarget
-      );
-      if (added.remaining < target.count) {
-        const nextChest = cloneSlots(chestSlots);
-        nextChest[index] =
-          added.remaining > 0 ? { ...target, count: added.remaining } : null;
-        onUpdateChest(nextChest);
-        onUpdatePlayerSlots(added.slots);
+    if (e.shiftKey && normalizedChest[index]) {
+      const res = quickTransferChestSlot(normalizedChest, playerSlots, 'chest', index);
+      if (res.moved) {
+        onUpdateChest(res.chestSlots);
+        onUpdatePlayerSlots(res.playerSlots);
         onPlayLootSound?.();
       }
       return;
     }
     const button = e.button === 2 ? 'right' : 'left';
-    const res = handleSlotInteraction(chestSlots, cursor, index, button, false);
+    const res = handleSlotInteraction(normalizedChest, cursor, index, button, false);
     onUpdateChest(res.slots);
     setCursor(res.cursor);
   };
 
   const handlePlayerMouseDown = (index: number, e: React.MouseEvent) => {
     e.preventDefault();
-    const target = playerSlots[index];
-    if (e.shiftKey && target) {
-      // Transfer from player inventory into chest slots
-      const nextChest = cloneSlots(chestSlots);
-      const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
-      let rem = target.count;
-      for (let i = 0; i < nextChest.length && rem > 0; i++) {
-        const cur = nextChest[i];
-        if (
-          cur &&
-          cur.itemId === target.itemId &&
-          cur.count < maxStack &&
-          !target.durability &&
-          !target.treasureTarget
-        ) {
-          const move = Math.min(rem, maxStack - cur.count);
-          nextChest[i] = { ...cur, count: cur.count + move };
-          rem -= move;
-        }
-      }
-      for (let i = 0; i < nextChest.length && rem > 0; i++) {
-        if (!nextChest[i]) {
-          const move = Math.min(rem, maxStack);
-          nextChest[i] = { ...target, count: move };
-          rem -= move;
-        }
-      }
-      if (rem < target.count) {
-        const nextPlayer = cloneSlots(playerSlots);
-        nextPlayer[index] = rem > 0 ? { ...target, count: rem } : null;
-        onUpdateChest(nextChest);
-        onUpdatePlayerSlots(nextPlayer);
+    if (e.shiftKey && playerSlots[index]) {
+      const res = quickTransferChestSlot(normalizedChest, playerSlots, 'player', index);
+      if (res.moved) {
+        onUpdateChest(res.chestSlots);
+        onUpdatePlayerSlots(res.playerSlots);
+        onPlayLootSound?.();
       }
       return;
     }
@@ -165,7 +209,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
 
   const handleTakeAll = () => {
     let nextPlayer = cloneSlots(playerSlots);
-    const nextChest = cloneSlots(chestSlots);
+    const nextChest = cloneSlots(normalizedChest);
     let movedAny = false;
     for (let i = 0; i < nextChest.length; i++) {
       const s = nextChest[i];
@@ -193,6 +237,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#05070b]/78 p-3 sm:p-4"
+      onMouseDown={handleBackdropMouseDown}
       onMouseMove={(e) => setMousePos({ x: e.clientX, y: e.clientY })}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -203,7 +248,9 @@ export const ChestModal: React.FC<ChestModalProps> = ({
             <h2 className="font-display text-xl sm:text-2xl font-bold tracking-wide text-amber-100">
               {ui.chestTitle}
             </h2>
-            <p className="text-[11px] text-slate-400 mt-0.5">{ui.chestSubtitle}</p>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              {isEmpty ? ui.chestEmpty : ui.chestSubtitle}
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -217,30 +264,29 @@ export const ChestModal: React.FC<ChestModalProps> = ({
               {ui.chestTakeAll}
             </button>
             <button type="button" onClick={handleClose} className="game-btn px-3 py-1.5 text-xs">
-              {ui.close} (E)
+              {ui.close} ({invKeyLabel})
             </button>
           </div>
         </div>
 
-        {/* 3x9 Chest Inventory */}
+        {/* 3x9 Chest Inventory (always interactive so items can be placed even when empty) */}
         <div className="rounded-xl bg-gradient-to-b from-amber-950/25 to-[#070a0f]/90 border border-amber-400/25 p-3 mb-3">
-          {isEmpty ? (
-            <div className="py-10 text-center text-xs text-slate-400">{ui.chestEmpty}</div>
-          ) : (
-            <div className="grid grid-cols-9 gap-1.5 w-fit mx-auto">
-              {chestSlots.slice(0, 27).map((slot, i) => (
-                <ItemSlot
-                  key={`c-slot-${i}`}
-                  slot={slot}
-                  icons={icons}
-                  language={language}
-                  label={`${ui.chestTitle} ${i + 1}`}
-                  onMouseDown={(e) => handleChestMouseDown(i, e)}
-                  onHoverChange={handleSlotHover}
-                />
-              ))}
-            </div>
-          )}
+          <div className="grid grid-cols-9 gap-1.5 w-fit mx-auto">
+            {normalizedChest.map((slot, i) => (
+              <ItemSlot
+                key={`c-slot-${i}`}
+                slot={slot}
+                icons={icons}
+                language={language}
+                label={`${ui.chestTitle} ${i + 1}`}
+                onMouseDown={(e) => handleChestMouseDown(i, e)}
+                onHoverChange={(s, id) => {
+                  handleSlotHover(s, id);
+                  setHoveredTarget(s !== null || id !== null ? { kind: 'chest', index: i } : null);
+                }}
+              />
+            ))}
+          </div>
         </div>
 
         {/* Unified Player Bag + Hotbar */}
@@ -252,6 +298,9 @@ export const ChestModal: React.FC<ChestModalProps> = ({
           title={`${ui.backpackTitle} (${mode === 'creative' ? ui.modeCreativeShort : ui.modeSurvivalShort})`}
           onSlotMouseDown={handlePlayerMouseDown}
           onHoverChange={handleSlotHover}
+          onSlotHoverIndex={(idx) =>
+            setHoveredTarget(idx !== null ? { kind: 'player', index: idx } : null)
+          }
         />
 
         <ControlsHintBar
@@ -259,15 +308,16 @@ export const ChestModal: React.FC<ChestModalProps> = ({
           inspectedSlot={inspectedSlot}
           icons={icons}
           language={language}
+          keyBindings={keyBindings}
           idleText={ui.clickToTake}
         />
 
         <ItemTooltip
-          itemId={tooltipItemId}
-          slot={hoverSlot}
+          itemId={effectiveHoverItemId ? tooltipItemId : null}
+          slot={liveHoveredSlot}
           mousePos={mousePos}
           language={language}
-          visible={!cursor && Boolean(tooltipItemId)}
+          visible={!cursor && Boolean(effectiveHoverItemId && tooltipItemId)}
         />
       </div>
 

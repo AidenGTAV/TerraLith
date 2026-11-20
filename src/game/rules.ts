@@ -116,6 +116,29 @@ export function damageToolInSlot(
   return { slots: next, broken: false, brokenItemId: null };
 }
 
+export function canStackSlots(a: InventorySlot, b: InventorySlot): boolean {
+  if (a.itemId !== b.itemId) return false;
+  if (a.durability !== undefined || b.durability !== undefined) return false;
+  if (a.treasureTarget || b.treasureTarget) return false;
+  const maxStack = ITEMS[a.itemId]?.maxStack ?? MAX_STACK;
+  return maxStack > 1;
+}
+
+export function extractDropFromSlot(
+  slot: InventorySlot | null,
+  dropWholeStack: boolean
+): { dropped: InventorySlot | null; remaining: InventorySlot | null } {
+  if (!slot || slot.count <= 0) {
+    return { dropped: null, remaining: null };
+  }
+  const dropCount = dropWholeStack ? slot.count : 1;
+  const remCount = slot.count - dropCount;
+  const dropped = createSlotItem(slot.itemId, dropCount, slot.durability, slot.treasureTarget);
+  const remaining =
+    remCount > 0 ? createSlotItem(slot.itemId, remCount, slot.durability, slot.treasureTarget) : null;
+  return { dropped, remaining };
+}
+
 export function addItemToInventory(
   slots: SlotArray,
   itemId: string,
@@ -127,12 +150,13 @@ export function addItemToInventory(
   if (!def || amount <= 0) return { slots, remaining: amount };
   const next = cloneSlots(slots);
   const maxStack = def.maxStack || MAX_STACK;
+  const probe = createSlotItem(itemId, 1, durability, treasureTarget);
   let rem = amount;
 
   // 1. Fill existing stacks
   for (let i = 0; i < next.length && rem > 0; i++) {
     const slot = next[i];
-    if (slot && slot.itemId === itemId && slot.count < maxStack) {
+    if (slot && canStackSlots(slot, probe) && slot.count < maxStack) {
       const add = Math.min(rem, maxStack - slot.count);
       slot.count += add;
       rem -= add;
@@ -217,7 +241,7 @@ export function handleSlotInteraction(
 
     for (let i = start; i < end && rem > 0; i++) {
       const dst = next[i];
-      if (dst && dst.itemId === target.itemId && dst.count < maxStack) {
+      if (dst && canStackSlots(dst, target) && dst.count < maxStack) {
         const add = Math.min(rem, maxStack - dst.count);
         dst.count += add;
         rem -= add;
@@ -246,7 +270,7 @@ export function handleSlotInteraction(
       return { slots: next, cursor: null };
     }
     if (cursor && target) {
-      if (cursor.itemId === target.itemId) {
+      if (canStackSlots(cursor, target)) {
         const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
         const space = maxStack - target.count;
         if (space > 0) {
@@ -279,7 +303,7 @@ export function handleSlotInteraction(
       const rem = cursor.count - 1;
       return { slots: next, cursor: rem > 0 ? { ...cursor, count: rem } : null };
     }
-    if (cursor && target && cursor.itemId === target.itemId) {
+    if (cursor && target && canStackSlots(cursor, target)) {
       const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
       if (target.count < maxStack) {
         target.count += 1;
@@ -290,6 +314,202 @@ export function handleSlotInteraction(
   }
 
   return { slots: next, cursor };
+}
+
+/** Shift-click quick transfer from a single 2x2 or 3x3 crafting grid slot directly into player inventory. */
+export function quickTransferCraftGridSlot(
+  craftGrid: SlotArray,
+  playerSlots: SlotArray,
+  gridIndex: number
+): { craftGrid: SlotArray; playerSlots: SlotArray; moved: boolean } {
+  const target = craftGrid[gridIndex];
+  if (!target || target.count <= 0) {
+    return { craftGrid, playerSlots, moved: false };
+  }
+  const added = addItemToInventory(
+    playerSlots,
+    target.itemId,
+    target.count,
+    target.durability,
+    target.treasureTarget
+  );
+  if (added.remaining >= target.count) {
+    return { craftGrid, playerSlots, moved: false };
+  }
+  const nextGrid = cloneSlots(craftGrid);
+  nextGrid[gridIndex] =
+    added.remaining > 0
+      ? createSlotItem(target.itemId, added.remaining, target.durability, target.treasureTarget)
+      : null;
+  return { craftGrid: nextGrid, playerSlots: added.slots, moved: true };
+}
+
+/** Shift-click quick transfer between Chest (27 slots) and Player inventory (36 slots: hotbar + backpack). */
+export function quickTransferChestSlot(
+  chestSlots: SlotArray,
+  playerSlots: SlotArray,
+  source: 'chest' | 'player',
+  index: number
+): { chestSlots: SlotArray; playerSlots: SlotArray; moved: boolean } {
+  const normalizedChest: SlotArray = Array.from({ length: 27 }, (_, i) => {
+    const s = chestSlots[i];
+    return s ? { ...s, ...(s.treasureTarget ? { treasureTarget: { ...s.treasureTarget } } : {}) } : null;
+  });
+
+  if (source === 'chest') {
+    const target = normalizedChest[index];
+    if (!target || target.count <= 0) {
+      return { chestSlots, playerSlots, moved: false };
+    }
+    const added = addItemToInventory(
+      playerSlots,
+      target.itemId,
+      target.count,
+      target.durability,
+      target.treasureTarget
+    );
+    if (added.remaining >= target.count) {
+      return { chestSlots, playerSlots, moved: false };
+    }
+    normalizedChest[index] =
+      added.remaining > 0
+        ? createSlotItem(target.itemId, added.remaining, target.durability, target.treasureTarget)
+        : null;
+    return { chestSlots: normalizedChest, playerSlots: added.slots, moved: true };
+  }
+
+  // source === 'player' -> transfer into chest
+  const target = playerSlots[index];
+  if (!target || target.count <= 0) {
+    return { chestSlots, playerSlots, moved: false };
+  }
+  const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
+  let rem = target.count;
+
+  for (let i = 0; i < normalizedChest.length && rem > 0; i++) {
+    const cur = normalizedChest[i];
+    if (cur && canStackSlots(cur, target) && cur.count < maxStack) {
+      const move = Math.min(rem, maxStack - cur.count);
+      normalizedChest[i] = { ...cur, count: cur.count + move };
+      rem -= move;
+    }
+  }
+  for (let i = 0; i < normalizedChest.length && rem > 0; i++) {
+    if (!normalizedChest[i]) {
+      const move = Math.min(rem, maxStack);
+      normalizedChest[i] = createSlotItem(target.itemId, move, target.durability, target.treasureTarget);
+      rem -= move;
+    }
+  }
+
+  if (rem >= target.count) {
+    return { chestSlots, playerSlots, moved: false };
+  }
+  const nextPlayer = cloneSlots(playerSlots);
+  nextPlayer[index] =
+    rem > 0 ? createSlotItem(target.itemId, rem, target.durability, target.treasureTarget) : null;
+  return { chestSlots: normalizedChest, playerSlots: nextPlayer, moved: true };
+}
+
+/**
+ * Shift-click quick transfer between Furnace (input, fuel, output) and Player inventory (hotbar + backpack).
+ * From player slots: tries smeltable -> input, then valid fuel -> fuel, then falls back to hotbar <-> backpack.
+ */
+export function quickTransferFurnaceSlot(
+  furnace: FurnaceState,
+  playerSlots: SlotArray,
+  source: 'player' | 'input' | 'fuel' | 'output',
+  index = 0
+): { furnace: FurnaceState; playerSlots: SlotArray; moved: boolean } {
+  if (source !== 'player') {
+    const current = furnace[source];
+    if (!current || current.count <= 0) {
+      return { furnace, playerSlots, moved: false };
+    }
+    const added = addItemToInventory(
+      playerSlots,
+      current.itemId,
+      current.count,
+      current.durability,
+      current.treasureTarget
+    );
+    if (added.remaining >= current.count) {
+      return { furnace, playerSlots, moved: false };
+    }
+    return {
+      furnace: {
+        ...furnace,
+        [source]:
+          added.remaining > 0
+            ? createSlotItem(current.itemId, added.remaining, current.durability, current.treasureTarget)
+            : null,
+      },
+      playerSlots: added.slots,
+      moved: true,
+    };
+  }
+
+  const target = playerSlots[index];
+  if (!target || target.count <= 0) {
+    return { furnace, playerSlots, moved: false };
+  }
+
+  const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
+
+  const tryMoveIntoChamber = (field: 'input' | 'fuel'): { furnace: FurnaceState; playerSlots: SlotArray; moved: boolean } | null => {
+    const cur = furnace[field];
+    if (!cur) {
+      const nextSlots = cloneSlots(playerSlots);
+      nextSlots[index] = null;
+      return {
+        furnace: {
+          ...furnace,
+          [field]: createSlotItem(target.itemId, target.count, target.durability, target.treasureTarget),
+        },
+        playerSlots: nextSlots,
+        moved: true,
+      };
+    }
+    if (canStackSlots(cur, target) && cur.count < maxStack) {
+      const move = Math.min(target.count, maxStack - cur.count);
+      const rem = target.count - move;
+      const nextSlots = cloneSlots(playerSlots);
+      nextSlots[index] =
+        rem > 0 ? createSlotItem(target.itemId, rem, target.durability, target.treasureTarget) : null;
+      return {
+        furnace: {
+          ...furnace,
+          [field]: { ...cur, count: cur.count + move },
+        },
+        playerSlots: nextSlots,
+        moved: true,
+      };
+    }
+    return null;
+  };
+
+  if (SMELTING_RECIPES[target.itemId]) {
+    const movedInput = tryMoveIntoChamber('input');
+    if (movedInput) return movedInput;
+  }
+
+  if (isValidFuel(target.itemId)) {
+    const movedFuel = tryMoveIntoChamber('fuel');
+    if (movedFuel) return movedFuel;
+  }
+
+  // Fallback: shift-click between hotbar and backpack inside the furnace modal
+  const fallback = handleSlotInteraction(playerSlots, null, index, 'left', true);
+  const changed = fallback.slots.some((s, i) => {
+    const prev = playerSlots[i];
+    if (s === null && prev === null) return false;
+    if (s === null || prev === null) return true;
+    return s.itemId !== prev.itemId || s.count !== prev.count;
+  });
+  if (!changed) {
+    return { furnace, playerSlots, moved: false };
+  }
+  return { furnace, playerSlots: fallback.slots, moved: true };
 }
 
 export function trimGridPattern(

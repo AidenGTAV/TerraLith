@@ -167,6 +167,7 @@ export interface UIStrings {
   hintTake: string;
   hintSplit: string;
   hintQuick: string;
+  hintDrop: string;
 
   // Furnace Modal
   furnaceTitle: string;
@@ -387,6 +388,7 @@ const DE_STRINGS: UIStrings = {
   hintTake: 'Nehmen / Legen',
   hintSplit: 'Halbieren / 1×',
   hintQuick: 'Schnell-Transfer',
+  hintDrop: 'Wegwerfen',
 
   furnaceTitle: 'Schmelz- & Bratofen',
   furnaceLit: 'Feuer brennt aktiv',
@@ -638,6 +640,7 @@ const EN_STRINGS: UIStrings = {
   hintTake: 'Take / Place',
   hintSplit: 'Split / Place 1',
   hintQuick: 'Quick Move',
+  hintDrop: 'Drop',
 
   furnaceTitle: 'Smelting Furnace',
   furnaceLit: 'Fire burning actively',

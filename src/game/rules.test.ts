@@ -28,6 +28,7 @@ import {
   CACTUS_INSET,
   canPlaceBlockAt,
   canSprintWithHunger,
+  canStackSlots,
   clampWeatherIntensity,
   computeAnimalWaterMotion,
   computeArmorDamageReductionPercent,
@@ -46,6 +47,7 @@ import {
   createFurnaceState,
   createInitialArmorSlots,
   createInitialInventory,
+  createSlotItem,
   damageEquippedArmor,
   damageToolInSlot,
   DEFAULT_WEATHER_INTENSITY,
@@ -54,6 +56,7 @@ import {
   EAT_DURATION_SEC,
   equipArmorFromSlot,
   executeQuickCraft,
+  extractDropFromSlot,
   findTouchingCactus,
   generateBuriedTreasureChestLoot,
   generateSunkenRuinChestLoot,
@@ -81,6 +84,9 @@ import {
   MAX_AIR,
   matchCraftingRecipe,
   pickWeatherIntensity,
+  quickTransferChestSlot,
+  quickTransferCraftGridSlot,
+  quickTransferFurnaceSlot,
   resolveSneakAxisMove,
   returnGridItemsToInventory,
   scaleWeatherParamsByIntensity,
@@ -128,9 +134,15 @@ import {
   type SaveGameData,
 } from './storage';
 import {
+  formatBoatHint,
   formatKeyCode,
+  formatMainMenuControlsHint,
+  formatMovementKeys,
+  formatPointerLockPrompt,
   isActionHeldInSet,
   matchesAction,
+  matchesInventoryCloseKey,
+  matchesInventoryToggleKey,
   normalizeKeyBindings,
   rebindAction,
 } from './keybindings';
@@ -2342,6 +2354,203 @@ test('treasure map cartographic projection bounds, clamping, and compass heading
   assert.equal(playerYawToMapRotationRad(0), 0); // Facing North (-Z) -> Up
   assert.ok(Math.abs(playerYawToMapRotationRad(-Math.PI / 2) - Math.PI / 2) < 1e-6); // Facing East (+X) -> Right
   assert.ok(Math.abs(playerYawToMapRotationRad(Math.PI / 2) + Math.PI / 2) < 1e-6); // Facing West (-X) -> Left
+});
+
+test('Shift+Click quick transfers work cleanly across hotbar, backpack, crafting grid, chest, and furnace', () => {
+  // 1. canStackSlots prevents merging tools or treasure maps while allowing normal stacks
+  assert.equal(canStackSlots(createSlotItem('wood', 10), createSlotItem('wood', 5)), true);
+  assert.equal(canStackSlots(createSlotItem('pickaxe', 1, 80), createSlotItem('pickaxe', 1, 80)), false);
+  assert.equal(
+    canStackSlots(
+      createSlotItem('treasure_map', 1, undefined, { x: 10, z: 20 }),
+      createSlotItem('treasure_map', 1, undefined, { x: 10, z: 20 })
+    ),
+    false
+  );
+
+  // 2. Crafting grid -> player inventory quick transfer (with partial stack merge)
+  let player = createInitialInventory();
+  player[0] = createSlotItem('planks', 60);
+  const grid = [createSlotItem('planks', 10), null, null, null];
+  const fromCraft = quickTransferCraftGridSlot(grid, player, 0);
+  assert.equal(fromCraft.moved, true);
+  assert.equal(fromCraft.craftGrid[0], null);
+  assert.equal(fromCraft.playerSlots[0]?.count, 64);
+  assert.equal(fromCraft.playerSlots[1]?.itemId, 'planks');
+  assert.equal(fromCraft.playerSlots[1]?.count, 6);
+
+  // 3. Chest <-> Player quick transfer (including empty chest normalization & metadata preservation)
+  let chest = new Array(27).fill(null);
+  let bag = createInitialInventory();
+  bag[0] = createSlotItem('wood', 40);
+  bag[9] = createSlotItem('pickaxe', 1, 42);
+  bag[10] = createSlotItem('treasure_map', 1, undefined, { x: 120, z: -45 });
+
+  // Hotbar -> Chest
+  const toChest1 = quickTransferChestSlot(chest, bag, 'player', 0);
+  assert.equal(toChest1.moved, true);
+  assert.equal(toChest1.playerSlots[0], null);
+  assert.equal(toChest1.chestSlots[0]?.itemId, 'wood');
+  assert.equal(toChest1.chestSlots[0]?.count, 40);
+
+  // Backpack durable tool & treasure map -> Chest
+  const toChest2 = quickTransferChestSlot(toChest1.chestSlots, toChest1.playerSlots, 'player', 9);
+  assert.equal(toChest2.moved, true);
+  assert.equal(toChest2.chestSlots[1]?.durability, 42);
+
+  const toChest3 = quickTransferChestSlot(toChest2.chestSlots, toChest2.playerSlots, 'player', 10);
+  assert.equal(toChest3.moved, true);
+  assert.deepEqual(toChest3.chestSlots[2]?.treasureTarget, { x: 120, z: -45 });
+
+  // Chest -> Player preserves durability & treasureTarget
+  const backMap = quickTransferChestSlot(toChest3.chestSlots, toChest3.playerSlots, 'chest', 2);
+  assert.equal(backMap.moved, true);
+  assert.equal(backMap.chestSlots[2], null);
+  assert.deepEqual(backMap.playerSlots[0]?.treasureTarget, { x: 120, z: -45 });
+
+  // Full chest leaves player stack untouched
+  const fullChest = Array.from({ length: 27 }, () => createSlotItem('stone', 64));
+  const blocked = quickTransferChestSlot(fullChest, bag, 'player', 0);
+  assert.equal(blocked.moved, false);
+  assert.equal(blocked.playerSlots[0]?.count, 40);
+
+  // 4. Furnace <-> Player quick transfer:
+  //    - smeltable ore -> input
+  //    - coal -> fuel
+  //    - wood -> input first, then fuel when input is already occupied
+  //    - non-smeltable/non-fuel -> falls back to hotbar <-> backpack
+  let furnace = createFurnaceState('N');
+  let fPlayer = createInitialInventory();
+  fPlayer[0] = createSlotItem('iron_ore', 8);
+  fPlayer[1] = createSlotItem('coal', 4);
+  fPlayer[2] = createSlotItem('wood', 12);
+  fPlayer[3] = createSlotItem('stone', 16);
+
+  // Iron ore -> furnace input
+  const f1 = quickTransferFurnaceSlot(furnace, fPlayer, 'player', 0);
+  assert.equal(f1.moved, true);
+  assert.equal(f1.furnace.input?.itemId, 'iron_ore');
+  assert.equal(f1.furnace.input?.count, 8);
+  assert.equal(f1.playerSlots[0], null);
+
+  // Wood while input holds iron_ore -> routes smartly to fuel!
+  const f2 = quickTransferFurnaceSlot(f1.furnace, f1.playerSlots, 'player', 2);
+  assert.equal(f2.moved, true);
+  assert.equal(f2.furnace.fuel?.itemId, 'wood');
+  assert.equal(f2.furnace.fuel?.count, 12);
+  assert.equal(f2.playerSlots[2], null);
+
+  // Non-smeltable stone -> falls back to hotbar (3) -> backpack (9)
+  const f3 = quickTransferFurnaceSlot(f2.furnace, f2.playerSlots, 'player', 3);
+  assert.equal(f3.moved, true);
+  assert.equal(f3.playerSlots[3], null);
+  assert.equal(f3.playerSlots[9]?.itemId, 'stone');
+  assert.equal(f3.playerSlots[9]?.count, 16);
+
+  // Empty furnace: wood goes to input first (to smelt into charcoal)
+  const fWoodEmpty = quickTransferFurnaceSlot(createFurnaceState('S'), fPlayer, 'player', 2);
+  assert.equal(fWoodEmpty.moved, true);
+  assert.equal(fWoodEmpty.furnace.input?.itemId, 'wood');
+  assert.equal(fWoodEmpty.furnace.fuel, null);
+
+  // Furnace output & input -> player inventory
+  const litFurnace = { ...f3.furnace, output: createSlotItem('iron_ingot', 5) };
+  const fOut = quickTransferFurnaceSlot(litFurnace, f3.playerSlots, 'output');
+  assert.equal(fOut.moved, true);
+  assert.equal(fOut.furnace.output, null);
+  assert.equal(fOut.playerSlots[0]?.itemId, 'iron_ingot');
+  assert.equal(fOut.playerSlots[0]?.count, 5);
+
+  const fIn = quickTransferFurnaceSlot(fOut.furnace, fOut.playerSlots, 'input');
+  assert.equal(fIn.moved, true);
+  assert.equal(fIn.furnace.input, null);
+  assert.equal(fIn.playerSlots.some((s) => s?.itemId === 'iron_ore' && s.count === 8), true);
+});
+
+test('extractDropFromSlot splits single items and whole stacks while preserving durability and treasureTarget', () => {
+  const stack = createSlotItem('wood', 5);
+  const dropOne = extractDropFromSlot(stack, false);
+  assert.equal(dropOne.dropped?.itemId, 'wood');
+  assert.equal(dropOne.dropped?.count, 1);
+  assert.equal(dropOne.remaining?.count, 4);
+
+  const dropAll = extractDropFromSlot(dropOne.remaining, true);
+  assert.equal(dropAll.dropped?.count, 4);
+  assert.equal(dropAll.remaining, null);
+
+  const damagedPick = createSlotItem('iron_pickaxe', 1, 77);
+  const dropPick = extractDropFromSlot(damagedPick, false);
+  assert.equal(dropPick.dropped?.durability, 77);
+  assert.equal(dropPick.remaining, null);
+
+  const map = createSlotItem('treasure_map', 1, undefined, { x: -32, z: 98 });
+  const dropMap = extractDropFromSlot(map, false);
+  assert.deepEqual(dropMap.dropped?.treasureTarget, { x: -32, z: 98 });
+  assert.equal(dropMap.remaining, null);
+
+  const empty = extractDropFromSlot(null, false);
+  assert.equal(empty.dropped, null);
+  assert.equal(empty.remaining, null);
+});
+
+test('dynamic HUD, MainMenu, and boat keybinding hints adapt automatically to custom bindings and languages', () => {
+  // Default DE & EN hints reflect actual DEFAULT_KEY_BINDINGS (including F1 for HUD and Q for Drop)
+  assert.equal(formatMovementKeys(DEFAULT_KEY_BINDINGS, 'de'), 'WASD');
+  assert.equal(
+    formatMainMenuControlsHint(DEFAULT_KEY_BINDINGS, 'de'),
+    'F5 = 3D-Kamera · E = Inventar · Q = Wegwerfen · F2 = Foto · F1 = HUD'
+  );
+  assert.equal(
+    formatMainMenuControlsHint(DEFAULT_KEY_BINDINGS, 'en'),
+    'F5 = 3D Camera · E = Inventory · Q = Drop · F2 = Photo · F1 = HUD'
+  );
+  assert.ok(formatPointerLockPrompt(DEFAULT_KEY_BINDINGS, 'de').includes('WASD'));
+  assert.ok(formatPointerLockPrompt(DEFAULT_KEY_BINDINGS, 'de').includes('Q Wegwerfen'));
+  assert.ok(formatPointerLockPrompt(DEFAULT_KEY_BINDINGS, 'de').includes('F5 Kamera'));
+  assert.equal(formatBoatHint(DEFAULT_KEY_BINDINGS, 'de'), 'Im Boot (W/S/A/D · Leertaste = Aussteigen)');
+  assert.equal(formatBoatHint(DEFAULT_KEY_BINDINGS, 'en'), 'In Boat (W/S/A/D · Space = Dismount)');
+
+  // Custom AZERTY + rebound inventory/drop/camera/hud/jump keys propagate everywhere
+  let custom = { ...DEFAULT_KEY_BINDINGS };
+  custom = rebindAction(custom, 'moveForward', 'KeyZ').bindings;
+  custom = rebindAction(custom, 'moveLeft', 'KeyQ').bindings; // swaps with dropItem!
+  custom = rebindAction(custom, 'dropItem', 'KeyG').bindings;
+  custom = rebindAction(custom, 'inventory', 'Tab').bindings;
+  custom = rebindAction(custom, 'togglePerspective', 'KeyV').bindings;
+  custom = rebindAction(custom, 'toggleHud', 'KeyH').bindings;
+  custom = rebindAction(custom, 'jump', 'KeyF').bindings;
+
+  assert.equal(formatMovementKeys(custom, 'de'), 'ZQSD');
+  assert.equal(
+    formatMainMenuControlsHint(custom, 'de'),
+    'V = 3D-Kamera · Tab = Inventar · G = Wegwerfen · F2 = Foto · H = HUD'
+  );
+  assert.equal(
+    formatPointerLockPrompt(custom, 'en'),
+    'Click into the world for mouse look (ZQSD · LMB Mine · RMB Place · G Drop · V Camera)'
+  );
+  assert.equal(formatBoatHint(custom, 'de'), 'Im Boot (Z/S/Q/D · F = Aussteigen)');
+
+  // Multi-character movement keys join cleanly with slashes
+  const arrowMove = {
+    ...DEFAULT_KEY_BINDINGS,
+    moveForward: 'Numpad8',
+    moveLeft: 'Numpad4',
+    moveBackward: 'Numpad2',
+    moveRight: 'Numpad6',
+  };
+  assert.equal(formatMovementKeys(arrowMove, 'en'), 'Num 8/Num 4/Num 2/Num 6');
+
+  // matchesInventoryToggleKey / CloseKey respect KeyI fallback ONLY when unbound elsewhere
+  assert.equal(matchesInventoryToggleKey('KeyE', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(matchesInventoryToggleKey('KeyI', DEFAULT_KEY_BINDINGS), true);
+  assert.equal(matchesInventoryCloseKey('Escape', custom), true);
+  assert.equal(matchesInventoryCloseKey('Tab', custom), true);
+  assert.equal(matchesInventoryCloseKey('KeyI', custom), false);
+
+  const dropOnI = rebindAction(DEFAULT_KEY_BINDINGS, 'dropItem', 'KeyI').bindings;
+  assert.equal(matchesInventoryToggleKey('KeyI', dropOnI), false);
+  assert.equal(matchesInventoryCloseKey('KeyI', dropOnI), false);
 });
 
 

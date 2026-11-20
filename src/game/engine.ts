@@ -30,7 +30,7 @@ import {
   type QualityPresetName,
   type WeatherId,
 } from './constants';
-import { isActionHeldInSet, matchesAction, normalizeKeyBindings } from './keybindings';
+import { formatBoatHint, isActionHeldInSet, matchesAction, normalizeKeyBindings } from './keybindings';
 import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, clamp } from './noise';
 import {
   BOW_MIN_CHARGE,
@@ -60,6 +60,7 @@ import {
   damageEquippedArmor,
   damageToolInSlot,
   doesPlayerAabbOverlapBlock,
+  extractDropFromSlot,
   findTouchingCactus,
   generateBuriedTreasureChestLoot,
   generateSunkenRuinChestLoot,
@@ -83,6 +84,7 @@ import {
   type BoatPhysicsState,
   type FurnaceFacing,
   type FurnaceState,
+  type InventorySlot,
   type SlotArray,
   type TreasureTarget,
 } from './rules';
@@ -1605,27 +1607,17 @@ export class TerraLithEngine {
   }
 
   /**
-   * Drops 1 item (or the entire stack when `dropWholeStack` is true) from the active hotbar slot
-   * in front of the player along their camera look direction.
+   * Throws an arbitrary item stack (e.g. from hotbar, inventory modal, chest, or furnace)
+   * into the 3D world in front of the player along their camera look direction.
    */
-  public dropHeldItem(dropWholeStack = false): boolean {
+  public dropItemStack(slot: InventorySlot | null): boolean {
     if (this.playState !== 'playing') return false;
-    const slot = this.slots[this.hotbarIndex];
     if (!slot || slot.count <= 0) return false;
 
-    const dropCount = dropWholeStack ? slot.count : 1;
     const itemId = slot.itemId;
+    const dropCount = slot.count;
     const durability = slot.durability;
     const treasureTarget = slot.treasureTarget;
-
-    const nextSlots = cloneSlots(this.slots);
-    const active = nextSlots[this.hotbarIndex];
-    if (!active) return false;
-    active.count -= dropCount;
-    if (active.count <= 0) {
-      nextSlots[this.hotbarIndex] = null;
-    }
-    this.slots = nextSlots;
 
     // Throw forward from chest/eye height in camera look direction with pickup cooldown
     const cosP = Math.cos(this.pitch);
@@ -1646,7 +1638,7 @@ export class TerraLithEngine {
 
     const dropMesh = createItemModel(itemId, this.atlas);
     if (treasureTarget) {
-      this.droppedTreasureTargets.set(dropMesh, treasureTarget);
+      this.droppedTreasureTargets.set(dropMesh, { ...treasureTarget });
     }
     this.aiManager.spawnDroppedItem(itemId, dropCount, spawnPos, dropMesh, Boolean(ITEMS[itemId]?.rareGlow), {
       vel: throwVel,
@@ -1655,9 +1647,27 @@ export class TerraLithEngine {
     });
 
     this.swingTimer = Math.max(this.swingTimer, 0.22);
+    this.audio.playUIClick(0.88);
+    return true;
+  }
+
+  /**
+   * Drops 1 item (or the entire stack when `dropWholeStack` is true) from the active hotbar slot
+   * in front of the player along their camera look direction.
+   */
+  public dropHeldItem(dropWholeStack = false): boolean {
+    if (this.playState !== 'playing') return false;
+    const slot = this.slots[this.hotbarIndex];
+    const { dropped, remaining } = extractDropFromSlot(slot, dropWholeStack);
+    if (!dropped) return false;
+
+    const nextSlots = cloneSlots(this.slots);
+    nextSlots[this.hotbarIndex] = remaining;
+    this.slots = nextSlots;
+
+    this.dropItemStack(dropped);
     this.resetEatingState();
     this.resetBowState();
-    this.audio.playUIClick(0.88);
     this.syncHeldItemModel();
     this.emitInventorySignal();
     return true;
@@ -3918,7 +3928,7 @@ export class TerraLithEngine {
 
     if (this.ridingBoatId !== null) {
       this.highlightMesh.visible = false;
-      this.targetInteractionHint = ui.inBoat;
+      this.targetInteractionHint = formatBoatHint(this.settings.keyBindings, this.settings.language);
     } else if (boatHit) {
       this.highlightMesh.visible = false;
       this.targetInteractionHint = ui.hintBoatBoard;

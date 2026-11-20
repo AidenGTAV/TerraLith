@@ -1,6 +1,13 @@
 import React from 'react';
-import { FUEL_BURN_TIMES, type ItemDef, type Language } from '../../game/constants';
+import {
+  DEFAULT_KEY_BINDINGS,
+  FUEL_BURN_TIMES,
+  type ItemDef,
+  type KeyBindings,
+  type Language,
+} from '../../game/constants';
 import { getCategoryLabel, getItemDescription, getItemName, getUI } from '../../game/i18n';
+import { formatKeyCode } from '../../game/keybindings';
 import type { InventorySlot } from '../../game/rules';
 
 interface ControlsHintBarProps {
@@ -8,6 +15,7 @@ interface ControlsHintBarProps {
   inspectedSlot: InventorySlot | null;
   icons: Record<string, string>;
   language: Language;
+  keyBindings?: KeyBindings;
   idleText?: string;
 }
 
@@ -17,9 +25,12 @@ export const ControlsHintBar: React.FC<ControlsHintBarProps> = ({
   inspectedSlot,
   icons,
   language,
+  keyBindings = DEFAULT_KEY_BINDINGS,
   idleText,
 }) => {
   const ui = getUI(language);
+  const invKey = formatKeyCode(keyBindings.inventory, language);
+  const dropKey = formatKeyCode(keyBindings.dropItem, language);
   const matchingSlot =
     inspectedSlot && inspectedItem && inspectedSlot.itemId === inspectedItem.id ? inspectedSlot : null;
 
@@ -75,7 +86,11 @@ export const ControlsHintBar: React.FC<ControlsHintBarProps> = ({
           <span>{ui.hintQuick}</span>
         </span>
         <span className="inline-flex items-center gap-1">
-          <span className="voxel-keycap">E</span>
+          <span className="voxel-keycap">{dropKey}</span>
+          <span>{ui.hintDrop}</span>
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="voxel-keycap">{invKey}</span>
           <span>{ui.close}</span>
         </span>
       </div>

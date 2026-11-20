@@ -1,18 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  DEFAULT_KEY_BINDINGS,
   ITEMS,
   MAX_STACK,
   SMELTING_RECIPES,
   type GameMode,
+  type KeyBindings,
   type Language,
 } from '../game/constants';
 import { getItemName, getUI } from '../game/i18n';
+import { formatKeyCode, matchesAction, matchesInventoryCloseKey } from '../game/keybindings';
 import {
   addItemToInventory,
   cloneSlots,
-  createSlotItem,
+  extractDropFromSlot,
   handleSlotInteraction,
-  isValidFuel,
+  quickTransferFurnaceSlot,
   type FurnaceState,
   type InventorySlot,
   type SlotArray,
@@ -30,12 +33,20 @@ interface FurnaceModalProps {
   mode: GameMode;
   language: Language;
   activeHotbarIndex?: number;
-  inventoryKeyCode?: string;
+  keyBindings?: KeyBindings;
   onUpdateSlots: (next: SlotArray) => void;
   onUpdateFurnace: (next: FurnaceState) => void;
+  onDropItem?: (slot: InventorySlot) => void;
   onPlayCraftSound?: () => void;
   onClose: () => void;
 }
+
+type FurnaceHoveredTarget =
+  | { kind: 'player'; index: number }
+  | { kind: 'input' }
+  | { kind: 'fuel' }
+  | { kind: 'output' }
+  | null;
 
 export const FurnaceModal: React.FC<FurnaceModalProps> = ({
   slots,
@@ -44,32 +55,48 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
   mode,
   language,
   activeHotbarIndex = 0,
-  inventoryKeyCode = 'KeyE',
+  keyBindings = DEFAULT_KEY_BINDINGS,
   onUpdateSlots,
   onUpdateFurnace,
+  onDropItem,
   onPlayCraftSound,
   onClose,
 }) => {
   const ui = getUI(language);
+  const invKeyLabel = formatKeyCode(keyBindings.inventory, language);
   const [cursor, setCursor] = useState<InventorySlot | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoverItemId, setHoverItemId] = useState<string | null>(null);
   const [hoverSlot, setHoverSlot] = useState<InventorySlot | null>(null);
+  const [hoveredTarget, setHoveredTarget] = useState<FurnaceHoveredTarget>(null);
   const [tooltipItemId, setTooltipItemId] = useState<string | null>(null);
 
+  const liveHoveredSlot: InventorySlot | null =
+    hoveredTarget?.kind === 'player'
+      ? slots[hoveredTarget.index] ?? null
+      : hoveredTarget?.kind === 'input'
+      ? furnace.input
+      : hoveredTarget?.kind === 'fuel'
+      ? furnace.fuel
+      : hoveredTarget?.kind === 'output'
+      ? furnace.output
+      : hoverSlot;
+  const effectiveHoverItemId = hoveredTarget ? liveHoveredSlot?.itemId ?? null : hoverItemId;
+
   useEffect(() => {
-    if (!hoverItemId) {
+    if (!effectiveHoverItemId) {
       setTooltipItemId(null);
       return;
     }
-    const t = window.setTimeout(() => setTooltipItemId(hoverItemId), 280);
+    const t = window.setTimeout(() => setTooltipItemId(effectiveHoverItemId), 280);
     return () => window.clearTimeout(t);
-  }, [hoverItemId]);
+  }, [effectiveHoverItemId]);
 
   const usedSlots = useMemo(() => slots.filter((s) => s !== null).length, [slots]);
   const inspectedItem =
-    (hoverItemId ? ITEMS[hoverItemId] : null) ?? (cursor ? ITEMS[cursor.itemId] : null);
-  const inspectedSlot = hoverSlot ?? cursor;
+    (effectiveHoverItemId ? ITEMS[effectiveHoverItemId] : null) ??
+    (cursor ? ITEMS[cursor.itemId] : null);
+  const inspectedSlot = liveHoveredSlot ?? cursor;
 
   const handleClose = () => {
     if (cursor) {
@@ -85,17 +112,65 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
     onClose();
   };
 
+  const handleDropActiveOrHovered = (dropWholeStack: boolean) => {
+    if (!onDropItem) return;
+    if (cursor) {
+      const { dropped, remaining } = extractDropFromSlot(cursor, dropWholeStack);
+      if (dropped) {
+        setCursor(remaining);
+        onDropItem(dropped);
+      }
+      return;
+    }
+    if (!hoveredTarget) return;
+    if (hoveredTarget.kind === 'player') {
+      const src = slots[hoveredTarget.index];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        const nextSlots = cloneSlots(slots);
+        nextSlots[hoveredTarget.index] = remaining;
+        onUpdateSlots(nextSlots);
+        onDropItem(dropped);
+      }
+    } else {
+      const field = hoveredTarget.kind;
+      const src = furnace[field];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        onUpdateFurnace({ ...furnace, [field]: remaining });
+        onDropItem(dropped);
+      }
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape' || e.code === inventoryKeyCode) {
+      if (matchesInventoryCloseKey(e.code, keyBindings)) {
         e.preventDefault();
         e.stopPropagation();
         handleClose();
+        return;
+      }
+      if (matchesAction(e.code, 'dropItem', keyBindings)) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleDropActiveOrHovered(e.ctrlKey);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   });
+
+  const handleBackdropMouseDown = (e: React.MouseEvent) => {
+    if (e.target !== e.currentTarget || !cursor || !onDropItem) return;
+    e.preventDefault();
+    const dropWholeStack = e.button !== 2;
+    const { dropped, remaining } = extractDropFromSlot(cursor, dropWholeStack);
+    if (dropped) {
+      setCursor(remaining);
+      onDropItem(dropped);
+    }
+  };
 
   const handleSlotHover = (slot: InventorySlot | null, itemId: string | null) => {
     setHoverSlot(slot);
@@ -105,78 +180,37 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
   const handleInventoryMouseDown = (index: number, e: React.MouseEvent) => {
     e.preventDefault();
     const button = e.button === 2 ? 'right' : 'left';
-    const target = slots[index];
-
-    if (e.shiftKey && target) {
-      if (SMELTING_RECIPES[target.itemId]) {
-        const curIn = furnace.input;
-        const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
-        if (!curIn) {
-          const nextSlots = cloneSlots(slots);
-          nextSlots[index] = null;
-          onUpdateSlots(nextSlots);
-          onUpdateFurnace({ ...furnace, input: { ...target } });
-          return;
+    if (e.shiftKey && slots[index]) {
+      const res = quickTransferFurnaceSlot(furnace, slots, 'player', index);
+      if (res.moved) {
+        onUpdateSlots(res.playerSlots);
+        if (res.furnace !== furnace) {
+          onUpdateFurnace(res.furnace);
         }
-        if (curIn.itemId === target.itemId && curIn.count < maxStack) {
-          const move = Math.min(target.count, maxStack - curIn.count);
-          const nextSlots = cloneSlots(slots);
-          const rem = target.count - move;
-          nextSlots[index] = rem > 0 ? { ...target, count: rem } : null;
-          onUpdateSlots(nextSlots);
-          onUpdateFurnace({ ...furnace, input: { ...curIn, count: curIn.count + move } });
-          return;
-        }
+        onPlayCraftSound?.();
       }
-      if (isValidFuel(target.itemId)) {
-        const curFuel = furnace.fuel;
-        const maxStack = ITEMS[target.itemId]?.maxStack ?? MAX_STACK;
-        if (!curFuel) {
-          const nextSlots = cloneSlots(slots);
-          nextSlots[index] = null;
-          onUpdateSlots(nextSlots);
-          onUpdateFurnace({ ...furnace, fuel: { ...target } });
-          return;
-        }
-        if (curFuel.itemId === target.itemId && curFuel.count < maxStack) {
-          const move = Math.min(target.count, maxStack - curFuel.count);
-          const nextSlots = cloneSlots(slots);
-          const rem = target.count - move;
-          nextSlots[index] = rem > 0 ? { ...target, count: rem } : null;
-          onUpdateSlots(nextSlots);
-          onUpdateFurnace({ ...furnace, fuel: { ...curFuel, count: curFuel.count + move } });
-          return;
-        }
-      }
+      return;
     }
 
-    const res = handleSlotInteraction(slots, cursor, index, button, e.shiftKey);
+    const res = handleSlotInteraction(slots, cursor, index, button, false);
     onUpdateSlots(res.slots);
     setCursor(res.cursor);
   };
 
   const handleFurnaceChamberMouseDown = (field: 'input' | 'fuel', e: React.MouseEvent) => {
     e.preventDefault();
-    const current = furnace[field];
-    if (e.shiftKey && current) {
-      const added = addItemToInventory(
-        slots,
-        current.itemId,
-        current.count,
-        current.durability,
-        current.treasureTarget
-      );
-      onUpdateSlots(added.slots);
-      onUpdateFurnace({
-        ...furnace,
-        [field]:
-          added.remaining > 0 ? createSlotItem(current.itemId, added.remaining, current.durability) : null,
-      });
+    if (e.shiftKey && furnace[field]) {
+      const res = quickTransferFurnaceSlot(furnace, slots, field);
+      if (res.moved) {
+        onUpdateSlots(res.playerSlots);
+        onUpdateFurnace(res.furnace);
+        onPlayCraftSound?.();
+      }
       return;
     }
 
     const button = e.button === 2 ? 'right' : 'left';
-    const res = handleSlotInteraction([current], cursor, 0, button, false);
+    const res = handleSlotInteraction([furnace[field]], cursor, 0, button, false);
     onUpdateFurnace({
       ...furnace,
       [field]: res.slots[0],
@@ -190,13 +224,10 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
     if (!out) return;
 
     if (e.shiftKey) {
-      const added = addItemToInventory(slots, out.itemId, out.count, out.durability);
-      if (added.remaining < out.count) {
-        onUpdateSlots(added.slots);
-        onUpdateFurnace({
-          ...furnace,
-          output: added.remaining > 0 ? { ...out, count: added.remaining } : null,
-        });
+      const res = quickTransferFurnaceSlot(furnace, slots, 'output');
+      if (res.moved) {
+        onUpdateSlots(res.playerSlots);
+        onUpdateFurnace(res.furnace);
         onPlayCraftSound?.();
       }
       return;
@@ -228,6 +259,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#05070b]/78 p-3 sm:p-4"
+      onMouseDown={handleBackdropMouseDown}
       onMouseMove={(e) => setMousePos({ x: e.clientX, y: e.clientY })}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -253,7 +285,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           </div>
 
           <button type="button" onClick={handleClose} className="game-btn px-3 py-1.5 text-xs">
-            {ui.close} (E)
+            {ui.close} ({invKeyLabel})
           </button>
         </div>
 
@@ -272,7 +304,10 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 label={ui.furnaceInput}
                 highlightClass="border-amber-400/35 hover:border-amber-300"
                 onMouseDown={(e) => handleFurnaceChamberMouseDown('input', e)}
-                onHoverChange={handleSlotHover}
+                onHoverChange={(s, id) => {
+                  handleSlotHover(s, id);
+                  setHoveredTarget(s !== null || id !== null ? { kind: 'input' } : null);
+                }}
               />
 
               {/* Flame Burn Meter */}
@@ -302,7 +337,10 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 label={ui.furnaceFuel}
                 highlightClass="border-orange-500/35 hover:border-orange-400"
                 onMouseDown={(e) => handleFurnaceChamberMouseDown('fuel', e)}
-                onHoverChange={handleSlotHover}
+                onHoverChange={(s, id) => {
+                  handleSlotHover(s, id);
+                  setHoveredTarget(s !== null || id !== null ? { kind: 'fuel' } : null);
+                }}
               />
               <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                 {ui.furnaceFuel}
@@ -341,10 +379,14 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
                 type="button"
                 onMouseDown={handleOutputMouseDown}
                 onContextMenu={(e) => e.preventDefault()}
-                onMouseEnter={() =>
-                  handleSlotHover(furnace.output, furnace.output ? furnace.output.itemId : null)
-                }
-                onMouseLeave={() => handleSlotHover(null, null)}
+                onMouseEnter={() => {
+                  handleSlotHover(furnace.output, furnace.output ? furnace.output.itemId : null);
+                  setHoveredTarget(furnace.output ? { kind: 'output' } : null);
+                }}
+                onMouseLeave={() => {
+                  handleSlotHover(null, null);
+                  setHoveredTarget(null);
+                }}
                 aria-label={`${ui.furnaceResult}${
                   furnace.output ? `: ${getItemName(furnace.output.itemId, language)}` : ''
                 }`}
@@ -424,6 +466,9 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           activeHotbarIndex={activeHotbarIndex}
           onSlotMouseDown={handleInventoryMouseDown}
           onHoverChange={handleSlotHover}
+          onSlotHoverIndex={(idx) =>
+            setHoveredTarget(idx !== null ? { kind: 'player', index: idx } : null)
+          }
         />
 
         <ControlsHintBar
@@ -431,15 +476,16 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           inspectedSlot={inspectedSlot}
           icons={icons}
           language={language}
+          keyBindings={keyBindings}
           idleText={ui.furnaceIdle}
         />
 
         <ItemTooltip
-          itemId={tooltipItemId}
-          slot={hoverSlot}
+          itemId={effectiveHoverItemId ? tooltipItemId : null}
+          slot={liveHoveredSlot}
           mousePos={mousePos}
           language={language}
-          visible={!cursor && Boolean(tooltipItemId)}
+          visible={!cursor && Boolean(effectiveHoverItemId && tooltipItemId)}
         />
       </div>
 

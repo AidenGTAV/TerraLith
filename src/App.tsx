@@ -37,7 +37,11 @@ import {
   type WorldRecord,
 } from './game/storage';
 import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './game/audioMix';
-import { matchesAction, normalizeKeyBindings } from './game/keybindings';
+import {
+  matchesAction,
+  matchesInventoryToggleKey,
+  normalizeKeyBindings,
+} from './game/keybindings';
 import { MainMenu } from './components/MainMenu';
 import type { WorldManagerInitialView } from './components/WorldManagerModal';
 
@@ -692,7 +696,7 @@ function TerraLithShell() {
       if (playState !== 'playing') return;
 
       const kb = settingsRef.current.keyBindings;
-      if (matchesAction(e.code, 'inventory', kb) || (kb.inventory === 'KeyE' && e.code === 'KeyI')) {
+      if (matchesInventoryToggleKey(e.code, kb)) {
         if (
           subModal === 'inventory' ||
           subModal === 'crafting_table' ||
@@ -816,6 +820,7 @@ function TerraLithShell() {
           worlds={worlds}
           exportingHtml={exportingHtml}
           language={lang}
+          keyBindings={settings.keyBindings}
           onChangeLanguage={(nextLang) => handleSettingsChange({ ...settings, language: nextLang })}
           onContinueLatest={handleContinueLatest}
           onOpenWorlds={() => {
@@ -859,6 +864,7 @@ function TerraLithShell() {
             telemetry={telemetry}
             icons={icons}
             language={lang}
+            keyBindings={settings.keyBindings}
             hudHidden={hudHidden || subModal !== 'none'}
             showF3={showF3}
             showF6={showF6}
@@ -882,10 +888,11 @@ function TerraLithShell() {
             language={lang}
             gridSize={subModal === 'crafting_table' ? 3 : 2}
             activeHotbarIndex={telemetry.hotbarIndex}
-            inventoryKeyCode={settings.keyBindings.inventory}
+            keyBindings={settings.keyBindings}
             onRenderCharacterPreview={(canvas, opts) => engineRef.current?.renderPlayerPreview(canvas, opts)}
             onUpdateSlots={handleUpdateSlots}
             onUpdateArmor={handleUpdateArmor}
+            onDropItem={(slot) => engineRef.current?.dropItemStack(slot)}
             onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
             onClose={() => {
               persistCurrentGame();
@@ -907,12 +914,13 @@ function TerraLithShell() {
               mode={telemetry.mode}
               language={lang}
               activeHotbarIndex={telemetry.hotbarIndex}
-              inventoryKeyCode={settings.keyBindings.inventory}
+              keyBindings={settings.keyBindings}
               onUpdateSlots={handleUpdateSlots}
               onUpdateFurnace={(next) => {
                 setActiveFurnaceState(next);
                 engineRef.current?.setFurnaceState(activeFurnaceKey, next);
               }}
+              onDropItem={(slot) => engineRef.current?.dropItemStack(slot)}
               onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
               onClose={() => {
                 activeFurnaceKeyRef.current = null;
@@ -938,12 +946,13 @@ function TerraLithShell() {
               mode={telemetry.mode}
               language={lang}
               activeHotbarIndex={telemetry.hotbarIndex}
-              inventoryKeyCode={settings.keyBindings.inventory}
+              keyBindings={settings.keyBindings}
               onUpdateChest={(next) => {
                 setActiveChestSlots(next);
                 engineRef.current?.setChestSlots(activeChestKey, next);
               }}
               onUpdatePlayerSlots={handleUpdateSlots}
+              onDropItem={(slot) => engineRef.current?.dropItemStack(slot)}
               onPlayLootSound={() => engineRef.current?.audio.playUIClick(1)}
               onClose={() => {
                 activeChestKeyRef.current = null;

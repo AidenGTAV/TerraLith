@@ -146,3 +146,67 @@ export function formatKeyCode(code: string, lang: Language = 'de'): string {
   if (code.startsWith('Numpad')) return `Num ${code.slice(6)}`;
   return code;
 }
+
+/** Compact localized movement cluster label (e.g. "WASD", "ZQSD", or "↑/←/↓/→"). */
+export function formatMovementKeys(bindings: KeyBindings, lang: Language = 'de'): string {
+  const labels = [
+    formatKeyCode(bindings.moveForward, lang),
+    formatKeyCode(bindings.moveLeft, lang),
+    formatKeyCode(bindings.moveBackward, lang),
+    formatKeyCode(bindings.moveRight, lang),
+  ];
+  const allSingleChar = labels.every((l) => l.length === 1);
+  return allSingleChar ? labels.join('') : labels.join('/');
+}
+
+/** Dynamic footer summary for the Main Menu based on current keybindings. */
+export function formatMainMenuControlsHint(bindings: KeyBindings, lang: Language = 'de'): string {
+  const persp = formatKeyCode(bindings.togglePerspective, lang);
+  const inv = formatKeyCode(bindings.inventory, lang);
+  const drop = formatKeyCode(bindings.dropItem, lang);
+  const shot = formatKeyCode(bindings.screenshot, lang);
+  const hud = formatKeyCode(bindings.toggleHud, lang);
+  if (lang === 'en') {
+    return `${persp} = 3D Camera · ${inv} = Inventory · ${drop} = Drop · ${shot} = Photo · ${hud} = HUD`;
+  }
+  return `${persp} = 3D-Kamera · ${inv} = Inventar · ${drop} = Wegwerfen · ${shot} = Foto · ${hud} = HUD`;
+}
+
+/** Dynamic pointer-lock banner text in the HUD based on current keybindings. */
+export function formatPointerLockPrompt(bindings: KeyBindings, lang: Language = 'de'): string {
+  const move = formatMovementKeys(bindings, lang);
+  const drop = formatKeyCode(bindings.dropItem, lang);
+  const persp = formatKeyCode(bindings.togglePerspective, lang);
+  if (lang === 'en') {
+    return `Click into the world for mouse look (${move} · LMB Mine · RMB Place · ${drop} Drop · ${persp} Camera)`;
+  }
+  return `Klicke in die Welt für Maus-Steuerung (${move} · LMB Abbau · RMB Platzieren · ${drop} Wegwerfen · ${persp} Kamera)`;
+}
+
+/** Dynamic boat riding HUD hint based on current movement & jump keybindings. */
+export function formatBoatHint(bindings: KeyBindings, lang: Language = 'de'): string {
+  const fwd = formatKeyCode(bindings.moveForward, lang);
+  const back = formatKeyCode(bindings.moveBackward, lang);
+  const left = formatKeyCode(bindings.moveLeft, lang);
+  const right = formatKeyCode(bindings.moveRight, lang);
+  const jump = formatKeyCode(bindings.jump, lang);
+  if (lang === 'en') {
+    return `In Boat (${fwd}/${back}/${left}/${right} · ${jump} = Dismount)`;
+  }
+  return `Im Boot (${fwd}/${back}/${left}/${right} · ${jump} = Aussteigen)`;
+}
+
+/** Checks whether pressing `code` should toggle/open the inventory without colliding with another binding. */
+export function matchesInventoryToggleKey(code: string, bindings: KeyBindings): boolean {
+  if (matchesAction(code, 'inventory', bindings)) return true;
+  if (bindings.inventory === 'KeyE' && code === 'KeyI') {
+    const keyIBoundElsewhere = KEY_ACTION_ORDER.some((a) => a !== 'inventory' && bindings[a] === 'KeyI');
+    if (!keyIBoundElsewhere) return true;
+  }
+  return false;
+}
+
+/** Checks whether pressing `code` should close an open inventory/container modal. */
+export function matchesInventoryCloseKey(code: string, bindings: KeyBindings): boolean {
+  return code === 'Escape' || matchesInventoryToggleKey(code, bindings);
+}

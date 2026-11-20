@@ -1,26 +1,32 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Eraser, Shield } from 'lucide-react';
 import {
+  DEFAULT_KEY_BINDINGS,
   ITEMS,
   type ArmorSlot,
   type GameMode,
+  type KeyBindings,
   type Language,
   type RecipeDef,
 } from '../game/constants';
 import { getItemName, getRecipeName, getUI } from '../game/i18n';
+import { formatKeyCode, matchesAction, matchesInventoryCloseKey } from '../game/keybindings';
 import type { PlayerPreviewRenderOpts } from '../game/models';
 import {
   addItemToInventory,
   ARMOR_SLOT_ORDER,
   cloneArmorSlots,
+  cloneSlots,
   computeArmorDamageReductionPercent,
   computeArmorDefense,
   craftFromGrid,
   equipArmorFromSlot,
   executeQuickCraft,
+  extractDropFromSlot,
   handleArmorSlotClick,
   handleSlotInteraction,
   matchCraftingRecipe,
+  quickTransferCraftGridSlot,
   returnGridItemsToInventory,
   type ArmorSlots,
   type InventorySlot,
@@ -42,13 +48,20 @@ interface InventoryModalProps {
   language: Language;
   gridSize?: 2 | 3;
   activeHotbarIndex?: number;
-  inventoryKeyCode?: string;
+  keyBindings?: KeyBindings;
   onRenderCharacterPreview?: (canvas: HTMLCanvasElement, opts: PlayerPreviewRenderOpts) => void;
   onUpdateSlots: (next: SlotArray) => void;
   onUpdateArmor: (next: ArmorSlots) => void;
+  onDropItem?: (slot: InventorySlot) => void;
   onPlayCraftSound?: () => void;
   onClose: () => void;
 }
+
+type HoveredTarget =
+  | { kind: 'inventory'; index: number }
+  | { kind: 'craft'; index: number }
+  | { kind: 'armor'; armorKey: ArmorSlot }
+  | null;
 
 export const InventoryModal: React.FC<InventoryModalProps> = ({
   slots,
@@ -58,14 +71,16 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   language,
   gridSize = 2,
   activeHotbarIndex = 0,
-  inventoryKeyCode = 'KeyE',
+  keyBindings = DEFAULT_KEY_BINDINGS,
   onRenderCharacterPreview,
   onUpdateSlots,
   onUpdateArmor,
+  onDropItem,
   onPlayCraftSound,
   onClose,
 }) => {
   const ui = getUI(language);
+  const invKeyLabel = formatKeyCode(keyBindings.inventory, language);
   const [cursor, setCursor] = useState<InventorySlot | null>(null);
   const [mousePos, setMousePos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [craftGrid, setCraftGrid] = useState<(InventorySlot | null)[]>(() =>
@@ -73,6 +88,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   );
   const [hoverItemId, setHoverItemId] = useState<string | null>(null);
   const [hoverSlot, setHoverSlot] = useState<InventorySlot | null>(null);
+  const [hoveredTarget, setHoveredTarget] = useState<HoveredTarget>(null);
   const [tooltipItemId, setTooltipItemId] = useState<string | null>(null);
   const [drawerTab, setDrawerTab] = useState<'recipes' | 'catalog'>('recipes');
   const [mobilePane, setMobilePane] = useState<'main' | 'drawer'>('main');
@@ -102,9 +118,20 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   const hasCraftItems = useMemo(() => craftGrid.some((c) => c !== null), [craftGrid]);
   const heldItemId = slots[activeHotbarIndex]?.itemId ?? null;
 
+  const liveHoveredSlot: InventorySlot | null =
+    hoveredTarget?.kind === 'inventory'
+      ? slots[hoveredTarget.index] ?? null
+      : hoveredTarget?.kind === 'craft'
+      ? craftGrid[hoveredTarget.index] ?? null
+      : hoveredTarget?.kind === 'armor'
+      ? armor[hoveredTarget.armorKey] ?? null
+      : hoverSlot;
+  const effectiveHoverItemId = hoveredTarget ? liveHoveredSlot?.itemId ?? null : hoverItemId;
+
   const inspectedItem =
-    (hoverItemId ? ITEMS[hoverItemId] : null) ?? (cursor ? ITEMS[cursor.itemId] : null);
-  const inspectedSlot = hoverSlot ?? cursor;
+    (effectiveHoverItemId ? ITEMS[effectiveHoverItemId] : null) ??
+    (cursor ? ITEMS[cursor.itemId] : null);
+  const inspectedSlot = liveHoveredSlot ?? cursor;
 
   const handleClose = () => {
     let next = slots;
@@ -122,9 +149,50 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
     onClose();
   };
 
+  const handleDropActiveOrHovered = (dropWholeStack: boolean) => {
+    if (!onDropItem) return;
+    if (cursor) {
+      const { dropped, remaining } = extractDropFromSlot(cursor, dropWholeStack);
+      if (dropped) {
+        setCursor(remaining);
+        onDropItem(dropped);
+      }
+      return;
+    }
+    if (!hoveredTarget) return;
+    if (hoveredTarget.kind === 'inventory') {
+      const src = slots[hoveredTarget.index];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        const next = cloneSlots(slots);
+        next[hoveredTarget.index] = remaining;
+        onUpdateSlots(next);
+        onDropItem(dropped);
+      }
+    } else if (hoveredTarget.kind === 'craft') {
+      const src = craftGrid[hoveredTarget.index];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        const nextGrid = cloneSlots(craftGrid);
+        nextGrid[hoveredTarget.index] = remaining;
+        setCraftGrid(nextGrid);
+        onDropItem(dropped);
+      }
+    } else if (hoveredTarget.kind === 'armor') {
+      const src = armor[hoveredTarget.armorKey];
+      const { dropped, remaining } = extractDropFromSlot(src, dropWholeStack);
+      if (dropped) {
+        const nextArmor = cloneArmorSlots(armor);
+        nextArmor[hoveredTarget.armorKey] = remaining;
+        onUpdateArmor(nextArmor);
+        onDropItem(dropped);
+      }
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Allow typing inside recipe/catalog search inputs without closing on E/I
+      // Allow typing inside recipe/catalog search inputs without closing or dropping
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') {
         if (e.code === 'Escape') {
@@ -133,15 +201,32 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
         }
         return;
       }
-      if (e.code === 'Escape' || e.code === inventoryKeyCode || e.code === 'KeyI') {
+      if (matchesInventoryCloseKey(e.code, keyBindings)) {
         e.preventDefault();
         e.stopPropagation();
         handleClose();
+        return;
+      }
+      if (matchesAction(e.code, 'dropItem', keyBindings)) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleDropActiveOrHovered(e.ctrlKey);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   });
+
+  const handleBackdropMouseDown = (e: React.MouseEvent) => {
+    if (e.target !== e.currentTarget || !cursor || !onDropItem) return;
+    e.preventDefault();
+    const dropWholeStack = e.button !== 2;
+    const { dropped, remaining } = extractDropFromSlot(cursor, dropWholeStack);
+    if (dropped) {
+      setCursor(remaining);
+      onDropItem(dropped);
+    }
+  };
 
   const handleSlotHover = (slot: InventorySlot | null, itemId: string | null) => {
     setHoverSlot(slot);
@@ -192,6 +277,15 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
 
   const handleGridMouseDown = (gridIdx: number, e: React.MouseEvent) => {
     e.preventDefault();
+    if (e.shiftKey && craftGrid[gridIdx]) {
+      const res = quickTransferCraftGridSlot(craftGrid, slots, gridIdx);
+      if (res.moved) {
+        setCraftGrid(res.craftGrid);
+        onUpdateSlots(res.playerSlots);
+        onPlayCraftSound?.();
+      }
+      return;
+    }
     const button = e.button === 2 ? 'right' : 'left';
     const res = handleSlotInteraction(craftGrid, cursor, gridIdx, button, false);
     setCraftGrid(res.slots);
@@ -297,6 +391,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#05070b]/78 p-2.5 sm:p-4"
+      onMouseDown={handleBackdropMouseDown}
       onMouseMove={(e) => setMousePos({ x: e.clientX, y: e.clientY })}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -354,7 +449,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             )}
 
             <button type="button" onClick={handleClose} className="game-btn px-3 py-1.5 text-xs">
-              {ui.close} (E)
+              {ui.close} ({invKeyLabel})
             </button>
           </div>
         </div>
@@ -415,7 +510,10 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                         armorPlaceholder={aKey}
                         size="sm"
                         onMouseDown={(e) => handleArmorMouseDown(aKey, e)}
-                        onHoverChange={handleSlotHover}
+                        onHoverChange={(s, id) => {
+                          handleSlotHover(s, id);
+                          setHoveredTarget(s !== null || id !== null ? { kind: 'armor', armorKey: aKey } : null);
+                        }}
                       />
                     ))}
                   </div>
@@ -478,7 +576,10 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                         label={`Craft ${idx + 1}`}
                         size={gridSize === 3 ? 'md' : 'lg'}
                         onMouseDown={(e) => handleGridMouseDown(idx, e)}
-                        onHoverChange={handleSlotHover}
+                        onHoverChange={(s, id) => {
+                          handleSlotHover(s, id);
+                          setHoveredTarget(s !== null || id !== null ? { kind: 'craft', index: idx } : null);
+                        }}
                       />
                     ))}
                   </div>
@@ -555,6 +656,9 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
               activeHotbarIndex={activeHotbarIndex}
               onSlotMouseDown={handleSlotMouseDown}
               onHoverChange={handleSlotHover}
+              onSlotHoverIndex={(idx) =>
+                setHoveredTarget(idx !== null ? { kind: 'inventory', index: idx } : null)
+              }
             />
           </div>
 
@@ -570,6 +674,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
               onQuickCraft={handleQuickCraft}
               onGiveCatalogItem={handleGiveCatalogItem}
               onHoverItem={(itemId) => {
+                setHoveredTarget(null);
                 setHoverItemId(itemId);
                 setHoverSlot(null);
               }}
@@ -583,16 +688,17 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
           inspectedSlot={inspectedSlot}
           icons={icons}
           language={language}
-          idleText={hoverItemId === null && !cursor ? ui.clickToTake : undefined}
+          keyBindings={keyBindings}
+          idleText={effectiveHoverItemId === null && !cursor ? ui.clickToTake : undefined}
         />
 
         {/* Viewport-Clamped Hover Tooltip */}
         <ItemTooltip
-          itemId={tooltipItemId}
-          slot={hoverSlot}
+          itemId={effectiveHoverItemId ? tooltipItemId : null}
+          slot={liveHoveredSlot}
           mousePos={mousePos}
           language={language}
-          visible={!cursor && Boolean(tooltipItemId)}
+          visible={!cursor && Boolean(effectiveHoverItemId && tooltipItemId)}
         />
       </div>
 
