@@ -559,3 +559,95 @@ test('PathServer routes smoothly over deep snow ledges and AIManager despawns dr
   assert.equal(scene.children.includes(dropGroup), false, 'Despawned item mesh must be removed from scene');
 });
 
+test('Thrown dropped items land on flat full-block ground and snow, decelerate cleanly, and come to a complete stop', async () => {
+  const { AIManager } = await import('./ai');
+  const flatWorld = {
+    worldVersion: 1,
+    seed: 99,
+    chunks: new Map(),
+    getSurfaceY(): number {
+      return 26;
+    },
+    getSnowLayers(): number {
+      return 0;
+    },
+    getBlock(wx: number, wy: number): number {
+      const bx = Math.floor(wx);
+      const by = Math.floor(wy);
+      // Solid stone wall at x >= 12
+      if (bx >= 12 && by <= 30) return BLOCK_IDS.STONE;
+      if (by <= 25) return BLOCK_IDS.GRASS_BLOCK;
+      return BLOCK_IDS.AIR;
+    },
+    isSolid(wx: number, wy: number): boolean {
+      return this.getBlock(wx, wy) !== BLOCK_IDS.AIR;
+    },
+    sampleSolidTopY(wx: number, wy: number): number | null {
+      const by = Math.floor(wy);
+      const b = this.getBlock(wx, by);
+      if (b === BLOCK_IDS.GRASS_BLOCK || b === BLOCK_IDS.STONE) return by + 1;
+      return null;
+    },
+    isSkyExposed(): boolean {
+      return true;
+    },
+    isWater(): boolean {
+      return false;
+    },
+  };
+
+  const scene = new THREE.Scene();
+  const mockAudio = { playUIClick: () => {}, playDamage: () => {} };
+  const mockParticles = { spawn: () => {}, spawnBurst: () => {} };
+  const ai = new AIManager(
+    scene,
+    flatWorld as never,
+    mockParticles as never,
+    mockAudio as never,
+    createDefaultProfile(),
+    createDefaultDirectorStats()
+  );
+
+  const dropGroup = new THREE.Group();
+  ai.spawnDroppedItem('wood', 1, new THREE.Vector3(2.5, 27.32, 2.5), dropGroup, false, {
+    vel: new THREE.Vector3(6.2, 2.1, 0),
+    pickupDelay: 1.35,
+  });
+
+  // Also test a throw directly into the stone wall at x = 12
+  const wallDropGroup = new THREE.Group();
+  ai.spawnDroppedItem('stone', 1, new THREE.Vector3(11.3, 27.0, 2.5), wallDropGroup, false, {
+    vel: new THREE.Vector3(6.0, 1.0, 0),
+    pickupDelay: 1.35,
+  });
+
+  // Simulate 1.2 seconds at 60 FPS -> both items must land and come to a dead stop
+  for (let i = 0; i < 72; i++) {
+    ai.stepDroppedItems(1 / 60);
+  }
+
+  const settled = ai.droppedItems[0];
+  assert.ok(settled, 'Dropped item should still exist');
+  assert.equal(settled.vel.x, 0, `Expected dropped item vel.x to reach 0, got ${settled.vel.x}`);
+  assert.equal(settled.vel.z, 0, `Expected dropped item vel.z to reach 0, got ${settled.vel.z}`);
+  assert.equal(settled.vel.y, 0, `Expected dropped item vel.y to be 0 on ground, got ${settled.vel.y}`);
+  assert.ok(Math.abs(settled.pos.y - 26.18) < 1e-4, `Expected item resting at y=26.18, got ${settled.pos.y}`);
+  assert.ok(
+    settled.pos.x > 4.0 && settled.pos.x < 7.0,
+    `Expected reasonable throw landing distance (4..7), got x=${settled.pos.x}`
+  );
+
+  const wallSettled = ai.droppedItems[1];
+  assert.ok(wallSettled.pos.x < 12.0, `Wall-bounced item must stay in front of x=12 wall, got x=${wallSettled.pos.x}`);
+  assert.equal(wallSettled.vel.x, 0, 'Wall-bounced item must stop cleanly');
+
+  // Simulate 2 more full seconds -> position must remain completely stationary!
+  const stoppedX = settled.pos.x;
+  const stoppedZ = settled.pos.z;
+  for (let i = 0; i < 120; i++) {
+    ai.stepDroppedItems(1 / 60);
+  }
+  assert.equal(settled.pos.x, stoppedX, 'Settled dropped item must not drift along X');
+  assert.equal(settled.pos.z, stoppedZ, 'Settled dropped item must not drift along Z');
+});
+

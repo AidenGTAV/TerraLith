@@ -1922,6 +1922,10 @@ export class AIManager {
     }
 
     // 10. Dropped Item Physics, Despawn Timer (~3 min) & Magnetic Pickup (handled in GameEngine)
+    this.stepDroppedItems(dt);
+  }
+
+  public stepDroppedItems(dt: number): void {
     for (let i = this.droppedItems.length - 1; i >= 0; i--) {
       const d = this.droppedItems[i];
       d.age += dt;
@@ -1934,34 +1938,70 @@ export class AIManager {
         continue;
       }
 
-      d.vel.y -= 18 * dt;
+      const ITEM_HALF_H = 0.18;
+      const ITEM_RADIUS = 0.12;
+      const inWater = this.world.isWater(d.pos.x, d.pos.y, d.pos.z);
+
+      d.vel.y -= (inWater ? 4.5 : 18) * dt;
+      if (inWater && d.vel.y < -1.4) {
+        d.vel.y = -1.4;
+      }
+
       const nx = d.pos.x + d.vel.x * dt;
       const nz = d.pos.z + d.vel.z * dt;
-      // Separate-axis horizontal wall check so player-thrown items bounce softly off walls
+      // Separate-axis horizontal wall check with item radius so thrown items bounce softly off walls
       const checkY = Math.floor(d.pos.y);
-      const wallTopX = this.world.sampleSolidTopY(nx, checkY, d.pos.z);
+      const probeX = nx + (d.vel.x > 0 ? ITEM_RADIUS : d.vel.x < 0 ? -ITEM_RADIUS : 0);
+      const wallTopX = this.world.sampleSolidTopY(probeX, checkY, d.pos.z);
       if (wallTopX !== null && wallTopX > d.pos.y + 0.08) {
-        d.vel.x *= -0.25;
+        d.vel.x *= -0.2;
+        if (Math.abs(d.vel.x) < 0.08) d.vel.x = 0;
       } else {
         d.pos.x = nx;
       }
-      const wallTopZ = this.world.sampleSolidTopY(d.pos.x, checkY, nz);
+      const probeZ = nz + (d.vel.z > 0 ? ITEM_RADIUS : d.vel.z < 0 ? -ITEM_RADIUS : 0);
+      const wallTopZ = this.world.sampleSolidTopY(d.pos.x, checkY, probeZ);
       if (wallTopZ !== null && wallTopZ > d.pos.y + 0.08) {
-        d.vel.z *= -0.25;
+        d.vel.z *= -0.2;
+        if (Math.abs(d.vel.z) < 0.08) d.vel.z = 0;
       } else {
         d.pos.z = nz;
       }
 
+      // Check both current foot cell (for fractional snow layers) and cell below (for full solid blocks)
       const ny = d.pos.y + d.vel.y * dt;
-      const groundCellY = Math.floor(ny - 0.16);
-      const groundTop = this.world.sampleSolidTopY(d.pos.x, groundCellY, d.pos.z);
-      if (groundTop !== null && d.vel.y <= 0 && ny - 0.16 <= groundTop + 0.04) {
+      const footY = ny - ITEM_HALF_H;
+      const footCellY = Math.floor(footY);
+      const topSame = this.world.sampleSolidTopY(d.pos.x, footCellY, d.pos.z);
+      const topBelow = this.world.sampleSolidTopY(d.pos.x, footCellY - 1, d.pos.z);
+      let groundTop: number | null = null;
+      if (topSame !== null && topSame <= d.pos.y + 0.05) {
+        groundTop = topSame;
+      }
+      if (topBelow !== null && topBelow <= d.pos.y + 0.05 && (groundTop === null || topBelow > groundTop)) {
+        groundTop = topBelow;
+      }
+
+      let grounded = false;
+      if (groundTop !== null && d.vel.y <= 0 && footY <= groundTop + 0.03) {
         d.vel.y = 0;
-        d.vel.x *= Math.pow(0.08, dt);
-        d.vel.z *= Math.pow(0.08, dt);
-        d.pos.y = groundTop + 0.18;
+        d.pos.y = groundTop + ITEM_HALF_H;
+        grounded = true;
       } else {
         d.pos.y = Math.max(1.2, ny);
+      }
+
+      // Frame-rate independent drag: crisp ground stop, medium water drag, gentle air drag
+      const horizDrag = grounded
+        ? Math.exp(-14 * dt)
+        : inWater
+        ? Math.exp(-6 * dt)
+        : Math.exp(-1.4 * dt);
+      d.vel.x *= horizDrag;
+      d.vel.z *= horizDrag;
+      if (grounded && d.vel.x * d.vel.x + d.vel.z * d.vel.z < 0.01) {
+        d.vel.x = 0;
+        d.vel.z = 0;
       }
 
       // Gentle shrink-out fade in the final 0.6s before 3-minute despawn
