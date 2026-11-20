@@ -1548,6 +1548,93 @@ export class ProceduralAudioEngine {
     thud.stop(now + 0.2);
   }
 
+  public playShieldBlock(isArrow = false): void {
+    if (!this.ctx || !this.noiseBuffer || !this.dryBus || !this.isCategoryAudible('player')) return;
+    const now = this.ctx.currentTime;
+
+    // Heavy wooden shield impact thump
+    const thud = this.ctx.createOscillator();
+    const tg = this.ctx.createGain();
+    thud.type = 'triangle';
+    thud.frequency.setValueAtTime(isArrow ? 240 : 165, now);
+    thud.frequency.exponentialRampToValueAtTime(58, now + 0.14);
+    tg.gain.setValueAtTime(0.42, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    thud.connect(tg);
+    this.routeSpatial(tg, 1.0, -0.1, 0.2, 'player');
+    thud.start(now);
+    thud.stop(now + 0.18);
+
+    // Metallic iron-rim ring clang
+    const clang = this.ctx.createOscillator();
+    const cg = this.ctx.createGain();
+    clang.type = 'sine';
+    clang.frequency.setValueAtTime(isArrow ? 1180 : 780, now);
+    clang.frequency.exponentialRampToValueAtTime(isArrow ? 740 : 480, now + 0.22);
+    cg.gain.setValueAtTime(0.24, now);
+    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    clang.connect(cg);
+    this.routeSpatial(cg, 1.0, -0.05, 0.28, 'player');
+    clang.start(now);
+    clang.stop(now + 0.26);
+
+    // Crisp impact transient
+    const burst = this.ctx.createBufferSource();
+    burst.buffer = this.noiseBuffer;
+    const bf = this.ctx.createBiquadFilter();
+    bf.type = 'bandpass';
+    bf.frequency.setValueAtTime(isArrow ? 2600 : 1400, now);
+    bf.Q.value = 1.4;
+    const bg = this.ctx.createGain();
+    bg.gain.setValueAtTime(0.32, now);
+    bg.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    burst.connect(bf);
+    bf.connect(bg);
+    this.routeSpatial(bg, 1.0, 0.0, 0.16, 'player');
+    burst.start(now);
+    burst.stop(now + 0.11);
+  }
+
+  public playDoorToggle(opening: boolean, pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.noiseBuffer || !this.dryBus || !this.isCategoryAudible('blocks')) return;
+    const sp = this.getSpatialParams(pos, 22);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    // Wooden latch clack + gentle creak pitch sweep
+    const osc = this.ctx.createOscillator();
+    const og = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(opening ? 190 : 280, now);
+    osc.frequency.exponentialRampToValueAtTime(opening ? 310 : 145, now + 0.13);
+    const lpf = this.ctx.createBiquadFilter();
+    lpf.type = 'lowpass';
+    lpf.frequency.value = 680;
+    og.gain.setValueAtTime(0.18 * sp.gain, now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    osc.connect(lpf);
+    lpf.connect(og);
+    this.routeSpatial(og, 1, sp.pan, 0.18, 'blocks');
+    osc.start(now);
+    osc.stop(now + 0.17);
+
+    // Latch click
+    const click = this.ctx.createBufferSource();
+    click.buffer = this.noiseBuffer;
+    const cf = this.ctx.createBiquadFilter();
+    cf.type = 'bandpass';
+    cf.frequency.value = opening ? 1200 : 900;
+    cf.Q.value = 2.0;
+    const cg = this.ctx.createGain();
+    cg.gain.setValueAtTime(0.24 * sp.gain, now + (opening ? 0.01 : 0.08));
+    cg.gain.exponentialRampToValueAtTime(0.001, now + (opening ? 0.06 : 0.14));
+    click.connect(cf);
+    cf.connect(cg);
+    this.routeSpatial(cg, 1, sp.pan, 0.12, 'blocks');
+    click.start(now + (opening ? 0.01 : 0.08));
+    click.stop(now + 0.16);
+  }
+
   public playDolphinCall(pos?: THREE.Vector3): void {
     if (!this.ctx || !this.dryBus || !this.isCategoryAudible('animals')) return;
     const sp = this.getSpatialParams(pos, 38);

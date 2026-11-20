@@ -74,6 +74,7 @@ function collectWaterTransfers(b: WaterMeshBuffers | null, out: Transferable[]):
     b.depth.buffer,
     b.foam.buffer,
     b.waveMask.buffer,
+    b.sky.buffer,
     b.blockLight.buffer,
     b.idx.buffer
   );

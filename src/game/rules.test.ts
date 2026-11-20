@@ -1432,13 +1432,13 @@ test('inventory aggregation, craft-grid return, and armor damage reduction perce
   assert.equal(blocked.returnedAny, false);
   assert.equal(blocked.grid[0]?.count, 3);
 
-  // Damage reduction percentage matches applyArmorDamageReduction formula (4% per point, capped at 72% for Iron Armor)
+  // Damage reduction percentage matches applyArmorDamageReduction formula (4% per point, capped at 80% for Diamond Armor)
   assert.equal(computeArmorDamageReductionPercent(0), 0);
   assert.equal(computeArmorDamageReductionPercent(5), 20);
   assert.equal(computeArmorDamageReductionPercent(10), 40);
   assert.equal(computeArmorDamageReductionPercent(14), 56);
   assert.equal(computeArmorDamageReductionPercent(18), 72);
-  assert.equal(computeArmorDamageReductionPercent(20), 72);
+  assert.equal(computeArmorDamageReductionPercent(20), 80);
 });
 
 test('flowers and land plants cannot be built on flowers, tall grass, air, or invalid surfaces', async () => {

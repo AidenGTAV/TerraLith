@@ -381,15 +381,15 @@ export function createTerrainMaterials(
           // Vertex AO + Sky Occlusion + Cloud Shadows + Fake Warm Bounce Light + Leaf SSS
           float cloudSample = texture2D(uCloudMap, vWorldPos.xz * 0.0055 + uCloudOffset).r;
           float cloudShadow = 1.0 - smoothstep(0.42, 0.78, cloudSample) * uCloudShadowStrength * vSkyOcc;
-          float aoTerm = vAO * (0.35 + 0.65 * vSkyOcc);
+          float aoTerm = vAO * (0.16 + 0.84 * vSkyOcc);
           reflectedLight.directDiffuse *= aoTerm * cloudShadow;
           reflectedLight.directSpecular *= aoTerm * cloudShadow;
           reflectedLight.indirectDiffuse *= aoTerm;
           reflectedLight.indirectSpecular *= aoTerm;
 
-          // Warm ground bounce light on undersides
+          // Warm ground bounce light on undersides (attenuated deep underground so caves stay dramatic)
           float downFacing = clamp(-vWorldNorm.y * 0.5 + 0.5, 0.0, 1.0);
-          reflectedLight.indirectDiffuse += diffuseColor.rgb * uBounceColor * downFacing * 0.35 * vAO;
+          reflectedLight.indirectDiffuse += diffuseColor.rgb * uBounceColor * downFacing * 0.35 * vAO * (0.18 + 0.82 * vSkyOcc);
 
           // True Voxel Block-Light (Flood-Fill): warm torch/lantern/furnace illumination independent of sunlight
           if (vBlockLight > 0.002) {
@@ -397,22 +397,23 @@ export function createTerrainMaterials(
                                 + 0.014 * cos(uTime * 13.1 + vWorldPos.y * 3.1);
             vec3 warmBlockCol = mix(vec3(1.0, 0.64, 0.30), vec3(1.0, 0.86, 0.62), vBlockLight) * flicker;
             float blockAO = 0.58 + 0.42 * vAO;
-            reflectedLight.indirectDiffuse += diffuseColor.rgb * warmBlockCol * vBlockLight * 1.48 * blockAO;
+            reflectedLight.indirectDiffuse += diffuseColor.rgb * warmBlockCol * vBlockLight * 1.56 * blockAO;
             reflectedLight.indirectSpecular += warmBlockCol * vBlockLight * 0.14 * (1.0 - roughnessFactor * 0.65);
           }
 
-          // Submerged terrain shoreline wet darkening + animated underwater caustics
+          // Submerged terrain shoreline wet darkening + animated underwater caustics (sky-exposed waterbeds only, never dry caves)
+          float surfaceSubmerged = smoothstep(0.55, 0.85, vSkyOcc);
           float subDepth = uWaterLevel - vWorldPos.y;
-          if (subDepth > -0.25 && subDepth <= 0.25) {
-            float dampEdge = smoothstep(0.25, -0.05, subDepth);
+          if (surfaceSubmerged > 0.01 && subDepth > -0.25 && subDepth <= 0.25) {
+            float dampEdge = smoothstep(0.25, -0.05, subDepth) * surfaceSubmerged;
             reflectedLight.directDiffuse *= mix(1.0, 0.72, dampEdge * 0.65);
           }
-          if (subDepth > 0.0) {
+          if (surfaceSubmerged > 0.01 && subDepth > 0.0) {
             float sunHeight = smoothstep(-0.05, 0.3, uSunDir.y);
-            float causticFade = exp(-subDepth * 0.16) * (0.25 + 0.75 * smoothstep(-0.2, 0.8, vWorldNorm.y));
+            float causticFade = exp(-subDepth * 0.16) * (0.25 + 0.75 * smoothstep(-0.2, 0.8, vWorldNorm.y)) * surfaceSubmerged;
             float caustics = terrainCausticPattern(vWorldPos.xz + vWorldPos.y * 0.25, uTime);
             reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.45, 0.88, 1.0) * caustics * causticFade * sunHeight * 0.78;
-            vec3 waterTint = mix(vec3(1.0), vec3(0.42, 0.80, 0.92), clamp(subDepth * 0.22, 0.0, 0.75));
+            vec3 waterTint = mix(vec3(1.0), vec3(0.42, 0.80, 0.92), clamp(subDepth * 0.22, 0.0, 0.75) * surfaceSubmerged);
             reflectedLight.directDiffuse *= waterTint;
             reflectedLight.indirectDiffuse *= waterTint;
           }
@@ -506,6 +507,7 @@ export function createWaterMaterial(): {
       attribute float aDepth;
       attribute float aFoam;
       attribute float aWaveMask;
+      attribute float aSkyOcc;
       attribute float aBlockLight;
 
       uniform float uTime;
@@ -517,12 +519,14 @@ export function createWaterMaterial(): {
       varying float vDepth;
       varying float vFoam;
       varying float vWaveMask;
+      varying float vSkyOcc;
       varying float vBlockLight;
       varying float vFogDepth;
 
       void main() {
         vec4 wp = modelMatrix * vec4(position, 1.0);
-        float amp = (0.042 + uStorminess * 0.065) * aWaveMask;
+        float calmFactor = 0.22 + 0.78 * clamp(aSkyOcc, 0.0, 1.0);
+        float amp = (0.042 + uStorminess * 0.065) * aWaveMask * calmFactor;
         float w1 = sin(wp.x * 0.95 + wp.z * 0.45 + uTime * 2.15 + uWindVec.x * 0.25);
         float w2 = cos(wp.z * 1.15 - wp.x * 0.65 + uTime * 1.75 + uWindVec.y * 0.25);
         float w3 = sin((wp.x + wp.z) * 1.9 - uTime * 2.8);
@@ -533,6 +537,7 @@ export function createWaterMaterial(): {
         vDepth = aDepth;
         vFoam = aFoam;
         vWaveMask = aWaveMask;
+        vSkyOcc = aSkyOcc;
         vBlockLight = aBlockLight;
 
         vec4 mvPos = viewMatrix * wp;
@@ -559,6 +564,7 @@ export function createWaterMaterial(): {
       varying float vDepth;
       varying float vFoam;
       varying float vWaveMask;
+      varying float vSkyOcc;
       varying float vBlockLight;
       varying float vFogDepth;
 
@@ -623,43 +629,50 @@ export function createWaterMaterial(): {
         float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.4);
         fresnel = clamp(fresnel * (0.85 + 0.25 * uStorminess), 0.05, 0.95);
 
-        // Sky reflection vector
+        // Underground sky occlusion: caves reflect dark stone instead of bright daylight sky & white foam
+        float skyVis = smoothstep(0.18, 0.90, clamp(vSkyOcc, 0.0, 1.0));
+
+        // Sky reflection vector (darkens gracefully to cool cavern slate underground)
         vec3 R = reflect(-V, N);
         float reflUp = clamp(R.y, 0.0, 1.0);
-        vec3 reflCol = mix(uSkyHorizon, uSkyZenith, pow(reflUp, 0.55));
+        vec3 openSkyRefl = mix(uSkyHorizon, uSkyZenith, pow(reflUp, 0.55));
+        vec3 caveRefl = vec3(0.03, 0.06, 0.09);
+        vec3 reflCol = mix(caveRefl, openSkyRefl, skyVis);
 
         float sunElev = uSunDir.y;
         float tW = clamp((sunElev - (-0.34)) / (0.40 - (-0.34)), 0.0, 1.0);
         float dayFactor = tW * tW * tW * (tW * (tW * 6.0 - 15.0) + 10.0);
+        float effDay = dayFactor * skyVis;
         float sunsetFactor = exp(-pow((sunElev - 0.02) / 0.16, 2.0));
 
-        // Beer-Lambert depth color absorption: bright turquoise shallows -> deep cerulean ocean
+        // Beer-Lambert depth color absorption: bright turquoise shallows -> deep cerulean ocean (dark slate-teal in caves)
         float depthNorm = clamp((vDepth - 0.5) / 5.5, 0.0, 1.0);
-        vec3 shallowCol = mix(vec3(0.06, 0.18, 0.26), vec3(0.16, 0.66, 0.72), 0.22 + 0.78 * dayFactor);
-        vec3 deepCol = mix(vec3(0.015, 0.05, 0.11), vec3(0.03, 0.20, 0.40), 0.25 + 0.75 * dayFactor);
+        vec3 shallowCol = mix(vec3(0.025, 0.08, 0.12), vec3(0.16, 0.66, 0.72), 0.14 + 0.86 * effDay);
+        vec3 deepCol = mix(vec3(0.008, 0.025, 0.055), vec3(0.03, 0.20, 0.40), 0.15 + 0.85 * effDay);
         vec3 waterBody = mix(shallowCol, deepCol, smoothstep(0.0, 1.0, depthNorm));
-        waterBody = mix(waterBody, waterBody * 0.65 + vec3(0.06, 0.10, 0.14), uStorminess * 0.55);
+        waterBody = mix(waterBody, waterBody * 0.65 + vec3(0.06, 0.10, 0.14), uStorminess * 0.55 * skyVis);
 
-        // Subtle underwater caustic shimmer inside water volume
+        // Subtle underwater caustic shimmer inside sunlit water volume
         float internalShimmer = waterNoise(vWorldPos.xz * 1.8 + vec2(uTime * 0.4, -uTime * 0.32));
-        waterBody += vec3(0.04, 0.14, 0.16) * internalShimmer * (1.0 - depthNorm) * dayFactor;
+        waterBody += vec3(0.04, 0.14, 0.16) * internalShimmer * (1.0 - depthNorm) * effDay;
 
-        vec3 col = mix(waterBody, reflCol, fresnel * (uCameraUnderwater > 0.5 ? 0.35 : 0.92));
+        float reflWeight = fresnel * (uCameraUnderwater > 0.5 ? 0.35 : mix(0.38, 0.92, skyVis));
+        vec3 col = mix(waterBody, reflCol, reflWeight);
 
-        // Crisp Sun Specular Glints & Horizon Sheen
+        // Crisp Sun Specular Glints & Horizon Sheen (only where open to sky)
         vec3 sunDirN = normalize(uSunDir);
-        if (sunElev > -0.14) {
+        if (sunElev > -0.14 && skyVis > 0.02) {
           vec3 H = normalize(sunDirN + V);
           float ndh = max(dot(N, H), 0.0);
           float specTight = pow(ndh, 240.0) * 2.4;
           float specBroad = pow(ndh, 36.0) * 0.26;
-          float sunVis = smoothstep(-0.14, 0.24, sunElev) * (1.0 - uStorminess * 0.78);
+          float sunVis = smoothstep(-0.14, 0.24, sunElev) * (1.0 - uStorminess * 0.78) * skyVis;
           vec3 glintCol = mix(uSunColor, vec3(1.0, 0.72, 0.40), sunsetFactor * 0.62);
           col += glintCol * (specTight + specBroad) * sunVis;
         }
 
         // Cool Moonlight Specular Sparkle at Night
-        float moonVis = smoothstep(0.16, -0.24, sunElev) * (1.0 - uStorminess * 0.75);
+        float moonVis = smoothstep(0.16, -0.24, sunElev) * (1.0 - uStorminess * 0.75) * skyVis;
         if (moonVis > 0.01) {
           vec3 moonDirN = normalize(uMoonDir);
           vec3 Hm = normalize(moonDirN + V);
@@ -668,15 +681,15 @@ export function createWaterMaterial(): {
         }
 
         // Lightning reflection flash on wave crests
-        col += vec3(0.55, 0.76, 1.0) * uLightningFlash * (0.28 + fresnel * 0.55);
+        col += vec3(0.55, 0.76, 1.0) * uLightningFlash * (0.28 + fresnel * 0.55) * skyVis;
 
-        // Animated Shoreline Foam along touching blocks & wave crest foam in storms
+        // Animated Shoreline Foam along touching blocks & wave crest foam in storms (calm & subtle in caves)
         float foamNoise = waterNoise(vWorldPos.xz * 3.8 + vec2(uTime * 0.55, uTime * 0.42));
         float waveLap = 0.5 + 0.5 * sin(uTime * 2.6 + (vWorldPos.x + vWorldPos.z) * 1.4);
-        float shoreFoam = smoothstep(0.28, 0.78, vFoam * (0.65 + 0.45 * foamNoise + 0.25 * waveLap));
-        float crestFoam = smoothstep(0.76, 0.96, foamNoise * (0.55 + uStorminess * 0.55)) * uStorminess * 0.35 * vWaveMask;
+        float shoreFoam = smoothstep(0.28, 0.78, vFoam * (0.65 + 0.45 * foamNoise + 0.25 * waveLap)) * (0.14 + 0.86 * skyVis);
+        float crestFoam = smoothstep(0.76, 0.96, foamNoise * (0.55 + uStorminess * 0.55)) * uStorminess * 0.35 * vWaveMask * skyVis;
         float foamFactor = clamp(shoreFoam + crestFoam, 0.0, 1.0);
-        vec3 foamColor = mix(vec3(0.28, 0.36, 0.44), vec3(0.92, 0.97, 1.0), 0.28 + 0.72 * dayFactor);
+        vec3 foamColor = mix(vec3(0.10, 0.17, 0.22), vec3(0.92, 0.97, 1.0), 0.16 + 0.84 * effDay);
         col = mix(col, foamColor, foamFactor * 0.82);
 
         // Depth-driven alpha: transparent shallows, richer opaque deep water & solid foam
@@ -690,13 +703,14 @@ export function createWaterMaterial(): {
         // Warm voxel block-light reflection & underwater glow in caves and at night
         if (vBlockLight > 0.002) {
           float wFlicker = 1.0 + 0.025 * sin(uTime * 7.2 + vWorldPos.x * 1.6 + vWorldPos.z * 2.1);
-          vec3 torchWaterCol = vec3(0.98, 0.72, 0.40) * vBlockLight * wFlicker;
-          col += torchWaterCol * (0.28 + 0.34 * fresnel);
+          vec3 torchWaterCol = vec3(0.95, 0.76, 0.48) * vBlockLight * wFlicker;
+          col += torchWaterCol * (0.34 + 0.38 * fresnel);
         }
 
-        // Exponential Fog matching scene.fog (THREE.FogExp2)
+        // Exponential Fog matching scene.fog (keep underground cave water from fading to bright daylight sky fog)
         float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
-        col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+        vec3 waterFogCol = mix(vec3(0.02, 0.04, 0.07), uFogColor, 0.18 + 0.82 * skyVis);
+        col = mix(col, waterFogCol, clamp(fogFactor, 0.0, 1.0));
 
         gl_FragColor = vec4(col, alpha);
       }

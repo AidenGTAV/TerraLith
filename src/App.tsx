@@ -145,6 +145,7 @@ function TerraLithShell() {
   const [activeChestKey, setActiveChestKey] = useState<string | null>(null);
   const activeChestKeyRef = useRef<string | null>(null);
   const [activeChestSlots, setActiveChestSlots] = useState<SlotArray | null>(null);
+  const [activeChestKind, setActiveChestKind] = useState<'treasure' | 'storage'>('treasure');
 
   const [worlds, setWorlds] = useState<WorldRecord[]>(() =>
     loadWorldsFromStorage(undefined, loadInitialLanguage())
@@ -531,6 +532,7 @@ function TerraLithShell() {
                 activeChestKeyRef.current = sig.posKey;
                 setActiveChestKey(sig.posKey);
                 setActiveChestSlots(sig.slots);
+                setActiveChestKind(sig.chestKind ?? 'treasure');
                 setSubModal('chest');
               } else if (sig.type === 'chestUpdated') {
                 if (activeChestKeyRef.current === sig.posKey) {
@@ -945,6 +947,7 @@ function TerraLithShell() {
               icons={icons}
               mode={telemetry.mode}
               language={lang}
+              chestKind={activeChestKind}
               activeHotbarIndex={telemetry.hotbarIndex}
               keyBindings={settings.keyBindings}
               onUpdateChest={(next) => {

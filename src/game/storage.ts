@@ -14,7 +14,13 @@ import {
 } from './constants';
 import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './audioMix';
 import { normalizeKeyBindings } from './keybindings';
-import { createInitialArmorSlots, type ArmorSlots, type FurnaceState, type SlotArray } from './rules';
+import {
+  createInitialArmorSlots,
+  type ArmorSlots,
+  type BlockMeta,
+  type FurnaceState,
+  type SlotArray,
+} from './rules';
 
 export interface PlayerProfileStats {
   totalPlaySeconds: number;
@@ -99,6 +105,7 @@ export interface SaveGameData {
   snowLayers?: Array<[string, number]>;
   coveredPlants?: Array<[string, number]>;
   torchFacings?: Array<[string, 'UP' | 'N' | 'S' | 'E' | 'W']>;
+  blockMeta?: Array<[string, BlockMeta]>;
   waterLevels?: Array<[string, number]>;
   furnaces?: Record<string, FurnaceState>;
   chests?: Record<string, SlotArray>;

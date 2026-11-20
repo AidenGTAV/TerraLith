@@ -13,14 +13,25 @@ import {
   SMELTING_RECIPES,
   WATER_LEVEL,
   isLandPlant,
+  isSlabBlock,
+  isStairBlock,
   isWaterLoggedPlant,
   type ArmorSlot,
   type BlockId,
   type RecipeDef,
+  type ToolTier,
   type WeatherId,
   type WeatherParams,
 } from './constants';
 import { getOceanBlend, getTerrainHeight, hash2D } from './noise';
+
+export interface BlockMeta {
+  facing?: 'UP' | 'N' | 'S' | 'E' | 'W';
+  lit?: boolean;
+  open?: boolean;
+  half?: 'bottom' | 'top' | 'double';
+  chestHalf?: 'left' | 'right';
+}
 
 export interface TreasureTarget {
   x: number;
@@ -344,14 +355,15 @@ export function quickTransferCraftGridSlot(
   return { craftGrid: nextGrid, playerSlots: added.slots, moved: true };
 }
 
-/** Shift-click quick transfer between Chest (27 slots) and Player inventory (36 slots: hotbar + backpack). */
+/** Shift-click quick transfer between Chest (27 or 54 slots) and Player inventory (36 slots: hotbar + backpack). */
 export function quickTransferChestSlot(
   chestSlots: SlotArray,
   playerSlots: SlotArray,
   source: 'chest' | 'player',
   index: number
 ): { chestSlots: SlotArray; playerSlots: SlotArray; moved: boolean } {
-  const normalizedChest: SlotArray = Array.from({ length: 27 }, (_, i) => {
+  const chestCapacity = chestSlots.length >= 54 ? 54 : 27;
+  const normalizedChest: SlotArray = Array.from({ length: chestCapacity }, (_, i) => {
     const s = chestSlots[i];
     return s ? { ...s, ...(s.treasureTarget ? { treasureTarget: { ...s.treasureTarget } } : {}) } : null;
   });
@@ -717,10 +729,12 @@ export function getMiningDuration(blockId: BlockId, heldItemId: string | null, i
 export const GRAVEL_FLINT_CHANCE_BASE = 0.35;
 export const GRAVEL_FLINT_CHANCE_SHOVEL = 0.5;
 
-const TOOL_TIER_RANK: Record<'wood' | 'stone' | 'iron', number> = {
+const TOOL_TIER_RANK: Record<ToolTier, number> = {
   wood: 1,
   stone: 2,
   iron: 3,
+  gold: 3,
+  diamond: 4,
 };
 
 export function getBlockDrop(
@@ -1187,14 +1201,14 @@ export function computeArmorDefense(armor: ArmorSlots): number {
 
 export function computeArmorDamageReductionPercent(defensePoints: number): number {
   const clampedDef = Math.max(0, Math.min(20, defensePoints));
-  return Math.round(Math.min(0.72, clampedDef * 0.04) * 100);
+  return Math.round(Math.min(0.80, clampedDef * 0.04) * 100);
 }
 
 export function applyArmorDamageReduction(rawDamage: number, defensePoints: number): number {
   if (rawDamage <= 0) return 0;
   const clampedDef = Math.max(0, Math.min(20, defensePoints));
-  // 4% reduction per defense point up to 72% max (Leaf=20%, Stick=28%, Leather=40%, Stone=56%, Iron=72%)
-  const reduction = Math.min(0.72, clampedDef * 0.04);
+  // 4% reduction per defense point up to 80% max (Leaf=20%, Stick=28%, Leather=40%, Stone=56%, Gold=64%, Iron=72%, Diamond=80%)
+  const reduction = Math.min(0.80, clampedDef * 0.04);
   return Math.max(0.25, Number((rawDamage * (1 - reduction)).toFixed(2)));
 }
 
@@ -1428,6 +1442,22 @@ export function generateBuriedTreasureChestLoot(tx: number, tz: number, seed: nu
   return slots;
 }
 
+export function generateMineChestLoot(mx: number, mz: number, seed: number): SlotArray {
+  const slots = createEmptyChestSlots();
+  const rollA = hash2D(mx, mz, seed + 6401);
+  const rollB = hash2D(mx, mz, seed + 6421);
+  const rollC = hash2D(mx, mz, seed + 6449);
+
+  slots[4] = createSlotItem('torch', 6 + Math.floor(rollA * 7));
+  slots[12] = createSlotItem('iron_ingot', 2 + Math.floor(rollB * 4));
+  slots[13] = createSlotItem(rollC > 0.72 ? 'diamond' : 'gold_ingot', rollC > 0.72 ? 1 : 2 + Math.floor(rollA * 3));
+  slots[14] = createSlotItem('coal', 5 + Math.floor(rollC * 7));
+  slots[10] = createSlotItem('planks', 8 + Math.floor(rollB * 9));
+  slots[16] = createSlotItem('arrow', 6 + Math.floor(rollA * 9));
+  slots[22] = createSlotItem(rollB > 0.55 ? 'iron_pickaxe' : 'cooked_beef', rollB > 0.55 ? 1 : 3);
+  return slots;
+}
+
 // ============================================================================
 // SMOOTH MULTI-STAGE DAY-NIGHT ATMOSPHERE CURVES
 // ============================================================================
@@ -1520,7 +1550,7 @@ export function isWaterLoggedPlantSupportedOn(belowBlockId: number): boolean {
   );
 }
 
-/** Torches require a solid opaque floor or wall surface (excluding cacti, leaves & partial snow layers). */
+/** Torches & wall ladders require a solid opaque floor or wall surface (excluding cacti, leaves & partial snow layers). */
 export function isTorchSupportedOn(supportBlockId: number): boolean {
   const def = BLOCKS[supportBlockId];
   return Boolean(
@@ -1529,6 +1559,23 @@ export function isTorchSupportedOn(supportBlockId: number): boolean {
       supportBlockId !== BLOCK_IDS.CACTUS &&
       supportBlockId !== BLOCK_IDS.LEAVES &&
       supportBlockId !== BLOCK_IDS.SNOW_LAYER
+  );
+}
+
+export function isLadderSupportedOn(supportBlockId: number): boolean {
+  return isTorchSupportedOn(supportBlockId);
+}
+
+/** Doors require a solid floor block below the bottom half (excluding cacti, leaves & thin snow). */
+export function isDoorSupportedOn(belowBlockId: number): boolean {
+  const def = BLOCKS[belowBlockId];
+  return Boolean(
+    def?.solid &&
+      belowBlockId !== BLOCK_IDS.CACTUS &&
+      belowBlockId !== BLOCK_IDS.SNOW_LAYER &&
+      belowBlockId !== BLOCK_IDS.WOODEN_DOOR &&
+      belowBlockId !== BLOCK_IDS.WOODEN_FENCE &&
+      belowBlockId !== BLOCK_IDS.FENCE_GATE
   );
 }
 
@@ -1548,6 +1595,14 @@ export function canPlaceBlockAt(
 
   if (placeBlockId === BLOCK_IDS.TORCH) {
     return isTorchSupportedOn(belowBlockId) && isAirOrThinSnow;
+  }
+
+  if (placeBlockId === BLOCK_IDS.WOODEN_DOOR) {
+    return isDoorSupportedOn(belowBlockId) && isAirOrThinSnow;
+  }
+
+  if (placeBlockId === BLOCK_IDS.LADDER) {
+    return isAirOrThinSnow;
   }
 
   if (isLandPlant(placeBlockId)) {
@@ -1590,13 +1645,20 @@ export function canSnowAccumulateOn(blockId: number, biomeBlend = 0): boolean {
     blockId === BLOCK_IDS.DIRT ||
     blockId === BLOCK_IDS.STONE ||
     blockId === BLOCK_IDS.COAL_ORE ||
+    blockId === BLOCK_IDS.IRON_ORE ||
+    blockId === BLOCK_IDS.GOLD_ORE ||
+    blockId === BLOCK_IDS.DIAMOND_ORE ||
     blockId === BLOCK_IDS.WOOD ||
+    blockId === BLOCK_IDS.PLANKS ||
+    blockId === BLOCK_IDS.COBBLESTONE ||
+    blockId === BLOCK_IDS.STONE_BRICKS ||
     blockId === BLOCK_IDS.LEAVES ||
     blockId === BLOCK_IDS.GRAVEL ||
     blockId === BLOCK_IDS.SAND ||
     blockId === BLOCK_IDS.RUIN_BRICK ||
     blockId === BLOCK_IDS.CRAFTING_TABLE ||
-    blockId === BLOCK_IDS.FURNACE
+    blockId === BLOCK_IDS.FURNACE ||
+    blockId === BLOCK_IDS.STORAGE_CHEST
   );
 }
 
@@ -1865,6 +1927,198 @@ export function stepSnowLayerMelt(
   return { nextBlockId: BLOCK_IDS.SNOW_LAYER, nextLayers: currentLayers - 1, changed: true };
 }
 
+function overlapsBox(
+  pMinX: number,
+  pMaxX: number,
+  pMinY: number,
+  pMaxY: number,
+  pMinZ: number,
+  pMaxZ: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  minZ: number,
+  maxZ: number
+): boolean {
+  return (
+    pMaxX > minX &&
+    pMinX < maxX &&
+    pMaxY > minY &&
+    pMinY < maxY &&
+    pMaxZ > minZ &&
+    pMinZ < maxZ
+  );
+}
+
+export type CardinalFacing = 'N' | 'S' | 'E' | 'W';
+
+export function normalizeCardinalFacing(f?: string, fallback: CardinalFacing = 'N'): CardinalFacing {
+  return f === 'N' || f === 'S' || f === 'E' || f === 'W' ? f : fallback;
+}
+
+export function oppositeCardinal(f: CardinalFacing): CardinalFacing {
+  if (f === 'N') return 'S';
+  if (f === 'S') return 'N';
+  if (f === 'E') return 'W';
+  return 'E';
+}
+
+export function cardinalToOffset(f: CardinalFacing): [number, number] {
+  if (f === 'N') return [0, -1];
+  if (f === 'S') return [0, 1];
+  if (f === 'E') return [1, 0];
+  return [-1, 0];
+}
+
+function isPerpendicularCardinal(a: CardinalFacing, b: CardinalFacing): boolean {
+  return (a === 'N' || a === 'S') !== (b === 'N' || b === 'S');
+}
+
+function stairQuadrantBox(
+  a: CardinalFacing,
+  b: CardinalFacing
+): [number, number, number, number, number, number] {
+  const ns = a === 'N' || a === 'S' ? a : b;
+  const ew = a === 'E' || a === 'W' ? a : b;
+  const x0 = ew === 'E' ? 0.5 : 0;
+  const x1 = ew === 'E' ? 1 : 0.5;
+  const z0 = ns === 'S' ? 0.5 : 0;
+  const z1 = ns === 'S' ? 1 : 0.5;
+  return [x0, 0.5, z0, x1, 1, z1];
+}
+
+function stairHalfBox(facing: CardinalFacing): [number, number, number, number, number, number] {
+  if (facing === 'S') return [0, 0.5, 0.5, 1, 1, 1];
+  if (facing === 'E') return [0.5, 0.5, 0, 1, 1, 1];
+  if (facing === 'W') return [0, 0.5, 0, 0.5, 1, 1];
+  return [0, 0.5, 0, 1, 1, 0.5]; // N
+}
+
+export type StairConnectionKind = 'straight' | 'outer' | 'inner';
+
+/**
+ * Computes Minecraft-style auto-connecting corner stair upper-step sub-boxes
+ * (straight, outer 1-quadrant corner, or inner 3-quadrant L-corner) purely from
+ * this stair's facing and its 4 horizontal neighbors' stair facings.
+ */
+export function resolveConnectedStairUpperBoxes(
+  rawFacing: string | undefined,
+  getNeighborStairFacing: (dx: number, dz: number) => CardinalFacing | null
+): { kind: StairConnectionKind; boxes: Array<[number, number, number, number, number, number]> } {
+  const f = normalizeCardinalFacing(rawFacing, 'N');
+  const [bdx, bdz] = cardinalToOffset(f);
+  const backF = getNeighborStairFacing(bdx, bdz);
+  if (backF && isPerpendicularCardinal(f, backF)) {
+    const [sdx, sdz] = cardinalToOffset(oppositeCardinal(backF));
+    if (getNeighborStairFacing(sdx, sdz) !== f) {
+      return { kind: 'outer', boxes: [stairQuadrantBox(f, backF)] };
+    }
+  }
+
+  const opp = oppositeCardinal(f);
+  const [fdx, fdz] = cardinalToOffset(opp);
+  const frontF = getNeighborStairFacing(fdx, fdz);
+  if (frontF && isPerpendicularCardinal(f, frontF)) {
+    const [sdx, sdz] = cardinalToOffset(frontF);
+    if (getNeighborStairFacing(sdx, sdz) !== f) {
+      return { kind: 'inner', boxes: [stairHalfBox(f), stairQuadrantBox(opp, frontF)] };
+    }
+  }
+
+  return { kind: 'straight', boxes: [stairHalfBox(f)] };
+}
+
+/**
+ * Offset [dx, dz] from one half of a Double Storage Chest to its connected partner.
+ * Standing in front of the chest (looking into its front face), 'left' is on the viewer's left
+ * and 'right' is on the viewer's right.
+ */
+export function getDoubleChestPartnerOffset(
+  rawFacing: string | undefined,
+  chestHalf: 'left' | 'right'
+): [number, number] {
+  const f = normalizeCardinalFacing(rawFacing, 'S');
+  let dx = 0;
+  let dz = 0;
+  if (f === 'S') {
+    dx = 1;
+  } else if (f === 'N') {
+    dx = -1;
+  } else if (f === 'E') {
+    dz = -1;
+  } else {
+    dz = 1;
+  }
+  return chestHalf === 'left' ? [dx, dz] : [-dx, -dz];
+}
+
+/** Returns local AABB box(es) [x0, y0, z0, x1, y1, z1] inside [0..1] (y1 may be 1.55 for fences). */
+export function getBlockCollisionBoxes(
+  blockId: number,
+  snowLayers = 1,
+  meta?: BlockMeta
+): Array<[number, number, number, number, number, number]> {
+  if (blockId === BLOCK_IDS.CACTUS) {
+    return [[CACTUS_INSET, 0, CACTUS_INSET, 1 - CACTUS_INSET, 1, 1 - CACTUS_INSET]];
+  }
+  if (blockId === BLOCK_IDS.SNOW_LAYER) {
+    return [[0, 0, 0, 1, getSnowLayerHeight(snowLayers), 1]];
+  }
+  if (isSlabBlock(blockId)) {
+    if (meta?.half === 'double') return [[0, 0, 0, 1, 1, 1]];
+    if (meta?.half === 'top') return [[0, 0.5, 0, 1, 1, 1]];
+    return [[0, 0, 0, 1, 0.5, 1]];
+  }
+  if (isStairBlock(blockId)) {
+    const facing = meta?.facing ?? 'N';
+    const upper: [number, number, number, number, number, number] =
+      facing === 'S'
+        ? [0, 0.5, 0.5, 1, 1, 1]
+        : facing === 'E'
+        ? [0.5, 0.5, 0, 1, 1, 1]
+        : facing === 'W'
+        ? [0, 0.5, 0, 0.5, 1, 1]
+        : [0, 0.5, 0, 1, 1, 0.5]; // N
+    return [[0, 0, 0, 1, 0.5, 1], upper];
+  }
+  if (blockId === BLOCK_IDS.WOODEN_FENCE) {
+    return [[0.18, 0, 0.18, 0.82, 1.55, 0.82]];
+  }
+  if (blockId === BLOCK_IDS.FENCE_GATE) {
+    if (meta?.open) return [];
+    const facing = meta?.facing ?? 'N';
+    if (facing === 'E' || facing === 'W') {
+      return [[0.35, 0, 0, 0.65, 1.55, 1]];
+    }
+    return [[0, 0, 0.35, 1, 1.55, 0.65]];
+  }
+  if (blockId === BLOCK_IDS.WOODEN_DOOR) {
+    const facing = meta?.facing ?? 'S';
+    const open = Boolean(meta?.open);
+    // Effective slab edge: closed sits on facing edge; open swings 90deg onto side jamb
+    const edge: 'N' | 'S' | 'E' | 'W' = !open
+      ? facing === 'N' || facing === 'S' || facing === 'E' || facing === 'W'
+        ? facing
+        : 'S'
+      : facing === 'S'
+      ? 'W'
+      : facing === 'N'
+      ? 'E'
+      : facing === 'E'
+      ? 'S'
+      : 'N';
+    if (edge === 'S') return [[0, 0, 0.82, 1, 1, 1]];
+    if (edge === 'N') return [[0, 0, 0, 1, 1, 0.18]];
+    if (edge === 'E') return [[0.82, 0, 0, 1, 1, 1]];
+    return [[0, 0, 0, 0.18, 1, 1]];
+  }
+  if (blockId === BLOCK_IDS.STALACTITE) {
+    return [[0.22, 0, 0.22, 0.78, 1, 0.78]];
+  }
+  return [[0, 0, 0, 1, 1, 1]];
+}
+
 export function doesPlayerAabbOverlapBlock(
   px: number,
   py: number,
@@ -1876,17 +2130,9 @@ export function doesPlayerAabbOverlapBlock(
   bz: number,
   blockId: number,
   contactMargin = 0,
-  snowLayers = 1
+  snowLayers = 1,
+  meta?: BlockMeta
 ): boolean {
-  const inset = blockId === BLOCK_IDS.CACTUS ? CACTUS_INSET : 0;
-  const blockHeight = blockId === BLOCK_IDS.SNOW_LAYER ? getSnowLayerHeight(snowLayers) : 1;
-  const blockMinX = bx + inset - contactMargin;
-  const blockMaxX = bx + 1 - inset + contactMargin;
-  const blockMinY = by - contactMargin;
-  const blockMaxY = by + blockHeight + contactMargin;
-  const blockMinZ = bz + inset - contactMargin;
-  const blockMaxZ = bz + 1 - inset + contactMargin;
-
   const pMinX = px - radius;
   const pMaxX = px + radius;
   const pMinY = py;
@@ -1894,14 +2140,29 @@ export function doesPlayerAabbOverlapBlock(
   const pMinZ = pz - radius;
   const pMaxZ = pz + radius;
 
-  return (
-    pMaxX > blockMinX &&
-    pMinX < blockMaxX &&
-    pMaxY > blockMinY &&
-    pMinY < blockMaxY &&
-    pMaxZ > blockMinZ &&
-    pMinZ < blockMaxZ
-  );
+  const boxes = getBlockCollisionBoxes(blockId, snowLayers, meta);
+  for (let i = 0; i < boxes.length; i++) {
+    const [x0, y0, z0, x1, y1, z1] = boxes[i];
+    if (
+      overlapsBox(
+        pMinX,
+        pMaxX,
+        pMinY,
+        pMaxY,
+        pMinZ,
+        pMaxZ,
+        bx + x0 - contactMargin,
+        bx + x1 + contactMargin,
+        by + y0 - contactMargin,
+        by + y1 + contactMargin,
+        bz + z0 - contactMargin,
+        bz + z1 + contactMargin
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function findTouchingCactus(
@@ -2189,6 +2450,105 @@ export function resolveSneakAxisMove(params: {
     x: curX + (targetX - curX) * safeFrac,
     z: curZ + (targetZ - curZ) * safeFrac,
     blocked: true,
+  };
+}
+
+// ============================================================================
+// LADDER CLIMBING PHYSICS & SHIELD BLOCKING MATH (PURE)
+// ============================================================================
+
+export const LADDER_CLIMB_UP_SPEED = 3.6;
+export const LADDER_DESCEND_SPEED = -2.4;
+
+export function stepLadderClimbVelocity(params: {
+  climbingUp: boolean;
+  holdingSneak: boolean;
+  currentVy: number;
+  dt: number;
+}): number {
+  const dt = Math.max(0.001, Math.min(0.1, params.dt));
+  const targetVy = params.climbingUp
+    ? LADDER_CLIMB_UP_SPEED
+    : params.holdingSneak
+    ? 0
+    : LADDER_DESCEND_SPEED;
+  return params.currentVy + (targetVy - params.currentVy) * Math.min(1, dt * 14);
+}
+
+export interface ShieldBlockInput {
+  isBlocking: boolean;
+  playerX: number;
+  playerZ: number;
+  playerForwardX: number;
+  playerForwardZ: number;
+  sourceX: number;
+  sourceZ: number;
+  rawDamage: number;
+  attackKind: 'generic' | 'melee' | 'arrow' | 'cactus';
+}
+
+export interface ShieldBlockResult {
+  blocked: boolean;
+  remainingDamage: number;
+  durabilityCost: number;
+  knockbackScale: number;
+  staggerAttacker: boolean;
+}
+
+/**
+ * Evaluates frontal shield defense against skeleton arrows and zombie/skeleton melee strikes.
+ * Frontal arc: dot(playerForwardXZ, dirToAttackerXZ) >= 0.15 (~162 deg coverage).
+ * Environmental damage (cactus, fall/generic) bypasses the shield.
+ */
+export function evaluateShieldBlock(input: ShieldBlockInput): ShieldBlockResult {
+  if (
+    !input.isBlocking ||
+    input.rawDamage <= 0 ||
+    (input.attackKind !== 'arrow' && input.attackKind !== 'melee')
+  ) {
+    return {
+      blocked: false,
+      remainingDamage: input.rawDamage,
+      durabilityCost: 0,
+      knockbackScale: 1.0,
+      staggerAttacker: false,
+    };
+  }
+
+  const dx = input.sourceX - input.playerX;
+  const dz = input.sourceZ - input.playerZ;
+  const dist = Math.hypot(dx, dz);
+  const fLen = Math.hypot(input.playerForwardX, input.playerForwardZ);
+  if (dist < 1e-4 || fLen < 1e-4) {
+    return {
+      blocked: false,
+      remainingDamage: input.rawDamage,
+      durabilityCost: 0,
+      knockbackScale: 1.0,
+      staggerAttacker: false,
+    };
+  }
+
+  const dot = (dx / dist) * (input.playerForwardX / fLen) + (dz / dist) * (input.playerForwardZ / fLen);
+  if (dot < 0.15) {
+    return {
+      blocked: false,
+      remainingDamage: input.rawDamage,
+      durabilityCost: 0,
+      knockbackScale: 1.0,
+      staggerAttacker: false,
+    };
+  }
+
+  const durabilityCost =
+    input.attackKind === 'arrow' ? 1 : Math.max(1, Math.ceil(input.rawDamage * 0.5));
+
+  return {
+    blocked: true,
+    remainingDamage: 0,
+    durabilityCost,
+    knockbackScale: input.attackKind === 'arrow' ? 0.18 : 0.32,
+    staggerAttacker: input.attackKind === 'melee',
   };
 }
 

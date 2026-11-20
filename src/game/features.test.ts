@@ -37,11 +37,15 @@ import {
   computeArmorDefense,
   createFurnaceState,
   createInitialArmorSlots,
+  doesPlayerAabbOverlapBlock,
+  evaluateShieldBlock,
   getBlockDrop,
   matchCraftingRecipe,
   stepFurnace,
+  stepLadderClimbVelocity,
   type InventorySlot,
 } from './rules';
+import { CAVE_WATER_LEVEL, getTerrainHeight } from './noise';
 import {
   PADDED_SIZE,
   buildChunkMeshBuffers,
@@ -794,4 +798,715 @@ test('Snow pattern is randomized per chunk/epoch, covered plants stay visible in
   });
   assert.equal(wallBlocked.moved, false);
   assert.equal(wallBlocked.jumpVelY, null);
+});
+
+// ============================================================================
+// 7. 3D CAVES, STALACTITES, UNDERGROUND LAKES & STRATIFIED GOLD/DIAMOND ORES
+// ============================================================================
+
+test('3D Caves generate walkable underground voids, stalactites, aquifer lakes, and stratified ore veins while keeping spawn safe', () => {
+  const seed = 13371337;
+  let undergroundAir = 0;
+  let stalactites = 0;
+  let caveWater = 0;
+  let coalCount = 0;
+  let ironCount = 0;
+  let goldCount = 0;
+  let diamondCount = 0;
+  let maxGoldY = 0;
+  let maxDiamondY = 0;
+
+  for (let cx = -3; cx <= 3; cx++) {
+    for (let cz = -3; cz <= 3; cz++) {
+      const gen = generateChunkBlocks(cx, cz, seed);
+      const blocks = gen.blocks;
+      for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+        const wz = cz * CHUNK_SIZE + lz;
+        for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+          const wx = cx * CHUNK_SIZE + lx;
+          const h = getTerrainHeight(wx, wz, seed);
+          for (let y = 2; y < h - 3; y++) {
+            const bid = blocks[localIndex(lx, y, lz)];
+            if (bid === BLOCK_IDS.AIR) undergroundAir++;
+            else if (bid === BLOCK_IDS.STALACTITE) stalactites++;
+            else if (bid === BLOCK_IDS.WATER && y <= CAVE_WATER_LEVEL) caveWater++;
+            else if (bid === BLOCK_IDS.COAL_ORE) coalCount++;
+            else if (bid === BLOCK_IDS.IRON_ORE) ironCount++;
+            else if (bid === BLOCK_IDS.GOLD_ORE) {
+              goldCount++;
+              if (y > maxGoldY) maxGoldY = y;
+            } else if (bid === BLOCK_IDS.DIAMOND_ORE) {
+              diamondCount++;
+              if (y > maxDiamondY) maxDiamondY = y;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(undergroundAir > 400, `Expected substantial walkable 3D cave voids, found ${undergroundAir}`);
+  assert.ok(stalactites > 10, `Expected cave stalactites/stalagmites to generate, found ${stalactites}`);
+  assert.ok(caveWater > 20, `Expected underground aquifer lakes at y <= ${CAVE_WATER_LEVEL}, found ${caveWater}`);
+  assert.ok(goldCount > 0, `Expected GOLD_ORE veins underground, found ${goldCount}`);
+  assert.ok(diamondCount > 0, `Expected DIAMOND_ORE veins deep underground, found ${diamondCount}`);
+  assert.ok(maxGoldY <= 20, `GOLD_ORE should only generate at y <= 20, saw y=${maxGoldY}`);
+  assert.ok(maxDiamondY <= 13, `DIAMOND_ORE should only generate at y <= 13, saw y=${maxDiamondY}`);
+  assert.ok(diamondCount < goldCount && goldCount < ironCount && ironCount < coalCount,
+    `Expected rarity order diamond (${diamondCount}) < gold (${goldCount}) < iron (${ironCount}) < coal (${coalCount})`);
+
+  // Verify spawn plateau right at (0, h, 0) remains solid and uncarved
+  const spawnChunk = generateChunkBlocks(0, 0, seed);
+  const spawnH = getTerrainHeight(0, 0, seed);
+  assert.notEqual(spawnChunk.blocks[localIndex(0, spawnH, 0)], BLOCK_IDS.AIR, 'Spawn surface block must stay solid');
+  assert.notEqual(spawnChunk.blocks[localIndex(0, spawnH - 1, 0)], BLOCK_IDS.AIR, 'Spawn subsurface must stay solid');
+});
+
+// ============================================================================
+// 8. GOLD & DIAMOND PROGRESSION, SMELTING, RECIPES, ARMOR & I18N
+// ============================================================================
+
+test('Gold & Diamond progression: mining tier gate, furnace smelting, recipes, 80% Diamond armor cap, and DE/EN i18n', () => {
+  // Mining tier gates: stone pickaxe cannot harvest gold/diamond; iron, gold & diamond pickaxes can
+  assert.equal(getBlockDrop(BLOCK_IDS.GOLD_ORE, 'wooden_pickaxe'), null);
+  assert.equal(getBlockDrop(BLOCK_IDS.GOLD_ORE, 'pickaxe'), null);
+  assert.equal(getBlockDrop(BLOCK_IDS.GOLD_ORE, 'iron_pickaxe'), 'gold_ore');
+  assert.equal(getBlockDrop(BLOCK_IDS.GOLD_ORE, 'diamond_pickaxe'), 'gold_ore');
+
+  assert.equal(getBlockDrop(BLOCK_IDS.DIAMOND_ORE, 'pickaxe'), null);
+  assert.equal(getBlockDrop(BLOCK_IDS.DIAMOND_ORE, 'iron_pickaxe'), 'diamond');
+  assert.equal(getBlockDrop(BLOCK_IDS.DIAMOND_ORE, 'gold_pickaxe'), 'diamond');
+  assert.equal(getBlockDrop(BLOCK_IDS.DIAMOND_ORE, 'diamond_pickaxe'), 'diamond');
+
+  // Furnace smelting: gold_ore -> gold_ingot, sand -> glass, cobblestone -> stone
+  assert.equal(SMELTING_RECIPES.gold_ore?.outputItemId, 'gold_ingot');
+  assert.equal(SMELTING_RECIPES.diamond_ore?.outputItemId, 'diamond');
+  assert.equal(SMELTING_RECIPES.sand?.outputItemId, 'glass');
+  assert.equal(SMELTING_RECIPES.cobblestone?.outputItemId, 'stone');
+
+  let f = createFurnaceState();
+  f.input = { itemId: 'gold_ore', count: 2 };
+  f.fuel = { itemId: 'coal', count: 1 };
+  const goldStep = stepFurnace(f, 11.0);
+  assert.equal(goldStep.smeltedCount, 2);
+  assert.equal(goldStep.state.output?.itemId, 'gold_ingot');
+
+  let fGlass = createFurnaceState();
+  fGlass.input = { itemId: 'sand', count: 3 };
+  fGlass.fuel = { itemId: 'coal', count: 1 };
+  const glassStep = stepFurnace(fGlass, 12.0);
+  assert.equal(glassStep.smeltedCount, 3);
+  assert.equal(glassStep.state.output?.itemId, 'glass');
+
+  // Gold & Diamond armor sets
+  const goldArmor = createInitialArmorSlots();
+  goldArmor.helmet = { itemId: 'gold_helmet', count: 1 };
+  goldArmor.chestplate = { itemId: 'gold_chestplate', count: 1 };
+  goldArmor.leggings = { itemId: 'gold_leggings', count: 1 };
+  goldArmor.boots = { itemId: 'gold_boots', count: 1 };
+  assert.equal(computeArmorDefense(goldArmor), 16);
+  assert.equal(computeArmorDamageReductionPercent(16), 64);
+
+  const diaArmor = createInitialArmorSlots();
+  diaArmor.helmet = { itemId: 'diamond_helmet', count: 1 };
+  diaArmor.chestplate = { itemId: 'diamond_chestplate', count: 1 };
+  diaArmor.leggings = { itemId: 'diamond_leggings', count: 1 };
+  diaArmor.boots = { itemId: 'diamond_boots', count: 1 };
+  assert.equal(computeArmorDefense(diaArmor), 20);
+  assert.equal(computeArmorDamageReductionPercent(20), 80);
+  assert.ok(Math.abs(applyArmorDamageReduction(10, 20) - 2.0) < 1e-6);
+
+  // Recipe registration & DE/EN completeness
+  const expectedRecipes = [
+    'craft_gold_pickaxe', 'craft_gold_sword', 'craft_gold_chestplate',
+    'craft_diamond_pickaxe', 'craft_diamond_sword', 'craft_diamond_chestplate',
+    'craft_storage_chest', 'craft_shield', 'craft_cobblestone', 'craft_stone_bricks',
+    'craft_wooden_door', 'craft_wooden_fence', 'craft_fence_gate', 'craft_ladder',
+    'craft_wooden_stairs', 'craft_stone_stairs', 'craft_wooden_slab', 'craft_stone_slab',
+  ];
+  for (const rid of expectedRecipes) {
+    assert.ok(RECIPES.some((r) => r.id === rid), `Missing recipe ${rid}`);
+  }
+
+  const allNewItems = [
+    'gold_ore', 'gold_ingot', 'diamond_ore', 'diamond', 'stalactite',
+    'gold_pickaxe', 'gold_axe', 'gold_shovel', 'gold_sword',
+    'diamond_pickaxe', 'diamond_axe', 'diamond_shovel', 'diamond_sword',
+    'gold_helmet', 'gold_chestplate', 'gold_leggings', 'gold_boots',
+    'diamond_helmet', 'diamond_chestplate', 'diamond_leggings', 'diamond_boots',
+    'cobblestone', 'stone_bricks', 'glass', 'wooden_door', 'wooden_fence',
+    'fence_gate', 'ladder', 'wooden_stairs', 'stone_stairs', 'wooden_slab',
+    'stone_slab', 'storage_chest', 'shield',
+  ];
+  for (const id of allNewItems) {
+    assert.ok(ITEMS[id], `Missing ITEMS.${id}`);
+    assert.ok(getItemName(id, 'de').length > 0);
+    assert.ok(getItemName(id, 'en').length > 0);
+    assert.ok(getItemDescription(id, 'de').length > 0);
+    assert.ok(getItemDescription(id, 'en').length > 0);
+  }
+  assert.ok(getUI('de').hintDoor.length > 0 && getUI('en').hintDoor.length > 0);
+  assert.ok(getUI('de').hintStorageChest.length > 0 && getUI('en').hintStorageChest.length > 0);
+  assert.ok(getUI('de').shieldBlockingLabel.length > 0 && getUI('en').shieldBlockingLabel.length > 0);
+});
+
+// ============================================================================
+// 9. BUILDING BLOCKS, PLACEABLE PLANKS, STORAGE CHEST, MESHING & COLLISION
+// ============================================================================
+
+test('Placeable planks, building blocks, storage chest recipes, custom 3D meshing, collision & blockMeta round-trip', () => {
+  // Planks are now a placeable block reusing TILE_INDEX.PLANKS
+  assert.equal(ITEMS.planks.category, 'block');
+  assert.equal(ITEMS.planks.blockId, BLOCK_IDS.PLANKS);
+  assert.equal(TILE_INDEX.PLANKS, 12);
+
+  const s = (itemId: string): InventorySlot => ({ itemId, count: 1 });
+  // Craft Storage Chest from 8x planks
+  const chestGrid: (InventorySlot | null)[] = [
+    s('planks'), s('planks'), s('planks'),
+    s('planks'), null, s('planks'),
+    s('planks'), s('planks'), s('planks'),
+  ];
+  assert.equal(matchCraftingRecipe(chestGrid, 3)?.id, 'craft_storage_chest');
+
+  // Craft Shield from 6x planks + 1x iron_ingot
+  const shieldGrid: (InventorySlot | null)[] = [
+    s('planks'), s('iron_ingot'), s('planks'),
+    s('planks'), s('planks'), s('planks'),
+    null, s('planks'), null,
+  ];
+  assert.equal(matchCraftingRecipe(shieldGrid, 3)?.id, 'craft_shield');
+
+  // Craft Ladder, Door, Fence, Gate, Stairs, Slabs
+  const ladderGrid: (InventorySlot | null)[] = [
+    s('sticks'), null, s('sticks'),
+    s('sticks'), s('sticks'), s('sticks'),
+    s('sticks'), null, s('sticks'),
+  ];
+  assert.equal(matchCraftingRecipe(ladderGrid, 3)?.id, 'craft_ladder');
+
+  const stairsGrid: (InventorySlot | null)[] = [
+    s('planks'), null, null,
+    s('planks'), s('planks'), null,
+    s('planks'), s('planks'), s('planks'),
+  ];
+  assert.equal(matchCraftingRecipe(stairsGrid, 3)?.id, 'craft_wooden_stairs');
+
+  // Collision physics for Slabs (0.5m), Stairs (2-step), Fences (1.55m), Closed vs Open Gates & Doors
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 21.52, 5.5, 0.32, 1.8, 5, 21, 5, BLOCK_IDS.WOODEN_SLAB, 0, 1, { half: 'bottom' }), false);
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 21.2, 5.5, 0.32, 1.8, 5, 21, 5, BLOCK_IDS.WOODEN_SLAB, 0, 1, { half: 'bottom' }), true);
+  // Fence blocks at y = 22.4 (1.4m above fence base -> cannot jump over 1.55m fence)
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 22.4, 5.5, 0.32, 1.8, 5, 21, 5, BLOCK_IDS.WOODEN_FENCE), true);
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 22.6, 5.5, 0.32, 1.8, 5, 21, 5, BLOCK_IDS.WOODEN_FENCE), false);
+  // Open Fence Gate allows walkthrough; closed Fence Gate blocks
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 21.0, 5.5, 0.32, 1.8, 5, 21, 5, BLOCK_IDS.FENCE_GATE, 0, 1, { facing: 'S', open: false }), true);
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 21.0, 5.5, 0.32, 1.8, 5, 21, 5, BLOCK_IDS.FENCE_GATE, 0, 1, { facing: 'S', open: true }), false);
+  // Open Wooden Door swings to side jamb leaving center doorway clear
+  assert.equal(doesPlayerAabbOverlapBlock(5.5, 21.0, 5.85, 0.30, 1.8, 5, 21, 5, BLOCK_IDS.WOODEN_DOOR, 0, 1, { facing: 'S', open: false }), true);
+  assert.equal(doesPlayerAabbOverlapBlock(5.58, 21.0, 5.85, 0.30, 1.8, 5, 21, 5, BLOCK_IDS.WOODEN_DOOR, 0, 1, { facing: 'S', open: true }), false);
+
+  // World blockMeta persistence + wall ladder support pop + custom chunk meshing
+  const world = createFlatTestWorld([[0, 0]], 20);
+  world.setBlock(4, 21, 4, BLOCK_IDS.PLANKS, true, true);
+  world.setBlock(5, 21, 4, BLOCK_IDS.GLASS, true, true);
+  world.setBlock(6, 21, 4, BLOCK_IDS.GLASS, true, true);
+  world.setBlockMeta(7, 21, 4, { facing: 'N', open: true, half: 'bottom' });
+  world.setBlock(7, 21, 4, BLOCK_IDS.WOODEN_DOOR, true, true);
+  world.setBlockMeta(7, 22, 4, { facing: 'N', open: true, half: 'top' });
+  world.setBlock(7, 22, 4, BLOCK_IDS.WOODEN_DOOR, true, true);
+  world.setBlock(8, 21, 4, BLOCK_IDS.WOODEN_FENCE, true, true);
+  world.setBlockMeta(9, 21, 4, { facing: 'S', open: false });
+  world.setBlock(9, 21, 4, BLOCK_IDS.FENCE_GATE, true, true);
+  world.setBlockMeta(10, 21, 4, { facing: 'E' });
+  world.setBlock(10, 21, 4, BLOCK_IDS.WOODEN_STAIRS, true, true);
+  world.setBlockMeta(11, 21, 4, { half: 'bottom' });
+  world.setBlock(11, 21, 4, BLOCK_IDS.STONE_SLAB, true, true);
+  world.setBlockMeta(12, 21, 4, { facing: 'S' });
+  world.setBlock(12, 21, 4, BLOCK_IDS.STORAGE_CHEST, true, true);
+
+  // Open door is non-solid in world.isSolid; closed gate is solid
+  assert.equal(world.isSolid(7, 21, 4), false);
+  assert.equal(world.isSolid(9, 21, 4), true);
+
+  // Wall ladder attached to east face of planks at (4,21,4) pops when planks break
+  world.setBlockMeta(4, 21, 5, { facing: 'S' });
+  world.setBlock(4, 21, 5, BLOCK_IDS.LADDER, true, true);
+  world.setBlock(4, 21, 4, BLOCK_IDS.AIR, true, true);
+  const popped = world.consumePoppedBlocks();
+  assert.ok(popped.some((p) => p.blockId === BLOCK_IDS.LADDER && p.wx === 4 && p.wy === 21 && p.wz === 5), 'Wall ladder must pop when supporting wall is broken');
+
+  // blockMeta round-trip
+  const exportedMeta = world.exportBlockMeta();
+  const restored = createFlatTestWorld([[0, 0]], 20);
+  restored.loadBlockMeta(exportedMeta);
+  assert.equal(restored.blockMeta.get('7,21,4')?.open, true);
+  assert.equal(restored.blockMeta.get('10,21,4')?.facing, 'E');
+  assert.equal(restored.blockMeta.get('11,21,4')?.half, 'bottom');
+
+  // Verify chunkCore meshes all custom blocks cleanly (both opaque & cutout glass/door top)
+  const chunk = world.getChunk(0, 0)!;
+  const paddedBlocks = new Uint8Array(PADDED_SIZE * CHUNK_HEIGHT * PADDED_SIZE);
+  const paddedSkyTop = new Uint8Array(PADDED_SIZE * PADDED_SIZE);
+  for (let ly = 0; ly < CHUNK_HEIGHT; ly++) {
+    for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        paddedBlocks[paddedBlockIndex(lx, ly, lz)] = chunk.blocks[localIndex(lx, ly, lz)];
+      }
+    }
+  }
+  for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      paddedSkyTop[paddedSkyIndex(lx, lz)] = chunk.skyTop[lz * CHUNK_SIZE + lx];
+    }
+  }
+  const mesh = buildChunkMeshBuffers({
+    cx: 0,
+    cz: 0,
+    seed: 1,
+    paddedBlocks,
+    paddedSkyTop,
+    neighborLoadedMask: 0,
+    atlasLayout: { tileSize: 64, pad: 4, gridCols: 8, atlasPx: 576 },
+    snowLayers: [],
+    blockMeta: [
+      [7, 21, 4, 'N', false, true, 'bottom'],
+      [7, 22, 4, 'N', false, true, 'top'],
+      [9, 21, 4, 'S', false, false],
+      [10, 21, 4, 'E', false],
+      [11, 21, 4, 'S', false, undefined, 'bottom'],
+      [12, 21, 4, 'S', false],
+    ],
+    grazed: [],
+  });
+  assert.ok(mesh.opaque && mesh.opaque.pos.length > 0, 'Opaque mesh buffers must emit custom building blocks');
+  assert.ok(mesh.cutout && mesh.cutout.pos.length > 0, 'Cutout mesh buffers must emit glass & windowed door top');
+});
+
+// ============================================================================
+// 10. LADDER CLIMBING PHYSICS & ACTIVE SHIELD BLOCKING
+// ============================================================================
+
+test('Ladder climbing velocity and frontal Shield blocking against skeleton arrows & zombie melee work reliably', () => {
+  // Ladder climbing: climbs up, holds on sneak, descends gently otherwise
+  const vyUp = stepLadderClimbVelocity({ climbingUp: true, holdingSneak: false, currentVy: 0, dt: 0.1 });
+  assert.ok(vyUp > 2.5, `Expected positive climb speed, got ${vyUp}`);
+  const vyHold = stepLadderClimbVelocity({ climbingUp: false, holdingSneak: true, currentVy: 2.0, dt: 0.1 });
+  assert.ok(Math.abs(vyHold) < 0.05, `Sneaking on ladder should arrest vertical motion, got ${vyHold}`);
+  const vyDown = stepLadderClimbVelocity({ climbingUp: false, holdingSneak: false, currentVy: 0, dt: 0.1 });
+  assert.ok(vyDown < -1.5, `Releasing controls on ladder should descend gently, got ${vyDown}`);
+
+  // Shield blocks frontal skeleton arrow completely (0 damage, 1 durability)
+  const arrowBlocked = evaluateShieldBlock({
+    isBlocking: true,
+    playerX: 0,
+    playerZ: 0,
+    playerForwardX: 0,
+    playerForwardZ: -1, // facing North (-Z)
+    sourceX: 0.3,
+    sourceZ: -6, // skeleton in front
+    rawDamage: 4,
+    attackKind: 'arrow',
+  });
+  assert.equal(arrowBlocked.blocked, true);
+  assert.equal(arrowBlocked.remainingDamage, 0);
+  assert.equal(arrowBlocked.durabilityCost, 1);
+
+  // Shield blocks frontal zombie melee and staggers attacker
+  const meleeBlocked = evaluateShieldBlock({
+    isBlocking: true,
+    playerX: 0,
+    playerZ: 0,
+    playerForwardX: 1,
+    playerForwardZ: 0, // facing East (+X)
+    sourceX: 1.5,
+    sourceZ: 0.2,
+    rawDamage: 3.5,
+    attackKind: 'melee',
+  });
+  assert.equal(meleeBlocked.blocked, true);
+  assert.equal(meleeBlocked.remainingDamage, 0);
+  assert.equal(meleeBlocked.staggerAttacker, true);
+  assert.ok(meleeBlocked.durabilityCost >= 1);
+
+  // Attack from behind bypasses shield
+  const backstab = evaluateShieldBlock({
+    isBlocking: true,
+    playerX: 0,
+    playerZ: 0,
+    playerForwardX: 0,
+    playerForwardZ: -1,
+    sourceX: 0,
+    sourceZ: 3, // behind player (+Z)
+    rawDamage: 4,
+    attackKind: 'melee',
+  });
+  assert.equal(backstab.blocked, false);
+  assert.equal(backstab.remainingDamage, 4);
+
+  // Cactus damage & unraised shield cannot block
+  const cactusHit = evaluateShieldBlock({
+    isBlocking: true,
+    playerX: 0,
+    playerZ: 0,
+    playerForwardX: 0,
+    playerForwardZ: -1,
+    sourceX: 0,
+    sourceZ: -1,
+    rawDamage: 2,
+    attackKind: 'cactus',
+  });
+  assert.equal(cactusHit.blocked, false);
+
+  const notBlocking = evaluateShieldBlock({
+    isBlocking: false,
+    playerX: 0,
+    playerZ: 0,
+    playerForwardX: 0,
+    playerForwardZ: -1,
+    sourceX: 0,
+    sourceZ: -4,
+    rawDamage: 4,
+    attackKind: 'arrow',
+  });
+  assert.equal(notBlocking.blocked, false);
+});
+
+// ============================================================================
+// 11. 6 NEW CAVE TYPES (8 TOTAL) USING STRICTLY EXISTING BLOCKS
+// ============================================================================
+
+test('All 8 cave types (2 classic + 6 new) generate distinct existing-block biomes, mine chests, and DE/EN labels', async () => {
+  const {
+    CAVE_TYPES,
+    getBiomeBlend,
+    getOceanBlend,
+    getTerrainHeight,
+    sampleCaveAt,
+    sampleCaveColumnInfo,
+  } = await import('./noise');
+  const { generateMineChestLoot } = await import('./rules');
+  const { getCaveTypeLabel } = await import('./i18n');
+
+  // Verify no new block IDs were added (still exact 48 block IDs 0..47)
+  assert.equal(Object.keys(BLOCK_IDS).length, 48, 'No new BLOCK_IDS should be added');
+  assert.equal(CAVE_TYPES.length, 8, 'Expected 8 distinct cave types (2 original + 6 new)');
+
+  // All 8 cave types have localized DE & EN labels
+  for (const ct of CAVE_TYPES) {
+    const de = getCaveTypeLabel(ct, 'de');
+    const en = getCaveTypeLabel(ct, 'en');
+    assert.ok(de && de.length > 0, `Missing DE label for cave type ${ct}`);
+    assert.ok(en && en.length > 0, `Missing EN label for cave type ${ct}`);
+  }
+  assert.equal(getCaveTypeLabel('none', 'de'), null);
+
+  const seed = 13371337;
+  const counts: Record<string, number> = {};
+  for (const ct of CAVE_TYPES) counts[ct] = 0;
+
+  let lushGrass = 0;
+  let lushLeaves = 0;
+  let coralSubmerged = 0;
+  let coralLanterns = 0;
+  let minePlanks = 0;
+  let mineFences = 0;
+  let mineTorches = 0;
+  let mineChests = 0;
+  let dripStalactites = 0;
+  let sandCaveSand = 0;
+
+  // Scan an 11x11 chunk area (-5..5) around spawn
+  for (let cx = -5; cx <= 5; cx++) {
+    for (let cz = -5; cz <= 5; cz++) {
+      const res = generateChunkBlocks(cx, cz, seed);
+      for (const ch of res.generatedChests) {
+        if (ch.kind === 'mine') mineChests++;
+      }
+
+      const baseWx = cx * CHUNK_SIZE;
+      const baseWz = cz * CHUNK_SIZE;
+      for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+        const wz = baseWz + lz;
+        for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+          const wx = baseWx + lx;
+          const h = getTerrainHeight(wx, wz, seed);
+          const biome = getBiomeBlend(wx, wz, seed);
+          const ocean = getOceanBlend(wx, wz, seed);
+          const col = sampleCaveColumnInfo(wx, wz, h, ocean, seed, biome);
+
+          for (let y = 2; y <= Math.min(h - 2, 26); y++) {
+            const sample = sampleCaveAt(wx, y, wz, h, ocean, seed, biome, col);
+            if (!sample.carved) continue;
+            counts[sample.caveType] = (counts[sample.caveType] ?? 0) + 1;
+
+            const bid = res.blocks[localIndex(lx, y, lz)];
+            const belowBid = res.blocks[localIndex(lx, y - 1, lz)];
+            if (sample.caveType === 'lush_oasis') {
+              if (belowBid === BLOCK_IDS.GRASS_BLOCK) lushGrass++;
+              if (bid === BLOCK_IDS.LEAVES) lushLeaves++;
+            } else if (sample.caveType === 'coral_grotto') {
+              if (
+                bid === BLOCK_IDS.CORAL_RED ||
+                bid === BLOCK_IDS.CORAL_BLUE ||
+                bid === BLOCK_IDS.CORAL_GOLD ||
+                bid === BLOCK_IDS.SEAGRASS
+              ) {
+                coralSubmerged++;
+              }
+              if (belowBid === BLOCK_IDS.RUIN_LANTERN) coralLanterns++;
+            } else if (sample.caveType === 'abandoned_mine') {
+              if (bid === BLOCK_IDS.PLANKS) minePlanks++;
+              if (bid === BLOCK_IDS.WOODEN_FENCE) mineFences++;
+              if (bid === BLOCK_IDS.TORCH) mineTorches++;
+            } else if (sample.caveType === 'dripstone_hall') {
+              if (bid === BLOCK_IDS.STALACTITE) dripStalactites++;
+            } else if (sample.caveType === 'sandstone_catacomb') {
+              if (belowBid === BLOCK_IDS.SAND) sandCaveSand++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const ct of CAVE_TYPES) {
+    assert.ok(counts[ct] > 100, `Expected cave type '${ct}' to generate > 100 voxels, got ${counts[ct]}`);
+  }
+
+  // Verify characteristic existing-block dressing for the new cave types
+  assert.ok(lushGrass > 20, `Expected underground grass in lush_oasis, got ${lushGrass}`);
+  assert.ok(lushLeaves > 10, `Expected hanging leaves in lush_oasis, got ${lushLeaves}`);
+  assert.ok(coralSubmerged > 20, `Expected underwater corals/seagrass in coral_grotto, got ${coralSubmerged}`);
+  assert.ok(coralLanterns > 2, `Expected glowing ruin lanterns in coral_grotto, got ${coralLanterns}`);
+  assert.ok(minePlanks > 30 && mineFences > 20, `Expected mine beams (${minePlanks}) & posts (${mineFences})`);
+  assert.ok(mineTorches > 5, `Expected torches in abandoned_mine, got ${mineTorches}`);
+  assert.ok(mineChests >= 1, `Expected at least 1 abandoned mine chest, got ${mineChests}`);
+  assert.ok(dripStalactites > 40, `Expected dense stalactites in dripstone_hall, got ${dripStalactites}`);
+  assert.ok(sandCaveSand > 30, `Expected sand floors in sandstone_catacomb, got ${sandCaveSand}`);
+
+  // Verify mine chest loot table populates valid survival/mining items
+  const loot = generateMineChestLoot(32, -48, seed);
+  const nonNullLoot = loot.filter((s) => s !== null);
+  assert.ok(nonNullLoot.length >= 5, 'Expected rich mining loot in abandoned mine chests');
+  assert.ok(nonNullLoot.some((s) => s!.itemId === 'torch'), 'Mine chest should include torches');
+  assert.ok(nonNullLoot.some((s) => s!.itemId === 'iron_ingot'), 'Mine chest should include iron ingots');
+});
+
+// ============================================================================
+// 12. FALLING DRIPSTONE SUPPORT COLLAPSE & BALANCED SCARCE ORE DENSITIES
+// ============================================================================
+
+test('Dripstone chains fall and shatter when upper/support block is mined, and ore densities stay realistically scarce', () => {
+  const world = new VoxelWorld(13371337, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+
+  // Build an isolated cavern test chamber in chunk (0,0) at y = 60..70
+  const tx = 6;
+  const tz = 6;
+  for (let y = 60; y <= 71; y++) {
+    world.setBlock(tx, y, tz, BLOCK_IDS.AIR, false, false);
+  }
+  world.setBlock(tx, 60, tz, BLOCK_IDS.STONE, false, false); // Cave floor
+  world.setBlock(tx, 70, tz, BLOCK_IDS.STONE, false, false); // Cave ceiling
+  world.setBlock(tx, 69, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 68, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 67, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.consumePoppedBlocks();
+
+  // Case A: Mine ceiling stone above hanging 3-block stalactite -> all 3 detach & fall
+  world.setBlock(tx, 70, tz, BLOCK_IDS.AIR, true, true);
+  assert.equal(world.getBlock(tx, 69, tz), BLOCK_IDS.AIR);
+  assert.equal(world.getBlock(tx, 68, tz), BLOCK_IDS.AIR);
+  assert.equal(world.getBlock(tx, 67, tz), BLOCK_IDS.AIR);
+  assert.equal(world.getActiveFallingBlockCount(), 3, 'All 3 hanging stalactite segments should enter freefall');
+
+  // Tick falling physics until they hit the floor at y=60 and shatter into popped drops
+  for (let i = 0; i < 60; i++) {
+    world.stepFallingBlocks(0.05);
+  }
+  assert.equal(world.getActiveFallingBlockCount(), 0, 'All falling stalactites should finish falling');
+  const poppedA = world.consumePoppedBlocks().filter((p) => p.blockId === BLOCK_IDS.STALACTITE);
+  assert.equal(poppedA.length, 3, 'All 3 fallen stalactite segments should shatter into collectible drops');
+  assert.equal(world.getBlock(tx, 61, tz), BLOCK_IDS.AIR, 'Shattered dripstone should not stack as solid blocks on floor');
+
+  // Case B: Mine top dripstone segment of a 3-block hanging chain -> remaining 2 lower segments fall
+  world.setBlock(tx, 70, tz, BLOCK_IDS.STONE, false, false);
+  world.setBlock(tx, 69, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 68, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 67, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 69, tz, BLOCK_IDS.AIR, true, true); // break upper stalactite block
+  assert.equal(world.getBlock(tx, 68, tz), BLOCK_IDS.AIR);
+  assert.equal(world.getBlock(tx, 67, tz), BLOCK_IDS.AIR);
+  assert.equal(world.getActiveFallingBlockCount(), 2, 'Lower 2 stalactite segments should detach and fall');
+  for (let i = 0; i < 60; i++) {
+    world.stepFallingBlocks(0.05);
+  }
+  const poppedB = world.consumePoppedBlocks().filter((p) => p.blockId === BLOCK_IDS.STALACTITE);
+  assert.equal(poppedB.length, 2, 'Both lower stalactite segments should shatter on landing');
+
+  // Case C: Mine floor under a 2-block rising stalagmite -> collapses cleanly
+  world.setBlock(tx, 60, tz, BLOCK_IDS.STONE, false, false);
+  world.setBlock(tx, 61, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 62, tz, BLOCK_IDS.STALACTITE, false, false);
+  world.setBlock(tx, 60, tz, BLOCK_IDS.AIR, true, true);
+  assert.equal(world.getBlock(tx, 61, tz), BLOCK_IDS.AIR);
+  assert.equal(world.getBlock(tx, 62, tz), BLOCK_IDS.AIR);
+  for (let i = 0; i < 60; i++) {
+    world.stepFallingBlocks(0.05);
+  }
+  const poppedC = world.consumePoppedBlocks().filter((p) => p.blockId === BLOCK_IDS.STALACTITE);
+  assert.equal(poppedC.length, 2, 'Unsupported stalagmite segments should fall and shatter');
+
+  // Ore scarcity sanity bounds across 49 chunks (-3..3)
+  let coal = 0;
+  let iron = 0;
+  let gold = 0;
+  let diamond = 0;
+  const chunks = 49;
+  for (let cx = -3; cx <= 3; cx++) {
+    for (let cz = -3; cz <= 3; cz++) {
+      const { blocks } = generateChunkBlocks(cx, cz, 13371337);
+      for (let i = 0; i < blocks.length; i++) {
+        if (blocks[i] === BLOCK_IDS.COAL_ORE) coal++;
+        else if (blocks[i] === BLOCK_IDS.IRON_ORE) iron++;
+        else if (blocks[i] === BLOCK_IDS.GOLD_ORE) gold++;
+        else if (blocks[i] === BLOCK_IDS.DIAMOND_ORE) diamond++;
+      }
+    }
+  }
+  assert.ok(coal / chunks >= 6 && coal / chunks <= 16, `Coal per chunk should be ~10, got ${(coal / chunks).toFixed(1)}`);
+  assert.ok(iron / chunks >= 2.5 && iron / chunks <= 9, `Iron per chunk should be ~5, got ${(iron / chunks).toFixed(1)}`);
+  assert.ok(gold / chunks >= 1.2 && gold / chunks <= 5.5, `Gold per chunk should be ~3, got ${(gold / chunks).toFixed(1)}`);
+  assert.ok(diamond / chunks >= 0.4 && diamond / chunks <= 2.2, `Diamond per chunk should be ~1, got ${(diamond / chunks).toFixed(2)}`);
+  assert.ok(diamond > 0 && diamond < gold && gold < iron && iron < coal, 'Strict rarity ordering must hold');
+});
+
+// ============================================================================
+// 13. CONNECTING STAIRS, DOUBLE STORAGE CHESTS & FLAT UNDERGROUND WATER TABLE
+// ============================================================================
+
+test('Corner stairs auto-connect (inner/outer), Double Chests merge visually & across 54 slots, and cave water has sky occlusion with no floating walls', async () => {
+  const {
+    createInitialInventory,
+    createSlotItem,
+    getDoubleChestPartnerOffset,
+    quickTransferChestSlot,
+    resolveConnectedStairUpperBoxes,
+  } = await import('./rules');
+  const { buildChunkMeshBuffers, PADDED_SIZE, paddedBlockIndex } = await import('./chunkCore');
+  const { CAVE_WATER_LEVEL, getBiomeBlend, getOceanBlend, getTerrainHeight, sampleCaveAt, sampleCaveColumnInfo } =
+    await import('./noise');
+  const { getUI } = await import('./i18n');
+
+  // 1. Connecting Corner Stairs: straight, outer corner (1 quadrant), inner corner (3-quadrant L)
+  const straight = resolveConnectedStairUpperBoxes('S', () => null);
+  assert.equal(straight.kind, 'straight');
+  assert.equal(straight.boxes.length, 1);
+  assert.deepEqual(straight.boxes[0], [0, 0.5, 0.5, 1, 1, 1]);
+
+  // Outer corner: S stair with an E stair behind it at (0, +1) -> SE quadrant only [0.5,0.5,0.5 .. 1,1,1]
+  const outer = resolveConnectedStairUpperBoxes('S', (dx, dz) => (dx === 0 && dz === 1 ? 'E' : null));
+  assert.equal(outer.kind, 'outer');
+  assert.equal(outer.boxes.length, 1);
+  assert.deepEqual(outer.boxes[0], [0.5, 0.5, 0.5, 1, 1, 1]);
+
+  // Inner corner: S stair with an E stair in front of it at (0, -1) -> back half + NE quadrant
+  const inner = resolveConnectedStairUpperBoxes('S', (dx, dz) => (dx === 0 && dz === -1 ? 'E' : null));
+  assert.equal(inner.kind, 'inner');
+  assert.equal(inner.boxes.length, 2);
+  assert.deepEqual(inner.boxes[1], [0.5, 0.5, 0, 1, 1, 0.5]);
+
+  // 2. Double Chest partner offsets are exact opposites for all 4 facings
+  for (const f of ['N', 'S', 'E', 'W'] as const) {
+    const [lx, lz] = getDoubleChestPartnerOffset(f, 'left');
+    const [rx, rz] = getDoubleChestPartnerOffset(f, 'right');
+    assert.equal(lx, -rx, `Left/right X offsets must cancel for facing ${f}`);
+    assert.equal(lz, -rz, `Left/right Z offsets must cancel for facing ${f}`);
+    assert.equal(Math.abs(lx) + Math.abs(lz), 1, `Partner must be orthogonally adjacent for facing ${f}`);
+  }
+
+  // 3. Double Chest 54-slot Shift+Click quick transfer
+  const doubleSlots = new Array(54).fill(null);
+  doubleSlots[40] = createSlotItem('diamond', 6);
+  const playerInv = createInitialInventory();
+  const movedOut = quickTransferChestSlot(doubleSlots, playerInv, 'chest', 40);
+  assert.equal(movedOut.moved, true);
+  assert.equal(movedOut.chestSlots.length, 54);
+  assert.equal(movedOut.chestSlots[40], null);
+  assert.equal(movedOut.playerSlots[0]?.itemId, 'diamond');
+  assert.equal(movedOut.playerSlots[0]?.count, 6);
+
+  const movedBack = quickTransferChestSlot(movedOut.chestSlots, movedOut.playerSlots, 'player', 0);
+  assert.equal(movedBack.moved, true);
+  assert.equal(movedBack.chestSlots.length, 54);
+  assert.equal(movedBack.chestSlots[0]?.itemId, 'diamond');
+  assert.equal(movedBack.playerSlots[0], null);
+
+  // 4. Breaking one half of a paired Double Chest cleanly unpairs the surviving half
+  const world = new VoxelWorld(13371337, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+  world.setBlock(4, 55, 4, BLOCK_IDS.STORAGE_CHEST, true, true);
+  world.setBlock(5, 55, 4, BLOCK_IDS.STORAGE_CHEST, true, true);
+  world.setBlockMeta(4, 55, 4, { facing: 'S', chestHalf: 'left' });
+  world.setBlockMeta(5, 55, 4, { facing: 'S', chestHalf: 'right' });
+  world.setBlock(4, 55, 4, BLOCK_IDS.AIR, true, true); // break left half
+  assert.equal(world.blockMeta.get('4,55,4'), undefined);
+  assert.equal(world.blockMeta.get('5,55,4')?.chestHalf, undefined, 'Surviving chest half must unpair to single chest');
+  assert.equal(world.blockMeta.get('5,55,4')?.facing, 'S', 'Surviving chest keeps its facing');
+
+  // 5. Seamless Double Chest mesh skips shared internal wall & Water mesh includes sky occlusion
+  const paddedBlocks = new Uint8Array(PADDED_SIZE * CHUNK_HEIGHT * PADDED_SIZE);
+  const paddedSkyTop = new Uint8Array(PADDED_SIZE * PADDED_SIZE);
+  // Roof at y=20 over underground water at y=6 -> low water.sky; open sky water at (10, 6, 10) -> sky=1.0
+  paddedBlocks[paddedBlockIndex(4, 20, 4)] = BLOCK_IDS.STONE;
+  paddedBlocks[paddedBlockIndex(4, 6, 4)] = BLOCK_IDS.WATER;
+  paddedBlocks[paddedBlockIndex(10, 6, 10)] = BLOCK_IDS.WATER;
+  paddedBlocks[paddedBlockIndex(6, 12, 6)] = BLOCK_IDS.STORAGE_CHEST;
+  paddedBlocks[paddedBlockIndex(7, 12, 6)] = BLOCK_IDS.STORAGE_CHEST;
+  paddedSkyTop[(4 + 1) * PADDED_SIZE + (4 + 1)] = 20;
+  paddedSkyTop[(10 + 1) * PADDED_SIZE + (10 + 1)] = 0;
+
+  const meshRes = buildChunkMeshBuffers({
+    cx: 0,
+    cz: 0,
+    seed: 1,
+    paddedBlocks,
+    paddedSkyTop,
+    neighborLoadedMask: 15,
+    atlasLayout: { tileSize: 64, pad: 4, gridCols: 8, atlasPx: 576 },
+    snowLayers: [],
+    blockMeta: [
+      [6, 12, 6, 'S', false, undefined, undefined, 'left'],
+      [7, 12, 6, 'S', false, undefined, undefined, 'right'],
+    ],
+    grazed: [],
+  });
+  assert.ok(meshRes.opaque && meshRes.opaque.pos.length > 0, 'Double chest should emit opaque mesh');
+  assert.ok(meshRes.water && meshRes.water.sky.length === meshRes.water.pos.length / 3, 'Water mesh must emit matching sky attribute');
+  const minSky = Math.min(...Array.from(meshRes.water!.sky));
+  const maxSky = Math.max(...Array.from(meshRes.water!.sky));
+  assert.ok(minSky < 0.25 && maxSky > 0.9, `Expected dark underground water sky (${minSky}) & bright open-sky water (${maxSky})`);
+
+  // 6. Unified flat cave water table: no natural cave has water at wy > CAVE_WATER_LEVEL or dry air at wy <= CAVE_WATER_LEVEL
+  for (let wx = -48; wx <= 48; wx += 3) {
+    for (let wz = -48; wz <= 48; wz += 3) {
+      const h = getTerrainHeight(wx, wz, 13371337);
+      const bi = getBiomeBlend(wx, wz, 13371337);
+      const oc = getOceanBlend(wx, wz, 13371337);
+      const col = sampleCaveColumnInfo(wx, wz, h, oc, 13371337, bi);
+      for (let wy = 2; wy <= Math.min(20, h - 3); wy++) {
+        const s = sampleCaveAt(wx, wy, wz, h, oc, 13371337, bi, col);
+        if (!s.carved || s.caveType === 'abandoned_mine') continue;
+        assert.equal(
+          s.hasAquiferWater,
+          wy <= CAVE_WATER_LEVEL,
+          `Cave water table must be uniformly flat at y <= ${CAVE_WATER_LEVEL} (saw y=${wy}, type=${s.caveType}, water=${s.hasAquiferWater})`
+        );
+      }
+    }
+  }
+
+  // 7. Double Chest DE/EN UI labels exist
+  assert.ok(getUI('de').doubleChestTitle.length > 0 && getUI('de').hintDoubleChest.length > 0);
+  assert.ok(getUI('en').doubleChestTitle.length > 0 && getUI('en').hintDoubleChest.length > 0);
 });

@@ -29,6 +29,7 @@ interface ChestModalProps {
   icons: Record<string, string>;
   mode: GameMode;
   language: Language;
+  chestKind?: 'treasure' | 'storage';
   activeHotbarIndex?: number;
   keyBindings?: KeyBindings;
   onUpdateChest: (next: SlotArray) => void;
@@ -49,6 +50,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
   icons,
   mode,
   language,
+  chestKind = 'treasure',
   activeHotbarIndex = 0,
   keyBindings = DEFAULT_KEY_BINDINGS,
   onUpdateChest,
@@ -66,9 +68,11 @@ export const ChestModal: React.FC<ChestModalProps> = ({
   const [hoveredTarget, setHoveredTarget] = useState<ChestHoveredTarget>(null);
   const [tooltipItemId, setTooltipItemId] = useState<string | null>(null);
 
+  const chestCapacity = chestSlots.length >= 54 ? 54 : 27;
+  const isDouble = chestCapacity === 54;
   const normalizedChest = useMemo<SlotArray>(
-    () => Array.from({ length: 27 }, (_, i) => chestSlots[i] ?? null),
-    [chestSlots]
+    () => Array.from({ length: chestCapacity }, (_, i) => chestSlots[i] ?? null),
+    [chestSlots, chestCapacity]
   );
 
   const liveHoveredSlot: InventorySlot | null =
@@ -246,10 +250,20 @@ export const ChestModal: React.FC<ChestModalProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2.5 pb-3 mb-3 border-b border-white/10">
           <div>
             <h2 className="font-display text-xl sm:text-2xl font-bold tracking-wide text-amber-100">
-              {ui.chestTitle}
+              {isDouble
+                ? ui.doubleChestTitle
+                : chestKind === 'storage'
+                ? ui.storageChestTitle
+                : ui.chestTitle}
             </h2>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              {isEmpty ? ui.chestEmpty : ui.chestSubtitle}
+              {isEmpty
+                ? ui.chestEmpty
+                : isDouble
+                ? ui.doubleChestSubtitle
+                : chestKind === 'storage'
+                ? ui.storageChestSubtitle
+                : ui.chestSubtitle}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -310,6 +324,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
           language={language}
           keyBindings={keyBindings}
           idleText={ui.clickToTake}
+          stacked
         />
 
         <ItemTooltip

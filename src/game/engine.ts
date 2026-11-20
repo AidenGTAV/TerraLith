@@ -23,6 +23,10 @@ import {
   SPRINT_SPEED,
   WALK_SPEED,
   WATER_LEVEL,
+  isChestBlock,
+  isDoorOrGateBlock,
+  isSlabBlock,
+  isStairBlock,
   type BlockId,
   type GameMode,
   type GameSettings,
@@ -31,7 +35,7 @@ import {
   type WeatherId,
 } from './constants';
 import { formatBoatHint, isActionHeldInSet, matchesAction, normalizeKeyBindings } from './keybindings';
-import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, clamp } from './noise';
+import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, sampleCaveAt, clamp } from './noise';
 import {
   BOW_MIN_CHARGE,
   CACTUS_CONTACT_DAMAGE,
@@ -60,18 +64,24 @@ import {
   damageEquippedArmor,
   damageToolInSlot,
   doesPlayerAabbOverlapBlock,
+  evaluateShieldBlock,
   extractDropFromSlot,
   findTouchingCactus,
   generateBuriedTreasureChestLoot,
+  generateMineChestLoot,
   generateSunkenRuinChestLoot,
   getBlockDrop,
   getBuriedTreasureSiteForRuin,
+  getDoubleChestPartnerOffset,
   getMeleeDamage,
   getMiningDuration,
   getSnowLayerHeight,
   hasSneakGroundSupport,
+  isDoorSupportedOn,
   isEdibleNow,
+  isLadderSupportedOn,
   isTorchSupportedOn,
+  normalizeCardinalFacing,
   pickWeatherIntensity,
   resolveSneakAxisMove,
   stepBoatPhysics,
@@ -79,8 +89,10 @@ import {
   stepDrowningVitals,
   stepEatingProgress,
   stepFurnace,
+  stepLadderClimbVelocity,
   stepSurvivalVitals,
   type ArmorSlots,
+  type BlockMeta,
   type BoatPhysicsState,
   type FurnaceFacing,
   type FurnaceState,
@@ -90,6 +102,7 @@ import {
 } from './rules';
 import {
   getBiomeLabel,
+  getCaveTypeLabel,
   getItemName,
   getUI,
   getWeatherLabel,
@@ -194,6 +207,7 @@ const _colEmber = new THREE.Color(0xff9234);
 const _colSmoke = new THREE.Color(0x525760);
 const _colWoodSnap = new THREE.Color(0xb8864e);
 const _colFoodCrumb = new THREE.Color(0xd97706);
+const _colShieldSpark = new THREE.Color(0xfef08a);
 
 export type PlayState = 'title' | 'playing' | 'paused' | 'gameover';
 
@@ -221,6 +235,7 @@ export interface EngineTelemetry {
   pos: [number, number, number];
   chunk: [number, number];
   biome: string;
+  caveLabel?: string | null;
   weatherId: WeatherId;
   weatherLabel: string;
   weatherIntensity: number;
@@ -251,6 +266,7 @@ export interface EngineTelemetry {
   miningProgress: number;
   eatProgress: number;
   bowDrawProgress: number;
+  isBlockingShield: boolean;
   arrowCount: number;
   targetInteractionHint: string | null;
   activeTreasureMap: TreasureMapTelemetry | null;
@@ -267,7 +283,7 @@ export type EngineSignal =
   | { type: 'openCraftingTable' }
   | { type: 'openFurnace'; posKey: string }
   | { type: 'furnaceUpdated'; posKey: string; state: FurnaceState }
-  | { type: 'openChest'; posKey: string; slots: SlotArray }
+  | { type: 'openChest'; posKey: string; slots: SlotArray; chestKind?: 'treasure' | 'storage' }
   | { type: 'chestUpdated'; posKey: string; slots: SlotArray };
 
 function detectSoftwareGl(): boolean {
@@ -384,6 +400,10 @@ export class TerraLithEngine {
   private isDrawingBow = false;
   private bowSlotIndex = -1;
   private bowNoArrowToastCooldown = 0;
+  private isBlockingShield = false;
+  private shieldRaiseBlend = 0;
+  private shieldImpactPulse = 0;
+  private ladderClimbDist = 0;
   private walkBobPhase = 0;
   private swimAnimPhase = 0;
   private cameraShake = 0;
@@ -459,6 +479,7 @@ export class TerraLithEngine {
   private activeFurnaceKey: string | null = null;
   private chests = new Map<string, SlotArray>();
   private activeChestKey: string | null = null;
+  private activeChestPartnerKey: string | null = null;
   private droppedTreasureTargets = new WeakMap<THREE.Object3D, TreasureTarget>();
   private furnaceParticleTimer = 0;
   private furnaceUiSyncTimer = 0;
@@ -758,6 +779,7 @@ export class TerraLithEngine {
       syncCenterZ?: number;
       waterLevels?: Array<[string, number]>;
       coveredPlants?: Array<[string, number]>;
+      blockMeta?: Array<[string, BlockMeta]>;
     }
   ): void {
     this.seed = seed;
@@ -786,6 +808,9 @@ export class TerraLithEngine {
     }
     if (torchFacings && torchFacings.length > 0) {
       this.world.loadTorchFacings(torchFacings);
+    }
+    if (opts?.blockMeta && opts.blockMeta.length > 0) {
+      this.world.loadBlockMeta(opts.blockMeta);
     }
     if (opts?.waterLevels && opts.waterLevels.length > 0) {
       this.world.loadWaterLevels(opts.waterLevels);
@@ -825,6 +850,9 @@ export class TerraLithEngine {
       if (this.chests.has(info.key)) continue;
       if (info.kind === 'ruin' && info.ruinX !== undefined && info.ruinZ !== undefined) {
         this.chests.set(info.key, generateSunkenRuinChestLoot(info.ruinX, info.ruinZ, this.seed));
+      } else if (info.kind === 'mine') {
+        const [cx, , cz] = info.key.split(',').map(Number);
+        this.chests.set(info.key, generateMineChestLoot(cx || 0, cz || 0, this.seed));
       } else {
         const [cx, , cz] = info.key.split(',').map(Number);
         this.chests.set(info.key, generateBuriedTreasureChestLoot(cx || 0, cz || 0, this.seed));
@@ -1084,6 +1112,7 @@ export class TerraLithEngine {
     this.activeFurnaceKey = null;
     this.chests.clear();
     this.activeChestKey = null;
+    this.activeChestPartnerKey = null;
     this.heldTorchLight.intensity = 0;
     this.syncGeneratedChests();
     if (mode === 'creative') {
@@ -1161,6 +1190,7 @@ export class TerraLithEngine {
       syncCenterZ: save.player.z,
       waterLevels: save.waterLevels,
       coveredPlants: save.coveredPlants,
+      blockMeta: save.blockMeta,
     });
     this.furnaces.clear();
     this.activeFurnaceKey = null;
@@ -1178,6 +1208,7 @@ export class TerraLithEngine {
     }
     this.chests.clear();
     this.activeChestKey = null;
+    this.activeChestPartnerKey = null;
     if (save.chests) {
       for (const [posKey, cSlots] of Object.entries(save.chests)) {
         this.chests.set(posKey, cloneSlots(cSlots));
@@ -1318,6 +1349,7 @@ export class TerraLithEngine {
       snowLayers: this.world.exportSnowLayers(),
       coveredPlants: this.world.exportCoveredPlants(),
       torchFacings: this.world.exportTorchFacings(),
+      blockMeta: this.world.exportBlockMeta(),
       waterLevels: this.world.exportWaterLevels(),
       furnaces: furnacesRecord,
       chests: chestsRecord,
@@ -1515,6 +1547,18 @@ export class TerraLithEngine {
 
   public setChestSlots(posKey: string, slots: SlotArray): void {
     const cloned = cloneSlots(slots);
+    if (cloned.length >= 54 && this.activeChestKey === posKey && this.activeChestPartnerKey) {
+      const leftSlots = cloneSlots(cloned.slice(0, 27));
+      const rightSlots = cloneSlots(cloned.slice(27, 54));
+      this.chests.set(this.activeChestKey, leftSlots);
+      this.chests.set(this.activeChestPartnerKey, rightSlots);
+      this.onStateSignal({
+        type: 'chestUpdated',
+        posKey,
+        slots: [...leftSlots, ...rightSlots],
+      });
+      return;
+    }
     this.chests.set(posKey, cloned);
     if (this.activeChestKey === posKey) {
       this.onStateSignal({ type: 'chestUpdated', posKey, slots: cloned });
@@ -1523,6 +1567,7 @@ export class TerraLithEngine {
 
   public closeActiveChest(): void {
     this.activeChestKey = null;
+    this.activeChestPartnerKey = null;
   }
 
   public getSettings(): GameSettings {
@@ -1779,6 +1824,10 @@ export class TerraLithEngine {
             model.scale.setScalar(0.82);
             this.heldItemHolder.position.set(-0.08, 0.02, -0.10);
             this.heldItemHolder.rotation.set(-0.05, -0.44, 0.24);
+          } else if (def?.toolKind === 'shield') {
+            model.scale.setScalar(0.88);
+            this.heldItemHolder.position.set(-0.06, -0.02, -0.10);
+            this.heldItemHolder.rotation.set(0.06, -0.36, 0.08);
           } else if (slot.itemId === 'torch') {
             model.scale.setScalar(0.76);
             this.heldItemHolder.position.set(-0.04, 0.06, -0.08);
@@ -1820,6 +1869,10 @@ export class TerraLithEngine {
           rigModel.scale.setScalar(0.95);
           rigModel.rotation.set(Math.PI * 0.46, 0, 0.06);
           rigModel.position.set(0.02, -0.08, -0.14);
+        } else if (def?.toolKind === 'shield') {
+          rigModel.scale.setScalar(0.96);
+          rigModel.rotation.set(0.08, 0.25, 0);
+          rigModel.position.set(-0.02, -0.04, -0.14);
         } else if (slot.itemId === 'torch') {
           rigModel.scale.setScalar(0.86);
           rigModel.rotation.set(-0.22, 0.1, 0);
@@ -2274,7 +2327,7 @@ export class TerraLithEngine {
       this.gameMode === 'creative',
       this.renderScale,
       (itemId) => createItemModel(itemId, this.atlas),
-      (dmg, sourcePos) => this.damagePlayer(dmg, sourcePos),
+      (dmg, sourcePos) => this.damagePlayer(dmg, sourcePos, 'melee'),
       this.ridingBoatId !== null,
       (origin, dir, speed, damage, agentId) => {
         this.projectiles.spawnArrow({
@@ -2299,7 +2352,7 @@ export class TerraLithEngine {
       isCreative: this.gameMode === 'creative',
       particles: this.particles,
       audio: this.audio,
-      onHitPlayer: (dmg, sourcePos) => this.damagePlayer(dmg, sourcePos),
+      onHitPlayer: (dmg, sourcePos) => this.damagePlayer(dmg, sourcePos, 'arrow'),
       onPickupArrow: () => {
         if (this.gameMode === 'creative') return true;
         const added = addItemToInventory(this.slots, 'arrow', 1);
@@ -2455,6 +2508,10 @@ export class TerraLithEngine {
     const feetInWater = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.15, this.playerPos.z);
     const waistInWater = this.world.isWater(this.playerPos.x, this.playerPos.y + 0.72, this.playerPos.z);
     const inWater = feetInWater || waistInWater;
+    const onLadder =
+      !this.flying &&
+      (this.world.getBlock(this.playerPos.x, this.playerPos.y + 0.12, this.playerPos.z) === BLOCK_IDS.LADDER ||
+        this.world.getBlock(this.playerPos.x, this.playerPos.y + 0.95, this.playerPos.z) === BLOCK_IDS.LADDER);
     const sneaking = !this.flying && this.isActionHeld('sneak');
 
     const wantSprint =
@@ -2463,7 +2520,7 @@ export class TerraLithEngine {
       !sneaking &&
       moveLen > 0 &&
       canSprintWithHunger(this.hunger, this.gameMode === 'creative');
-    this.sprinting = wantSprint && !this.isEatingActive && !this.isDrawingBow;
+    this.sprinting = wantSprint && !this.isEatingActive && !this.isDrawingBow && !this.isBlockingShield && !onLadder;
     if (!wantSprint) {
       this.doubleTapSprinting = false;
     }
@@ -2532,7 +2589,7 @@ export class TerraLithEngine {
       this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, Math.min(1, dt * 10));
       this.camera.updateProjectionMatrix();
     }
-    if (this.isEatingActive || this.isDrawingBow) {
+    if (this.isEatingActive || this.isDrawingBow || this.isBlockingShield) {
       this.sprinting = false;
     }
     let speed = this.flying
@@ -2545,10 +2602,15 @@ export class TerraLithEngine {
     if (inWater && !this.flying) {
       speed *= waistInWater ? 0.65 : 0.8;
     }
+    if (onLadder) {
+      speed *= 0.68;
+    }
     if (this.isEatingActive && !this.flying) {
       speed *= 0.52;
     } else if (this.isDrawingBow && !this.flying) {
       speed *= 0.62;
+    } else if (this.isBlockingShield && !this.flying) {
+      speed *= 0.55;
     }
 
     this.playerVel.x = THREE.MathUtils.lerp(
@@ -2568,6 +2630,20 @@ export class TerraLithEngine {
       if (this.isActionHeld('sneak')) vy -= FLY_SPEED * 0.75;
       this.playerVel.y = THREE.MathUtils.lerp(this.playerVel.y, vy, Math.min(1, dt * 10));
       this.fallPeakY = this.playerPos.y;
+    } else if (onLadder) {
+      this.fallPeakY = this.playerPos.y;
+      const climbingUp = this.isActionHeld('jump') || movingForward;
+      this.playerVel.y = stepLadderClimbVelocity({
+        climbingUp,
+        holdingSneak: sneaking,
+        currentVy: this.playerVel.y,
+        dt,
+      });
+      this.ladderClimbDist += Math.abs(this.playerVel.y) * dt;
+      if (this.ladderClimbDist >= 0.9) {
+        this.ladderClimbDist = 0;
+        this.audio.playFootstep('wood', 0);
+      }
     } else if (inWater) {
       // Smooth swimming & buoyancy physics
       this.fallPeakY = this.playerPos.y;
@@ -2978,6 +3054,10 @@ export class TerraLithEngine {
       rArmZ = -0.06;
       lArmX = -1.35 + this.pitch * 0.55;
       lArmZ = 0.25 + this.bowDrawProgress * 0.2;
+    } else if (this.shieldRaiseBlend > 0.05) {
+      const sb = this.shieldRaiseBlend;
+      rArmX = THREE.MathUtils.lerp(rArmX, -1.18 + this.pitch * 0.35 + this.shieldImpactPulse * 0.22, sb);
+      rArmZ = THREE.MathUtils.lerp(rArmZ, -0.42, sb);
     } else if (swing > 0.02) {
       rArmX = -0.95 - swing * 0.92;
       rArmZ = 0.14 + swing * 0.22;
@@ -3124,7 +3204,8 @@ export class TerraLithEngine {
   private collidesAt(x: number, y: number, z: number): boolean {
     const minX = Math.floor(x - PLAYER_RADIUS);
     const maxX = Math.floor(x + PLAYER_RADIUS);
-    const minY = Math.floor(y);
+    // Start at floor(y) - 1 so 1.55m-tall fences & closed fence gates block jumping over them
+    const minY = Math.max(0, Math.floor(y) - 1);
     const maxY = Math.floor(y + PLAYER_HEIGHT - 0.05);
     const minZ = Math.floor(z - PLAYER_RADIUS);
     const maxZ = Math.floor(z + PLAYER_RADIUS);
@@ -3134,7 +3215,8 @@ export class TerraLithEngine {
           const bid = this.world.getBlock(bx, by, bz);
           if (bid === BLOCK_IDS.AIR || bid === BLOCK_IDS.WATER || !BLOCKS[bid]?.solid) continue;
           const layers = bid === BLOCK_IDS.SNOW_LAYER ? this.world.getSnowLayers(bx, by, bz) : 1;
-          if (doesPlayerAabbOverlapBlock(x, y, z, PLAYER_RADIUS, PLAYER_HEIGHT, bx, by, bz, bid, 0, layers)) {
+          const meta = this.world.blockMeta.get(`${bx},${by},${bz}`);
+          if (doesPlayerAabbOverlapBlock(x, y, z, PLAYER_RADIUS, PLAYER_HEIGHT, bx, by, bz, bid, 0, layers, meta)) {
             return true;
           }
         }
@@ -3143,8 +3225,81 @@ export class TerraLithEngine {
     return false;
   }
 
-  private damagePlayer(dmg: number, sourcePos: THREE.Vector3, cause: 'generic' | 'cactus' = 'generic'): void {
-    if (this.gameMode === 'creative' || this.playState !== 'playing') return;
+  private damagePlayer(
+    dmg: number,
+    sourcePos: THREE.Vector3,
+    cause: 'generic' | 'melee' | 'arrow' | 'cactus' = 'generic'
+  ): boolean {
+    if (this.gameMode === 'creative' || this.playState !== 'playing') return false;
+
+    // Active Shield Block Evaluation (blocks frontal skeleton arrows & zombie/skeleton melee strikes)
+    const shieldRes = evaluateShieldBlock({
+      isBlocking: this.isBlockingShield,
+      playerX: this.playerPos.x,
+      playerZ: this.playerPos.z,
+      playerForwardX: -Math.sin(this.yaw),
+      playerForwardZ: -Math.cos(this.yaw),
+      sourceX: sourcePos.x,
+      sourceZ: sourcePos.z,
+      rawDamage: dmg,
+      attackKind: cause,
+    });
+
+    if (shieldRes.blocked) {
+      this.shieldImpactPulse = 1.0;
+      if (this.settings.cameraShake) this.cameraShake = Math.max(this.cameraShake, 0.24);
+      this.audio.playShieldBlock(cause === 'arrow');
+
+      // Metallic-wooden spark burst in front of the raised shield
+      const fwdX = -Math.sin(this.yaw);
+      const fwdZ = -Math.cos(this.yaw);
+      this.particles.spawnBurst(
+        this.playerPos.x + fwdX * 0.55,
+        this.playerPos.y + 1.25,
+        this.playerPos.z + fwdZ * 0.55,
+        _colShieldSpark,
+        cause === 'arrow' ? 10 : 8,
+        3.2,
+        0.075,
+        0.35
+      );
+
+      // Mild braced knockback on player
+      const push = new THREE.Vector3().subVectors(this.playerPos, sourcePos).setY(0);
+      if (push.lengthSq() > 0.001) {
+        push.normalize();
+        this.playerVel.x += push.x * 4.5 * shieldRes.knockbackScale;
+        this.playerVel.z += push.z * 4.5 * shieldRes.knockbackScale;
+      }
+
+      // Stagger & shove back melee attackers (zombies / sword skeletons)
+      if (shieldRes.staggerAttacker) {
+        let closest: (typeof this.aiManager.agents)[number] | null = null;
+        let bestD2 = 9.0;
+        for (const a of this.aiManager.agents) {
+          if (a.dead || (a.kind !== 'zombie' && a.kind !== 'skeleton')) continue;
+          const d2 = a.pos.distanceToSquared(sourcePos);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            closest = a;
+          }
+        }
+        if (closest) {
+          const shove = new THREE.Vector3().subVectors(closest.pos, this.playerPos).setY(0);
+          if (shove.lengthSq() > 0.001) {
+            shove.normalize();
+            closest.vel.x = shove.x * 5.8;
+            closest.vel.z = shove.z * 5.8;
+            closest.vel.y = Math.max(closest.vel.y, 2.4);
+          }
+          closest.attackCooldown = Math.max(closest.attackCooldown, 0.75);
+        }
+      }
+
+      this.consumeHeldToolDurability(shieldRes.durabilityCost);
+      return true;
+    }
+
     const defense = computeArmorDefense(this.armor);
     const effectiveDmg = applyArmorDamageReduction(dmg, defense);
     this.health = Math.max(0, this.health - effectiveDmg);
@@ -3177,14 +3332,18 @@ export class TerraLithEngine {
     }
 
     if (this.health <= 0) {
-      this.onDeath(cause);
+      this.onDeath(cause === 'cactus' ? 'cactus' : 'generic');
     }
+    return false;
   }
 
   private onDeath(cause: 'generic' | 'drowning' | 'cactus' = 'generic'): void {
     this.playState = 'gameover';
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
+    this.isBlockingShield = false;
+    this.shieldRaiseBlend = 0;
+    this.shieldImpactPulse = 0;
     this.resetEatingState();
     this.resetBowState();
     this.audio.updateWaterAmbience(false, false, 0);
@@ -3592,16 +3751,93 @@ export class TerraLithEngine {
         this.onStateSignal({ type: 'openFurnace', posKey });
         return;
       }
-      if (this.lastTargetHit.blockId === BLOCK_IDS.TREASURE_CHEST) {
-        const posKey = `${this.lastTargetHit.wx},${this.lastTargetHit.wy},${this.lastTargetHit.wz}`;
+      if (this.lastTargetHit.blockId === BLOCK_IDS.WOODEN_DOOR) {
+        const { wx, wy, wz } = this.lastTargetHit;
+        const posKey = `${wx},${wy},${wz}`;
+        const curMeta = this.world.blockMeta.get(posKey) ?? {};
+        const nextOpen = !curMeta.open;
+        const isTop = curMeta.half === 'top' || this.world.getBlock(wx, wy - 1, wz) === BLOCK_IDS.WOODEN_DOOR;
+        const botY = isTop ? wy - 1 : wy;
+        const topY = botY + 1;
+        const facing = curMeta.facing ?? this.world.blockMeta.get(`${wx},${botY},${wz}`)?.facing ?? 'S';
+        this.world.setBlockMeta(wx, botY, wz, { facing, open: nextOpen, half: 'bottom' });
+        if (this.world.getBlock(wx, topY, wz) === BLOCK_IDS.WOODEN_DOOR) {
+          this.world.setBlockMeta(wx, topY, wz, { facing, open: nextOpen, half: 'top' });
+        }
+        this.swingTimer = 0.16;
+        this.mouseRightDown = false;
+        _tmpVecA.set(wx + 0.5, botY + 1.0, wz + 0.5);
+        this.audio.playDoorToggle(nextOpen, _tmpVecA);
+        return;
+      }
+      if (this.lastTargetHit.blockId === BLOCK_IDS.FENCE_GATE) {
+        const { wx, wy, wz } = this.lastTargetHit;
+        const posKey = `${wx},${wy},${wz}`;
+        const curMeta = this.world.blockMeta.get(posKey) ?? {};
+        const nextOpen = !curMeta.open;
+        this.world.setBlockMeta(wx, wy, wz, { facing: curMeta.facing ?? 'S', open: nextOpen });
+        this.swingTimer = 0.16;
+        this.mouseRightDown = false;
+        _tmpVecA.set(wx + 0.5, wy + 0.5, wz + 0.5);
+        this.audio.playDoorToggle(nextOpen, _tmpVecA);
+        return;
+      }
+      if (isChestBlock(this.lastTargetHit.blockId)) {
+        const isStorage = this.lastTargetHit.blockId === BLOCK_IDS.STORAGE_CHEST;
+        const wx = this.lastTargetHit.wx;
+        const wy = this.lastTargetHit.wy;
+        const wz = this.lastTargetHit.wz;
+        const posKey = `${wx},${wy},${wz}`;
         this.syncGeneratedChests();
+
+        // Check for paired Double Storage Chest (54 combined slots = left[0..26] + right[27..53])
+        const cMeta = isStorage ? this.world.blockMeta.get(posKey) : undefined;
+        if (isStorage && (cMeta?.chestHalf === 'left' || cMeta?.chestHalf === 'right')) {
+          const [pdx, pdz] = getDoubleChestPartnerOffset(cMeta.facing, cMeta.chestHalf);
+          const px = wx + pdx;
+          const pz = wz + pdz;
+          if (this.world.getBlock(px, wy, pz) === BLOCK_IDS.STORAGE_CHEST) {
+            const partnerKey = `${px},${wy},${pz}`;
+            const leftKey = cMeta.chestHalf === 'left' ? posKey : partnerKey;
+            const rightKey = cMeta.chestHalf === 'left' ? partnerKey : posKey;
+            let leftSlots = this.chests.get(leftKey);
+            if (!leftSlots) {
+              leftSlots = createEmptyChestSlots();
+              this.chests.set(leftKey, leftSlots);
+            }
+            let rightSlots = this.chests.get(rightKey);
+            if (!rightSlots) {
+              rightSlots = createEmptyChestSlots();
+              this.chests.set(rightKey, rightSlots);
+            }
+            this.mouseRightDown = false;
+            this.activeChestKey = leftKey;
+            this.activeChestPartnerKey = rightKey;
+            this.audio.playUIClick(1);
+            this.exitPointerLock();
+            this.onStateSignal({
+              type: 'openChest',
+              posKey: leftKey,
+              slots: [...cloneSlots(leftSlots), ...cloneSlots(rightSlots)],
+              chestKind: 'storage',
+            });
+            return;
+          }
+        }
+
         let chestSlots = this.chests.get(posKey);
         if (!chestSlots) {
-          const genInfo = this.world.generatedChests.get(posKey);
-          if (genInfo?.kind === 'ruin' && genInfo.ruinX !== undefined && genInfo.ruinZ !== undefined) {
-            chestSlots = generateSunkenRuinChestLoot(genInfo.ruinX, genInfo.ruinZ, this.seed);
-          } else if (genInfo?.kind === 'buried') {
-            chestSlots = generateBuriedTreasureChestLoot(this.lastTargetHit.wx, this.lastTargetHit.wz, this.seed);
+          if (!isStorage) {
+            const genInfo = this.world.generatedChests.get(posKey);
+            if (genInfo?.kind === 'ruin' && genInfo.ruinX !== undefined && genInfo.ruinZ !== undefined) {
+              chestSlots = generateSunkenRuinChestLoot(genInfo.ruinX, genInfo.ruinZ, this.seed);
+            } else if (genInfo?.kind === 'mine') {
+              chestSlots = generateMineChestLoot(wx, wz, this.seed);
+            } else if (genInfo?.kind === 'buried') {
+              chestSlots = generateBuriedTreasureChestLoot(wx, wz, this.seed);
+            } else {
+              chestSlots = createEmptyChestSlots();
+            }
           } else {
             chestSlots = createEmptyChestSlots();
           }
@@ -3609,9 +3845,15 @@ export class TerraLithEngine {
         }
         this.mouseRightDown = false;
         this.activeChestKey = posKey;
+        this.activeChestPartnerKey = null;
         this.audio.playUIClick(1);
         this.exitPointerLock();
-        this.onStateSignal({ type: 'openChest', posKey, slots: cloneSlots(chestSlots) });
+        this.onStateSignal({
+          type: 'openChest',
+          posKey,
+          slots: cloneSlots(chestSlots),
+          chestKind: isStorage ? 'storage' : 'treasure',
+        });
         return;
       }
     }
@@ -3758,6 +4000,11 @@ export class TerraLithEngine {
       return;
     }
 
+    // Shield requires continuous RMB hold inside stepInteractionAndHand
+    if (def.toolKind === 'shield') {
+      return;
+    }
+
     // Food items require continuous RMB hold (~1.6s) inside stepInteractionAndHand
     if (def.category === 'food') {
       return;
@@ -3816,6 +4063,44 @@ export class TerraLithEngine {
         }
       }
 
+      // Stacking matching Half-Slab into a full Double Slab on top/bottom click
+      if (isSlabBlock(def.blockId) && h.blockId === def.blockId) {
+        const curMeta = this.world.blockMeta.get(`${h.wx},${h.wy},${h.wz}`);
+        const curHalf = curMeta?.half ?? 'bottom';
+        if (curHalf !== 'double' && ((curHalf === 'bottom' && h.ny > 0) || (curHalf === 'top' && h.ny < 0))) {
+          if (
+            doesPlayerAabbOverlapBlock(
+              this.playerPos.x,
+              this.playerPos.y,
+              this.playerPos.z,
+              PLAYER_RADIUS,
+              PLAYER_HEIGHT,
+              h.wx,
+              h.wy,
+              h.wz,
+              def.blockId,
+              0,
+              8,
+              { half: 'double' }
+            )
+          ) {
+            return;
+          }
+          this.world.setBlockMeta(h.wx, h.wy, h.wz, { half: 'double' });
+          this.swingTimer = 0.18;
+          _tmpVecA.set(h.wx + 0.5, h.wy + 0.5, h.wz + 0.5);
+          this.audio.playBlockHit(bDef.materialClass, 0.5, _tmpVecA);
+          this.aiManager.emitSound(_tmpVecA, 'block_place', 0.9);
+          this.playerProfile.blocksBuilt++;
+          if (this.gameMode === 'survival') {
+            this.slots = consumeItemFromSlot(this.slots, this.hotbarIndex, 1);
+            this.syncHeldItemModel();
+            this.emitInventorySignal();
+          }
+          return;
+        }
+      }
+
       // Replacing a single thin snow layer directly with another block
       const replaceThinSnow =
         def.blockId !== BLOCK_IDS.SNOW_LAYER &&
@@ -3829,8 +4114,21 @@ export class TerraLithEngine {
       const prevBlock = this.world.getBlock(px, py, pz);
       const belowBlock = this.world.getBlock(px, py - 1, pz);
 
+      // Compute horizontal facing helpers
+      const dxPl = this.playerPos.x - (px + 0.5);
+      const dzPl = this.playerPos.z - (pz + 0.5);
+      const facingTowardPlayer: FurnaceFacing =
+        Math.abs(dxPl) > Math.abs(dzPl) ? (dxPl >= 0 ? 'E' : 'W') : dzPl >= 0 ? 'S' : 'N';
+      const lookX = -Math.sin(this.yaw);
+      const lookZ = -Math.cos(this.yaw);
+      const facingLookDir: FurnaceFacing =
+        Math.abs(lookX) > Math.abs(lookZ) ? (lookX >= 0 ? 'E' : 'W') : lookZ >= 0 ? 'S' : 'N';
+
       // Dedicated Torch Placement (floor & wall attachment; never hangs from ceiling)
       let torchFacing: 'UP' | 'N' | 'S' | 'E' | 'W' | null = null;
+      let ladderFacing: 'N' | 'S' | 'E' | 'W' | null = null;
+      let pendingMeta: BlockMeta | null = null;
+
       if (def.blockId === BLOCK_IDS.TORCH) {
         if (!replaceThinSnow && h.ny < 0) return;
         const canReplaceTarget =
@@ -3845,11 +4143,85 @@ export class TerraLithEngine {
           if (!isTorchSupportedOn(h.blockId)) return;
           torchFacing = h.nx > 0 ? 'E' : h.nx < 0 ? 'W' : h.nz > 0 ? 'S' : 'N';
         }
+      } else if (def.blockId === BLOCK_IDS.LADDER) {
+        if (replaceThinSnow || h.ny !== 0) return;
+        if (prevBlock !== BLOCK_IDS.AIR || !isLadderSupportedOn(h.blockId)) return;
+        ladderFacing = h.nx > 0 ? 'E' : h.nx < 0 ? 'W' : h.nz > 0 ? 'S' : 'N';
+        pendingMeta = { facing: ladderFacing };
+      } else if (def.blockId === BLOCK_IDS.WOODEN_DOOR) {
+        if (py + 1 >= CHUNK_HEIGHT - 1) return;
+        const aboveTarget = this.world.getBlock(px, py + 1, pz);
+        if (
+          !isDoorSupportedOn(belowBlock) ||
+          !canPlaceBlockAt(def.blockId, prevBlock, belowBlock, replaceThinSnow) ||
+          (aboveTarget !== BLOCK_IDS.AIR && BLOCKS[aboveTarget]?.solid)
+        ) {
+          return;
+        }
+        pendingMeta = { facing: facingTowardPlayer, open: false, half: 'bottom' };
       } else if (!canPlaceBlockAt(def.blockId, prevBlock, belowBlock, replaceThinSnow)) {
         return;
       }
 
-      // Prevent trapping player inside solid placed block (respecting fractional snow layer height)
+      let doubleChestPartner: { x: number; y: number; z: number; meta: BlockMeta } | null = null;
+      if (isStairBlock(def.blockId)) {
+        pendingMeta = { facing: facingLookDir };
+      } else if (isSlabBlock(def.blockId)) {
+        pendingMeta = { half: h.ny < 0 ? 'top' : 'bottom' };
+      } else if (def.blockId === BLOCK_IDS.FENCE_GATE) {
+        pendingMeta = { facing: facingTowardPlayer, open: false };
+      } else if (def.blockId === BLOCK_IDS.STORAGE_CHEST) {
+        pendingMeta = { facing: facingTowardPlayer };
+        const isSneaking = isActionHeldInSet(this.keys, 'sneak', this.settings.keyBindings);
+        if (!isSneaking) {
+          const horizDirs: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+          // Pass 1: pair along existing neighbor's facing axis
+          for (const [dx, dz] of horizDirs) {
+            const nx = px + dx;
+            const nz = pz + dz;
+            if (this.world.getBlock(nx, py, nz) !== BLOCK_IDS.STORAGE_CHEST) continue;
+            const nbMeta = this.world.blockMeta.get(`${nx},${py},${nz}`);
+            if (nbMeta?.chestHalf) continue;
+            const nbFacing = normalizeCardinalFacing(nbMeta?.facing, 'S');
+            const [ldx, ldz] = getDoubleChestPartnerOffset(nbFacing, 'left');
+            if (px === nx + ldx && pz === nz + ldz) {
+              pendingMeta = { facing: nbFacing, chestHalf: 'right' };
+              doubleChestPartner = { x: nx, y: py, z: nz, meta: { ...nbMeta, facing: nbFacing, chestHalf: 'left' } };
+              break;
+            }
+            if (px === nx - ldx && pz === nz - ldz) {
+              pendingMeta = { facing: nbFacing, chestHalf: 'left' };
+              doubleChestPartner = { x: nx, y: py, z: nz, meta: { ...nbMeta, facing: nbFacing, chestHalf: 'right' } };
+              break;
+            }
+          }
+          // Pass 2: pair along player's facing axis if neighbor was rotated differently
+          if (!doubleChestPartner) {
+            const [ldx, ldz] = getDoubleChestPartnerOffset(facingTowardPlayer, 'left');
+            for (const [dx, dz] of horizDirs) {
+              const nx = px + dx;
+              const nz = pz + dz;
+              if (this.world.getBlock(nx, py, nz) !== BLOCK_IDS.STORAGE_CHEST) continue;
+              const nbMeta = this.world.blockMeta.get(`${nx},${py},${nz}`);
+              if (nbMeta?.chestHalf) continue;
+              if (px === nx + ldx && pz === nz + ldz) {
+                pendingMeta = { facing: facingTowardPlayer, chestHalf: 'right' };
+                doubleChestPartner = { x: nx, y: py, z: nz, meta: { ...nbMeta, facing: facingTowardPlayer, chestHalf: 'left' } };
+                break;
+              }
+              if (px === nx - ldx && pz === nz - ldz) {
+                pendingMeta = { facing: facingTowardPlayer, chestHalf: 'left' };
+                doubleChestPartner = { x: nx, y: py, z: nz, meta: { ...nbMeta, facing: facingTowardPlayer, chestHalf: 'right' } };
+                break;
+              }
+            }
+          }
+        }
+      } else if (def.blockId === BLOCK_IDS.TREASURE_CHEST) {
+        pendingMeta = { facing: facingTowardPlayer };
+      }
+
+      // Prevent trapping player inside solid placed block (respecting fractional snow layer, slab, stair, door height)
       if (bDef?.solid) {
         const placeLayers = def.blockId === BLOCK_IDS.SNOW_LAYER ? 1 : 8;
         if (
@@ -3864,7 +4236,8 @@ export class TerraLithEngine {
             pz,
             def.blockId,
             0,
-            placeLayers
+            placeLayers,
+            pendingMeta ?? undefined
           )
         ) {
           return;
@@ -3876,21 +4249,29 @@ export class TerraLithEngine {
       } else if (def.blockId === BLOCK_IDS.TORCH && torchFacing) {
         this.world.blockMeta.set(`${px},${py},${pz}`, { facing: torchFacing });
         this.world.setBlock(px, py, pz, BLOCK_IDS.TORCH, true, true);
+      } else if (def.blockId === BLOCK_IDS.WOODEN_DOOR && pendingMeta) {
+        this.world.blockMeta.set(`${px},${py},${pz}`, { ...pendingMeta, half: 'bottom' });
+        this.world.setBlock(px, py, pz, BLOCK_IDS.WOODEN_DOOR, true, true);
+        this.world.blockMeta.set(`${px},${py + 1},${pz}`, { ...pendingMeta, half: 'top' });
+        this.world.setBlock(px, py + 1, pz, BLOCK_IDS.WOODEN_DOOR, true, true);
       } else {
+        if (pendingMeta) {
+          this.world.blockMeta.set(`${px},${py},${pz}`, pendingMeta);
+        }
         this.world.setBlock(px, py, pz, def.blockId, true, true);
+        if (doubleChestPartner) {
+          this.world.setBlockMeta(
+            doubleChestPartner.x,
+            doubleChestPartner.y,
+            doubleChestPartner.z,
+            doubleChestPartner.meta
+          );
+        }
       }
       if (def.blockId === BLOCK_IDS.FURNACE) {
-        const dx = this.playerPos.x - (px + 0.5);
-        const dz = this.playerPos.z - (pz + 0.5);
-        let facing: FurnaceFacing = 'S';
-        if (Math.abs(dx) > Math.abs(dz)) {
-          facing = dx >= 0 ? 'E' : 'W';
-        } else {
-          facing = dz >= 0 ? 'S' : 'N';
-        }
-        const fState = createFurnaceState(facing);
+        const fState = createFurnaceState(facingTowardPlayer);
         this.furnaces.set(`${px},${py},${pz}`, fState);
-        this.world.setBlockMeta(px, py, pz, { facing, lit: false });
+        this.world.setBlockMeta(px, py, pz, { facing: facingTowardPlayer, lit: false });
       }
       this.swingTimer = 0.18;
       _tmpVecA.set(px + 0.5, py + 0.5, pz + 0.5);
@@ -3941,6 +4322,12 @@ export class TerraLithEngine {
         const [tipX, tipY, tipZ] = this.world.getTorchTipPosition(hit.wx, hit.wy, hit.wz);
         this.highlightMesh.position.set(tipX, tipY - 0.32, tipZ);
         this.highlightMesh.scale.set(hScale * 0.28, hScale * 0.72, hScale * 0.28);
+      } else if (isSlabBlock(hit.blockId)) {
+        const slabHalf = this.world.blockMeta.get(`${hit.wx},${hit.wy},${hit.wz}`)?.half ?? 'bottom';
+        const sH = slabHalf === 'double' ? 1.0 : 0.5;
+        const sY = slabHalf === 'top' ? hit.wy + 0.75 : hit.wy + sH * 0.5;
+        this.highlightMesh.position.set(hit.wx + 0.5, sY, hit.wz + 0.5);
+        this.highlightMesh.scale.set(hScale, hScale * sH, hScale);
       } else {
         const hitHeightFrac =
           hit.blockId === BLOCK_IDS.SNOW_LAYER
@@ -3956,6 +4343,13 @@ export class TerraLithEngine {
         this.targetInteractionHint = ui.hintFurnace;
       } else if (hit.blockId === BLOCK_IDS.TREASURE_CHEST) {
         this.targetInteractionHint = ui.hintChest;
+      } else if (hit.blockId === BLOCK_IDS.STORAGE_CHEST) {
+        const chestMeta = this.world.blockMeta.get(`${hit.wx},${hit.wy},${hit.wz}`);
+        this.targetInteractionHint = chestMeta?.chestHalf ? ui.hintDoubleChest : ui.hintStorageChest;
+      } else if (hit.blockId === BLOCK_IDS.WOODEN_DOOR) {
+        this.targetInteractionHint = ui.hintDoor;
+      } else if (hit.blockId === BLOCK_IDS.FENCE_GATE) {
+        this.targetInteractionHint = ui.hintGate;
       } else {
         const heldId = this.slots[this.hotbarIndex]?.itemId;
         if (heldId === 'water_bucket') {
@@ -3968,6 +4362,8 @@ export class TerraLithEngine {
             this.world.getWaterLevel(wHit.wx, wHit.wy, wHit.wz) === WATER_LEVEL_SOURCE
               ? ui.hintBucketScoop
               : null;
+        } else if (heldId === 'shield' && !this.isBlockingShield) {
+          this.targetInteractionHint = ui.hintShieldBlock;
         } else {
           this.targetInteractionHint = null;
         }
@@ -3985,6 +4381,8 @@ export class TerraLithEngine {
           this.world.getWaterLevel(wHit.wx, wHit.wy, wHit.wz) === WATER_LEVEL_SOURCE
             ? ui.hintBucketScoop
             : null;
+      } else if (heldId === 'shield' && !this.isBlockingShield) {
+        this.targetInteractionHint = ui.hintShieldBlock;
       } else {
         this.targetInteractionHint = null;
       }
@@ -4052,7 +4450,8 @@ export class TerraLithEngine {
           !sneaking &&
           (hit.blockId === BLOCK_IDS.CRAFTING_TABLE ||
             hit.blockId === BLOCK_IDS.FURNACE ||
-            hit.blockId === BLOCK_IDS.TREASURE_CHEST)
+            isChestBlock(hit.blockId) ||
+            isDoorOrGateBlock(hit.blockId))
       );
     const activeSlot = this.slots[this.hotbarIndex];
     const canEatNow =
@@ -4143,7 +4542,17 @@ export class TerraLithEngine {
     this.bowDrawProgress = bowStep.progress;
     this.isDrawingBow = canDrawBow && this.bowDrawProgress > 0;
 
-    // First-person Hand & Held Item Motion (substantial framing + crisp chop/swing/eat/bow draw)
+    // Continuous Held-to-Block Shield Loop (hold RMB with Shield to raise frontal defense)
+    const holdingShield = activeSlot?.itemId === 'shield';
+    this.isBlockingShield = this.mouseRightDown && !aimingInteractive && holdingShield && this.ridingBoatId === null;
+    this.shieldRaiseBlend = THREE.MathUtils.lerp(
+      this.shieldRaiseBlend,
+      this.isBlockingShield ? 1 : 0,
+      Math.min(1, dt * 14)
+    );
+    this.shieldImpactPulse = Math.max(0, this.shieldImpactPulse - dt * 5.2);
+
+    // First-person Hand & Held Item Motion (substantial framing + crisp chop/swing/eat/bow draw/shield brace)
     const speed = Math.hypot(this.playerVel.x, this.playerVel.z);
     const swayX = Math.cos(this.walkBobPhase) * 0.018 * Math.min(1, speed / WALK_SPEED);
     const swayY = Math.abs(Math.sin(this.walkBobPhase)) * -0.02 * Math.min(1, speed / WALK_SPEED);
@@ -4208,13 +4617,28 @@ export class TerraLithEngine {
       return;
     }
 
+    if (holdingShield) {
+      const sb = this.shieldRaiseBlend;
+      const imp = this.shieldImpactPulse;
+      this.heldItemHolder.position.set(
+        THREE.MathUtils.lerp(-0.06, -0.22, sb),
+        THREE.MathUtils.lerp(-0.02, 0.08, sb) - imp * 0.03,
+        THREE.MathUtils.lerp(-0.10, -0.02, sb) + imp * 0.08
+      );
+      this.heldItemHolder.rotation.set(
+        THREE.MathUtils.lerp(0.06, -0.04, sb) + imp * 0.16,
+        THREE.MathUtils.lerp(-0.36, -0.08, sb),
+        THREE.MathUtils.lerp(0.08, 0.16, sb) - imp * 0.10
+      );
+    }
+
     const baseX = isEmpty ? 0.46 : 0.39;
     const baseY = isEmpty ? -0.34 : -0.33;
     const baseZ = isEmpty ? -0.44 : -0.54;
 
     this.handRoot.position.set(
-      baseX + swayX - activeSwing * 0.16 - eatAmt * 0.24 - drawAmt * 0.14 + drawTremor,
-      baseY + swayY + idleY - activeSwing * 0.09 + eatAmt * 0.17 + drawAmt * 0.11,
+      baseX + swayX * (1 - this.shieldRaiseBlend * 0.7) - activeSwing * 0.16 - eatAmt * 0.24 - drawAmt * 0.14 + drawTremor,
+      baseY + (swayY + idleY) * (1 - this.shieldRaiseBlend * 0.65) - activeSwing * 0.09 + eatAmt * 0.17 + drawAmt * 0.11,
       baseZ - activeSwing * 0.18 + eatAmt * 0.14 + drawAmt * 0.12
     );
     this.handRoot.rotation.set(
@@ -4377,11 +4801,22 @@ export class TerraLithEngine {
         this.activeFurnaceKey = null;
       }
     }
-    const brokenChest = hit.blockId === BLOCK_IDS.TREASURE_CHEST ? this.chests.get(posKey) : undefined;
-    if (hit.blockId === BLOCK_IDS.TREASURE_CHEST) {
+    const brokenChest = isChestBlock(hit.blockId) ? this.chests.get(posKey) : undefined;
+    if (isChestBlock(hit.blockId)) {
       this.chests.delete(posKey);
-      if (this.activeChestKey === posKey) {
+      if (this.activeChestKey === posKey || this.activeChestPartnerKey === posKey) {
         this.activeChestKey = null;
+        this.activeChestPartnerKey = null;
+      }
+    }
+    const prevMeta = this.world.blockMeta.get(posKey);
+    const isDoubleSlab = isSlabBlock(hit.blockId) && prevMeta?.half === 'double';
+    // When breaking either half of a 2-block Wooden Door, cleanly clear the partner half too
+    if (hit.blockId === BLOCK_IDS.WOODEN_DOOR) {
+      const isTop = prevMeta?.half === 'top' || this.world.getBlock(hit.wx, hit.wy - 1, hit.wz) === BLOCK_IDS.WOODEN_DOOR;
+      const partnerY = isTop ? hit.wy - 1 : hit.wy + 1;
+      if (partnerY > 0 && partnerY < CHUNK_HEIGHT && this.world.getBlock(hit.wx, partnerY, hit.wz) === BLOCK_IDS.WOODEN_DOOR) {
+        this.world.setBlock(hit.wx, partnerY, hit.wz, BLOCK_IDS.AIR, true, true);
       }
     }
 
@@ -4408,9 +4843,10 @@ export class TerraLithEngine {
     if (this.gameMode === 'survival') {
       const dropItem = getBlockDrop(hit.blockId, heldId);
       if (dropItem) {
+        const dropCount = isDoubleSlab ? 2 : 1;
         const dropMesh = createItemModel(dropItem, this.atlas);
         dropMesh.scale.setScalar(0.55);
-        this.aiManager.spawnDroppedItem(dropItem, 1, pos, dropMesh, ITEMS[dropItem]?.rareGlow);
+        this.aiManager.spawnDroppedItem(dropItem, dropCount, pos, dropMesh, ITEMS[dropItem]?.rareGlow);
       }
       if (brokenFurnace) {
         for (const extra of [brokenFurnace.input, brokenFurnace.fuel, brokenFurnace.output]) {
@@ -4722,10 +5158,20 @@ export class TerraLithEngine {
       };
     }
 
-    const rawBiome = getBiomeName(
-      getBiomeBlend(this.playerPos.x, this.playerPos.z, this.seed),
-      getOceanBlend(this.playerPos.x, this.playerPos.z, this.seed)
-    );
+    const px = Math.floor(this.playerPos.x);
+    const py = Math.floor(this.playerPos.y + 0.9);
+    const pz = Math.floor(this.playerPos.z);
+    const biomeBlendVal = getBiomeBlend(this.playerPos.x, this.playerPos.z, this.seed);
+    const oceanBlendVal = getOceanBlend(this.playerPos.x, this.playerPos.z, this.seed);
+    const rawBiome = getBiomeName(biomeBlendVal, oceanBlendVal);
+    const surfH = getTerrainHeight(px, pz, this.seed);
+    let caveLabel: string | null = null;
+    if (py <= surfH) {
+      const caveAtPlayer = sampleCaveAt(px, py, pz, surfH, oceanBlendVal, this.seed, biomeBlendVal);
+      if (caveAtPlayer.carved) {
+        caveLabel = getCaveTypeLabel(caveAtPlayer.caveType, lang);
+      }
+    }
 
     this.onTelemetry({
       fps: this.fps,
@@ -4733,6 +5179,7 @@ export class TerraLithEngine {
       pos: [this.playerPos.x, this.playerPos.y, this.playerPos.z],
       chunk: [Math.floor(this.playerPos.x / CHUNK_SIZE), Math.floor(this.playerPos.z / CHUNK_SIZE)],
       biome: getBiomeLabel(rawBiome, lang),
+      caveLabel,
       weatherId: this.weather.currentId,
       weatherLabel: getWeatherLabel(this.weather.currentId, lang),
       weatherIntensity: Math.round(this.weather.intensityLevel),
@@ -4763,6 +5210,7 @@ export class TerraLithEngine {
       miningProgress: this.activeMineProgress,
       eatProgress: this.isEatingActive ? this.eatProgress : 0,
       bowDrawProgress: this.isDrawingBow ? this.bowDrawProgress : 0,
+      isBlockingShield: this.isBlockingShield,
       arrowCount: countItemById(this.slots, 'arrow'),
       targetInteractionHint: this.targetInteractionHint,
       activeTreasureMap,

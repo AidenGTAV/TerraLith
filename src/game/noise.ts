@@ -59,6 +59,54 @@ export function valueNoise2D(x: number, y: number, seed = 1337): number {
   return lerp(lerp(a, b, u), lerp(c, d, u), v);
 }
 
+// Smooth 3D Value Noise in [0, 1] (used for procedural 3D caves & grottos)
+export function valueNoise3D(x: number, y: number, z: number, seed = 1337): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const u = fade(x - ix);
+  const v = fade(y - iy);
+  const w = fade(z - iz);
+
+  const c000 = hash3D(ix, iy, iz, seed);
+  const c100 = hash3D(ix + 1, iy, iz, seed);
+  const c010 = hash3D(ix, iy + 1, iz, seed);
+  const c110 = hash3D(ix + 1, iy + 1, iz, seed);
+  const c001 = hash3D(ix, iy, iz + 1, seed);
+  const c101 = hash3D(ix + 1, iy, iz + 1, seed);
+  const c011 = hash3D(ix, iy + 1, iz + 1, seed);
+  const c111 = hash3D(ix + 1, iy + 1, iz + 1, seed);
+
+  const x00 = lerp(c000, c100, u);
+  const x10 = lerp(c010, c110, u);
+  const x01 = lerp(c001, c101, u);
+  const x11 = lerp(c011, c111, u);
+
+  return lerp(lerp(x00, x10, v), lerp(x01, x11, v), w);
+}
+
+export function fbm3D(
+  x: number,
+  y: number,
+  z: number,
+  octaves = 2,
+  lacunarity = 2.0,
+  gain = 0.45,
+  seed = 1337
+): number {
+  let sum = 0;
+  let amp = 0.5;
+  let freq = 1.0;
+  let norm = 0;
+  for (let i = 0; i < octaves; i++) {
+    sum += valueNoise3D(x * freq, y * freq, z * freq, seed + i * 101) * amp;
+    norm += amp;
+    amp *= gain;
+    freq *= lacunarity;
+  }
+  return norm > 0 ? sum / norm : 0;
+}
+
 // Tileable 2D Value Noise on period [period x period]
 export function tileableNoise2D(x: number, y: number, period: number, seed = 1337): number {
   const ix0 = ((Math.floor(x) % period) + period) % period;
@@ -308,4 +356,404 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
   const spawnFlat = smoothstep(5, 14, spawnDist);
   const finalH = lerp(27, rawH, spawnFlat);
   return Math.max(4, Math.min(96, Math.round(finalH)));
+}
+
+// ============================================================================
+// PROCEDURAL 3D CAVES, GROTTOS, RAVINES, MINESHAFTS & SUBTERRANEAN BIOMES
+// ============================================================================
+
+export const CAVE_WATER_LEVEL = 7;
+export const MINE_CELL_SIZE = 76;
+
+export type CaveType =
+  | 'none'
+  | 'tunnel'
+  | 'grotto'
+  | 'ravine'
+  | 'dripstone_hall'
+  | 'lush_oasis'
+  | 'coral_grotto'
+  | 'sandstone_catacomb'
+  | 'abandoned_mine';
+
+export const CAVE_TYPES: readonly Exclude<CaveType, 'none'>[] = [
+  'tunnel',
+  'grotto',
+  'ravine',
+  'dripstone_hall',
+  'lush_oasis',
+  'coral_grotto',
+  'sandstone_catacomb',
+  'abandoned_mine',
+] as const;
+
+export type MineStructurePart = 'air' | 'beam' | 'post' | 'torch' | 'chest' | 'bridge';
+
+export interface CaveSample {
+  carved: boolean;
+  caveType: CaveType;
+  isCavern: boolean;
+  hasAquiferWater: boolean;
+  minePart?: MineStructurePart;
+}
+
+export interface CaveColumnInfo {
+  spawnDist: number;
+  isWaterBed: boolean;
+  canBreachSurface: boolean;
+  caveDensity: number;
+  caveClimate: number;
+  caveWetness: number;
+  ravineActive: boolean;
+  ravineFault: number;
+  ravineCanBreach: boolean;
+  pillarMask: number;
+  mineBaseY: number;
+  mineInMain: boolean;
+  mineInCross: boolean;
+  mineAlong: number;
+  mineOffset: number;
+  mineIsChestSpot: boolean;
+}
+
+/**
+ * Precomputes 2D per-column cave biome, fault-line ravine, pillar & mineshaft
+ * layout fields once per (wx, wz) column for fast chunk generation.
+ */
+export function sampleCaveColumnInfo(
+  wx: number,
+  wz: number,
+  terrainH: number,
+  oceanBlend: number,
+  seed: number,
+  biomeBlend = 0
+): CaveColumnInfo {
+  const spawnDist = Math.hypot(wx, wz);
+  const isWaterBed = terrainH <= 22 || oceanBlend > 0.22;
+
+  // Regional cave density mask keeps solid stone landmasses between cave systems
+  const caveDensity = fbm2D(wx * 0.0095, wz * 0.0095, 2, 2.0, 0.5, seed + 5683);
+
+  // Surface cave mouths are distinct landmarks rather than ubiquitous pits
+  const canBreachSurface =
+    !isWaterBed &&
+    terrainH >= 26 &&
+    spawnDist > 26 &&
+    caveDensity > 0.48 &&
+    valueNoise2D(wx * 0.018, wz * 0.018, seed + 5003) > 0.76;
+
+  // Smooth regional underground cave climate & wetness fields (wavelength ~85 blocks)
+  const caveClimate = fbm2D(wx * 0.012, wz * 0.012, 2, 2.0, 0.5, seed + 5701);
+  const caveWetness = fbm2D(wx * 0.012 + 19.4, wz * 0.012 - 11.2, 2, 2.0, 0.5, seed + 5743);
+
+  // Vertical geological fault ravines / canyons (rare dramatic scars)
+  const ravineRegion = valueNoise2D(wx * 0.009, wz * 0.009, seed + 5953);
+  const ravineZone = !isWaterBed && spawnDist > 22 && ravineRegion > 0.67;
+  let ravineFault = 1.0;
+  if (ravineZone) {
+    const warp = fbm2D(wx * 0.015, wz * 0.015, 2, 2.0, 0.5, seed + 5903) * 14;
+    ravineFault = Math.abs(
+      fbm2D((wx + warp) * 0.011, (wz - warp * 0.8) * 0.011, 2, 2.0, 0.5, seed + 5927) - 0.5
+    );
+  }
+  const ravineCanBreach =
+    ravineZone && ravineRegion > 0.75 && !isWaterBed && terrainH >= 26 && spawnDist > 28 && biomeBlend < 0.85;
+
+  // Natural cathedral stone column mask for Dripstone Halls
+  const pillarMask = valueNoise2D(wx * 0.145, wz * 0.145, seed + 5981);
+
+  // Grid-aligned Abandoned Mineshaft corridors (main gallery + perpendicular branch)
+  let mineBaseY = -1;
+  let mineInMain = false;
+  let mineInCross = false;
+  let mineAlong = 0;
+  let mineOffset = 0;
+  let mineIsChestSpot = false;
+
+  if (spawnDist >= 20) {
+    const cellX = Math.floor(wx / MINE_CELL_SIZE);
+    const cellZ = Math.floor(wz / MINE_CELL_SIZE);
+    const active = hash2D(cellX, cellZ, seed + 5801) > 0.58;
+    if (active) {
+      // Keep mineshafts cleanly above the unified CAVE_WATER_LEVEL (y = 8..15)
+      const baseY = CAVE_WATER_LEVEL + 1 + Math.floor(hash2D(cellX, cellZ, seed + 5813) * 8);
+      const minCover = isWaterBed ? 5 : 4;
+      if (baseY + minCover <= terrainH) {
+        const lx = wx - cellX * MINE_CELL_SIZE;
+        const lz = wz - cellZ * MINE_CELL_SIZE;
+        const mainAxis = hash2D(cellX, cellZ, seed + 5827) < 0.5 ? 0 : 1;
+        const mainCoord = 18 + Math.floor(hash2D(cellX, cellZ, seed + 5839) * 40);
+        const mainStart = 8 + Math.floor(hash2D(cellX, cellZ, seed + 5849) * 10);
+        const mainEnd = 56 + Math.floor(hash2D(cellX, cellZ, seed + 5857) * 12);
+
+        const crossCoord = 20 + Math.floor(hash2D(cellX, cellZ, seed + 5867) * 36);
+        const crossStart = 12 + Math.floor(hash2D(cellX, cellZ, seed + 5879) * 10);
+        const crossEnd = 54 + Math.floor(hash2D(cellX, cellZ, seed + 5881) * 12);
+
+        if (mainAxis === 0) {
+          mineInMain = lx >= mainStart && lx <= mainEnd && Math.abs(lz - mainCoord) <= 1;
+          mineInCross = lz >= crossStart && lz <= crossEnd && Math.abs(lx - crossCoord) <= 1;
+          if (mineInMain) {
+            mineAlong = lx;
+            mineOffset = lz - mainCoord;
+          } else if (mineInCross) {
+            mineAlong = lz;
+            mineOffset = lx - crossCoord;
+          }
+          mineIsChestSpot =
+            mineInCross && !mineInMain && lz === crossEnd - 1 && lx === crossCoord;
+        } else {
+          mineInMain = lz >= mainStart && lz <= mainEnd && Math.abs(lx - mainCoord) <= 1;
+          mineInCross = lx >= crossStart && lx <= crossEnd && Math.abs(lz - crossCoord) <= 1;
+          if (mineInMain) {
+            mineAlong = lz;
+            mineOffset = lx - mainCoord;
+          } else if (mineInCross) {
+            mineAlong = lx;
+            mineOffset = lz - crossCoord;
+          }
+          mineIsChestSpot =
+            mineInCross && !mineInMain && lx === crossEnd - 1 && lz === crossCoord;
+        }
+
+        if (mineInMain || mineInCross) {
+          mineBaseY = baseY;
+        }
+      }
+    }
+  }
+
+  return {
+    spawnDist,
+    isWaterBed,
+    canBreachSurface,
+    caveDensity,
+    caveClimate,
+    caveWetness,
+    ravineActive: ravineZone && ravineFault < 0.032,
+    ravineFault,
+    ravineCanBreach,
+    pillarMask,
+    mineBaseY,
+    mineInMain,
+    mineInCross,
+    mineAlong,
+    mineOffset,
+    mineIsChestSpot,
+  };
+}
+
+/**
+ * Deterministic 3D cave carver supporting 8 distinct cave types with a single
+ * flat subterranean water table (wy <= CAVE_WATER_LEVEL) so underground lakes
+ * never form floating vertical water walls.
+ */
+export function sampleCaveAt(
+  wx: number,
+  wy: number,
+  wz: number,
+  terrainH: number,
+  oceanBlend: number,
+  seed: number,
+  biomeBlend = 0,
+  precomputedCol?: CaveColumnInfo
+): CaveSample {
+  // Bedrock & sub-floor protection
+  if (wy <= 1 || wy > terrainH) {
+    return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
+  }
+
+  const col = precomputedCol ?? sampleCaveColumnInfo(wx, wz, terrainH, oceanBlend, seed, biomeBlend);
+
+  if (col.spawnDist < 12 && wy > terrainH - 7) {
+    return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
+  }
+
+  // Seal seafloors, riverbeds & coastal shelves so surface water never drains into caves
+  if (col.isWaterBed && wy > terrainH - 3) {
+    return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
+  }
+
+  // Unified subterranean water table: any natural cave carved at or below CAVE_WATER_LEVEL fills cleanly
+  const isBelowWaterTable = wy <= CAVE_WATER_LEVEL;
+
+  // 1. Abandoned Mineshaft corridors & timber supports (always above CAVE_WATER_LEVEL)
+  if (col.mineBaseY >= 2) {
+    const dy = wy - col.mineBaseY;
+    if (dy >= 0 && dy <= 2) {
+      const isIntersection = col.mineInMain && col.mineInCross;
+      const mod5 = ((col.mineAlong % 5) + 5) % 5;
+      const mod10 = ((col.mineAlong % 10) + 10) % 10;
+      let minePart: MineStructurePart = 'air';
+      if (col.mineIsChestSpot && dy === 0) {
+        minePart = 'chest';
+      } else if (!isIntersection && mod5 === 0) {
+        if (dy === 2) {
+          minePart = 'beam';
+        } else if (Math.abs(col.mineOffset) === 1) {
+          minePart = 'post';
+        }
+      } else if (!isIntersection && dy === 0 && mod10 === 2 && col.mineOffset === 1) {
+        minePart = 'torch';
+      }
+      return {
+        carved: true,
+        caveType: 'abandoned_mine',
+        isCavern: false,
+        hasAquiferWater: false,
+        minePart,
+      };
+    }
+  }
+
+  // 2. Deep Vertical Ravines / Geological Fault Canyons
+  if (col.ravineActive && wy >= 4) {
+    const maxRavineY = col.ravineCanBreach ? terrainH : terrainH - 4;
+    if (wy <= maxRavineY) {
+      const midFrac = smoothstep(3.5, 9, wy) * (1.0 - smoothstep(maxRavineY - 5, maxRavineY + 2, wy) * 0.32);
+      const ledge = Math.sin(wy * 0.72 + wx * 0.08) * 0.0028;
+      const halfWidth = 0.013 + midFrac * 0.012 + ledge;
+      if (col.ravineFault < halfWidth) {
+        if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+          return {
+            carved: true,
+            caveType: 'abandoned_mine',
+            isCavern: false,
+            hasAquiferWater: false,
+            minePart: 'bridge',
+          };
+        }
+        return {
+          carved: true,
+          caveType: 'ravine',
+          isCavern: true,
+          hasAquiferWater: isBelowWaterTable,
+        };
+      }
+    }
+  }
+
+  const maxCarveY = col.canBreachSurface ? terrainH : terrainH - 3;
+  if (wy > maxCarveY) {
+    return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
+  }
+
+  // 3. Specialized Underground Cavern Biomes (gated by regional caveDensity for balanced rarity)
+  if (col.caveDensity > 0.34 && wy >= 2 && wy <= Math.min(23, terrainH - 3)) {
+    const cavernField = fbm3D(wx * 0.032, wy * 0.052, wz * 0.032, 2, 2.0, 0.42, seed + 5407);
+
+    // 3a. Flooded Glowing Coral Grottos (deep aquatic basins y = 2..12; water smoothly fills y <= 7)
+    const isCoralBiome = col.caveWetness > 0.56 || (oceanBlend > 0.24 && col.caveWetness > 0.44);
+    if (isCoralBiome && wy >= 2 && wy <= Math.min(13, terrainH - 4)) {
+      const coralEnv = smoothstep(1.5, 4.0, wy) * (1.0 - smoothstep(9.5, 13.5, wy));
+      if (cavernField * (0.76 + 0.34 * coralEnv) > 0.684) {
+        if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+          return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
+        }
+        return {
+          carved: true,
+          caveType: 'coral_grotto',
+          isCavern: true,
+          hasAquiferWater: isBelowWaterTable,
+        };
+      }
+    }
+
+    // 3b. Stratified Sandstone & Desert Catacombs (dry elevated galleries y = 8..23 above water table)
+    const isSandstoneBiome = col.caveDensity > 0.42 && (biomeBlend > 0.24 || (col.caveClimate > 0.56 && col.caveWetness < 0.50));
+    if (isSandstoneBiome && wy >= CAVE_WATER_LEVEL + 1 && wy <= Math.min(23, terrainH - 3)) {
+      const strataField = fbm3D(wx * 0.027, wy * 0.072, wz * 0.027, 2, 2.0, 0.40, seed + 5471);
+      const strataBand = Math.sin(wy * 0.95) * 0.026;
+      const sandEnv = smoothstep(7.5, 10.5, wy) * (1.0 - smoothstep(18.0, 23.5, wy));
+      if ((strataField + strataBand) * (0.76 + 0.30 * sandEnv) > 0.692) {
+        if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+          return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
+        }
+        return {
+          carved: true,
+          caveType: 'sandstone_catacomb',
+          isCavern: true,
+          hasAquiferWater: false,
+        };
+      }
+    }
+
+    // 3c. Lush Underground Oasis Groves (mid-depth humid terraced pockets y = 7..22)
+    const isLushBiome = col.caveClimate >= 0.44 && col.caveClimate <= 0.62 && col.caveWetness >= 0.44;
+    if (isLushBiome && wy >= 7 && wy <= Math.min(22, terrainH - 4)) {
+      const lushField = fbm3D(wx * 0.026, wy * 0.074, wz * 0.026, 2, 2.0, 0.40, seed + 5527);
+      const lushEnv = smoothstep(6.5, 10.0, wy) * (1.0 - smoothstep(17.0, 22.5, wy));
+      if (lushField * (0.76 + 0.32 * lushEnv) > 0.688) {
+        if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+          return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
+        }
+        return {
+          carved: true,
+          caveType: 'lush_oasis',
+          isCavern: true,
+          hasAquiferWater: isBelowWaterTable,
+        };
+      }
+    }
+
+    // 3d. Tall Pillared Dripstone Cathedrals (cool rocky chambers with natural columns)
+    const isDripstoneBiome = col.caveDensity > 0.42 && col.caveClimate < 0.45 && wy >= 3 && wy <= Math.min(22, terrainH - 4);
+    if (isDripstoneBiome) {
+      const dripEnv = smoothstep(2.5, 6.0, wy) * (1.0 - smoothstep(16.5, 22.5, wy));
+      const effective = cavernField * (0.75 + 0.35 * dripEnv);
+      const isPillar = col.pillarMask > 0.80 && effective < 0.79;
+      if (effective > 0.690 && !isPillar) {
+        if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+          return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
+        }
+        return {
+          carved: true,
+          caveType: 'dripstone_hall',
+          isCavern: true,
+          hasAquiferWater: isBelowWaterTable,
+        };
+      }
+    }
+
+    // 3e. Classic Vaulted Underground Stone Grottos (neutral chambers)
+    if (col.caveDensity > 0.42 && wy >= 3 && wy <= Math.min(20, terrainH - 4)) {
+      const yEnvelope = smoothstep(2.5, 6.5, wy) * (1.0 - smoothstep(14.5, 20.5, wy));
+      const effective = cavernField * (0.72 + 0.34 * yEnvelope);
+      if (effective > 0.706) {
+        if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+          return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
+        }
+        return {
+          carved: true,
+          caveType: 'grotto',
+          isCavern: true,
+          hasAquiferWater: isBelowWaterTable,
+        };
+      }
+    }
+  }
+
+  // 4. Winding Walkable 3D Spaghetti Tunnels (connects grottos, ravines, mines & hillside mouths)
+  if (col.caveDensity > 0.42) {
+    const nA = fbm3D(wx * 0.044, wy * 0.064, wz * 0.044, 2, 2.1, 0.36, seed + 5101);
+    const nB = fbm3D(wx * 0.044 + 37.3, wy * 0.062, wz * 0.044 - 23.7, 2, 2.1, 0.36, seed + 5209);
+    const depthFactor =
+      smoothstep(2, 6, wy) *
+      (1.0 - smoothstep(terrainH - 5, terrainH + 1, wy) * (col.canBreachSurface ? 0.14 : 0.68));
+    const tunnelRadius = 0.049 + depthFactor * 0.020;
+    const distTunnel = Math.hypot(nA - 0.5, nB - 0.5);
+    if (distTunnel < tunnelRadius) {
+      if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
+        return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
+      }
+      return {
+        carved: true,
+        caveType: 'tunnel',
+        isCavern: false,
+        hasAquiferWater: isBelowWaterTable,
+      };
+    }
+  }
+
+  return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
 }

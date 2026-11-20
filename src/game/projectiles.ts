@@ -82,7 +82,7 @@ export interface ProjectileUpdateContext {
   isCreative: boolean;
   particles: ParticleSystem;
   audio: ProceduralAudioEngine;
-  onHitPlayer: (damage: number, sourcePos: THREE.Vector3) => void;
+  onHitPlayer: (damage: number, sourcePos: THREE.Vector3) => boolean | void;
   onPickupArrow: () => boolean;
 }
 
@@ -292,9 +292,19 @@ export class ProjectileManager {
               (pz - ctx.playerPos.z) * (pz - ctx.playerPos.z);
             if (distXZSq <= hitRad * hitRad) {
               arrow.pos.set(px, py, pz);
-              ctx.audio.playArrowHit(true, arrow.pos);
-              ctx.onHitPlayer(arrow.damage, arrow.pos);
-              this.removeArrowAt(i);
+              const blockedByShield = Boolean(ctx.onHitPlayer(arrow.damage, arrow.pos));
+              if (blockedByShield) {
+                // Ricochet deflected arrow harmlessly away from the shield
+                arrow.vel.multiplyScalar(-0.32);
+                arrow.vel.y = Math.max(2.2, Math.abs(arrow.vel.y) * 0.4 + 1.8);
+                arrow.owner = 'player';
+                arrow.damage = 0;
+                arrow.maxLifetime = arrow.age + 1.4;
+                arrow.mesh.position.copy(arrow.pos);
+              } else {
+                ctx.audio.playArrowHit(true, arrow.pos);
+                this.removeArrowAt(i);
+              }
               hitResolved = true;
               break;
             }

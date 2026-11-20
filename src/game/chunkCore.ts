@@ -10,17 +10,35 @@ import {
   CHUNK_SIZE,
   TILE_INDEX,
   WATER_LEVEL,
+  isSlabBlock,
+  isStairBlock,
   isWaterLoggedPlant,
   type BlockId,
 } from './constants';
-import { clamp, getBiomeBlend, getOceanBlend, getTerrainHeight, hash2D, hash3D, smoothstep } from './noise';
+import {
+  clamp,
+  getBiomeBlend,
+  getOceanBlend,
+  getTerrainHeight,
+  hash2D,
+  hash3D,
+  sampleCaveAt,
+  sampleCaveColumnInfo,
+  smoothstep,
+  type CaveType,
+} from './noise';
 import {
   CACTUS_INSET,
   SNOW_MAX_LAYERS,
   SUNKEN_RUIN_REGION_SIZE,
   getBuriedTreasureSiteForRuin,
+  getDoubleChestPartnerOffset,
   getRuinSiteForRegion,
   getSnowLayerHeight,
+  normalizeCardinalFacing,
+  resolveConnectedStairUpperBoxes,
+  type BlockMeta,
+  type CardinalFacing,
 } from './rules';
 import { blockLightToGlow, getBlockLightEmission } from './lighting';
 import { WATER_LEVEL_FALLING, WATER_LEVEL_SOURCE, getWaterSurfaceHeight } from './water';
@@ -42,7 +60,7 @@ export interface AtlasLayout {
 
 export interface GeneratedChestInfo {
   key: string;
-  kind: 'ruin' | 'buried';
+  kind: 'ruin' | 'buried' | 'mine';
   ruinX?: number;
   ruinZ?: number;
 }
@@ -74,6 +92,7 @@ export interface WaterMeshBuffers {
   depth: Float32Array;
   foam: Float32Array;
   waveMask: Float32Array;
+  sky: Float32Array;
   blockLight: Float32Array;
   idx: Uint32Array;
 }
@@ -97,8 +116,19 @@ export interface ChunkMeshInput {
   snowLayers: Array<[number, number, number, number]>;
   /** [wx, wy, wz, plantBlockId] flowers / tall grass covered by snow layers within chunk */
   coveredPlants?: Array<[number, number, number, BlockId]>;
-  /** [wx, wy, wz, facing, lit] entries within chunk */
-  blockMeta: Array<[number, number, number, 'UP' | 'N' | 'S' | 'E' | 'W', boolean]>;
+  /** [wx, wy, wz, facing, lit, open?, half?, chestHalf?] entries within chunk + 1-block border */
+  blockMeta: Array<
+    [
+      number,
+      number,
+      number,
+      'UP' | 'N' | 'S' | 'E' | 'W',
+      boolean,
+      boolean?,
+      ('bottom' | 'top' | 'double')?,
+      ('left' | 'right')?
+    ]
+  >;
   /** [wx, wy, wz] grazed grass blocks within chunk */
   grazed: Array<[number, number, number]>;
   /** [wx, wy, wz, level] flowing water overrides (1..8) within chunk + 1-block border */
@@ -330,9 +360,17 @@ export function generateChunkBlocks(
         const coalFine = hash3D(wx, y, wz, seed + 571);
         const ironVein = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 691);
         const ironFine = hash3D(wx, y, wz, seed + 709);
-        if (y >= 2 && y <= 34 && y < h - 4 && ironVein > 0.954 && ironFine > 0.32) {
+        const goldVein = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 823);
+        const goldFine = hash3D(wx, y, wz, seed + 839);
+        const diaVein = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 947);
+        const diaFine = hash3D(wx, y, wz, seed + 967);
+        if (y >= 2 && y <= 12 && y < h - 5 && diaVein > 0.9990 && diaFine > 0.62) {
+          blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.DIAMOND_ORE;
+        } else if (y >= 2 && y <= 20 && y < h - 5 && goldVein > 0.9980 && goldFine > 0.55) {
+          blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.GOLD_ORE;
+        } else if (y >= 2 && y <= 36 && y < h - 4 && ironVein > 0.9962 && ironFine > 0.52) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.IRON_ORE;
-        } else if (y >= 2 && coalVein > 0.91 && coalFine > 0.24) {
+        } else if (y >= 2 && coalVein > 0.9942 && coalFine > 0.50) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.COAL_ORE;
         } else {
           blocks[chunkLocalIndex(lx, y, lz)] = pocket > 0.93 && y < h - 5 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
@@ -427,6 +465,399 @@ export function generateChunkBlocks(
     }
   }
 
+  // Procedural 3D Caves: 8 Distinct Cave Types (Tunnel, Grotto, Ravine, Dripstone Hall,
+  // Lush Oasis, Coral Grotto, Sandstone Catacomb & Abandoned Mineshaft)
+  const CAVE_CODE: Record<CaveType, number> = {
+    none: 0,
+    tunnel: 1,
+    grotto: 2,
+    ravine: 3,
+    dripstone_hall: 4,
+    lush_oasis: 5,
+    coral_grotto: 6,
+    sandstone_catacomb: 7,
+    abandoned_mine: 8,
+  };
+  const terrainHeights = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE);
+  const caveTypes = new Uint8Array(CHUNK_SIZE * CHUNK_HEIGHT * CHUNK_SIZE);
+
+  for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+    const wz = baseWz + lz;
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      const wx = baseWx + lx;
+      const h = getTerrainHeight(wx, wz, seed);
+      terrainHeights[lz * CHUNK_SIZE + lx] = h;
+      const biome = getBiomeBlend(wx, wz, seed);
+      const oceanBlend = getOceanBlend(wx, wz, seed);
+      const colInfo = sampleCaveColumnInfo(wx, wz, h, oceanBlend, seed, biome);
+
+      for (let y = 2; y <= h; y++) {
+        const cave = sampleCaveAt(wx, y, wz, h, oceanBlend, seed, biome, colInfo);
+        if (!cave.carved) continue;
+        const idx = chunkLocalIndex(lx, y, lz);
+        caveTypes[idx] = CAVE_CODE[cave.caveType];
+
+        if (cave.caveType === 'abandoned_mine') {
+          const part = cave.minePart ?? 'air';
+          if (part === 'beam' || part === 'bridge') {
+            blocks[idx] = BLOCK_IDS.PLANKS;
+          } else if (part === 'post') {
+            blocks[idx] = BLOCK_IDS.WOODEN_FENCE;
+          } else if (part === 'torch') {
+            blocks[idx] = BLOCK_IDS.TORCH;
+            if (y > 1) {
+              const belowIdx = chunkLocalIndex(lx, y - 1, lz);
+              const belowId = blocks[belowIdx];
+              if (!BLOCKS[belowId]?.solid || BLOCKS[belowId]?.transparent) {
+                blocks[belowIdx] = BLOCK_IDS.PLANKS;
+              }
+            }
+          } else if (part === 'chest') {
+            blocks[idx] = BLOCK_IDS.TREASURE_CHEST;
+            if (y > 1) {
+              const belowIdx = chunkLocalIndex(lx, y - 1, lz);
+              const belowId = blocks[belowIdx];
+              if (!BLOCKS[belowId]?.solid || BLOCKS[belowId]?.transparent) {
+                blocks[belowIdx] = BLOCK_IDS.PLANKS;
+              }
+            }
+            const cKey = `${wx},${y},${wz}`;
+            if (!chestSeen.has(cKey)) {
+              chestSeen.add(cKey);
+              generatedChests.push({ key: cKey, kind: 'mine' });
+            }
+          } else {
+            blocks[idx] = BLOCK_IDS.AIR;
+          }
+        } else {
+          blocks[idx] = cave.hasAquiferWater ? BLOCK_IDS.WATER : BLOCK_IDS.AIR;
+          // Clear surface flora above hillside cave mouth & ravine breaches
+          if (y === h && h + 1 < CHUNK_HEIGHT) {
+            const aboveIdx = chunkLocalIndex(lx, h + 1, lz);
+            const aboveId = blocks[aboveIdx];
+            if (aboveId !== BLOCK_IDS.WATER && !BLOCKS[aboveId]?.solid) {
+              blocks[aboveIdx] = BLOCK_IDS.AIR;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Cave Decorations & Biome Dressing (strictly using existing BLOCK_IDS)
+  const LUSH_CAVE_FLOWERS: readonly BlockId[] = [
+    BLOCK_IDS.BLUEBELL,
+    BLOCK_IDS.LAVENDER,
+    BLOCK_IDS.DAISY,
+    BLOCK_IDS.CORNFLOWER,
+    BLOCK_IDS.ROSE,
+    BLOCK_IDS.DANDELION,
+  ];
+  const isMineralFloor = (id: number): boolean =>
+    id === BLOCK_IDS.STONE ||
+    id === BLOCK_IDS.DIRT ||
+    id === BLOCK_IDS.COBBLESTONE ||
+    id === BLOCK_IDS.GRAVEL ||
+    id === BLOCK_IDS.SAND;
+
+  for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+    const wz = baseWz + lz;
+    for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+      const wx = baseWx + lx;
+      const h = terrainHeights[lz * CHUNK_SIZE + lx];
+      const maxDecorY = Math.min(CHUNK_HEIGHT - 3, h - 2);
+      if (maxDecorY < 3) continue;
+
+      const stalRoll = hash2D(wx, wz, seed + 6101);
+      const stagRoll = hash2D(wx, wz, seed + 6133);
+      const floorRoll = hash2D(wx, wz, seed + 6197);
+      const vineRoll = hash2D(wx, wz, seed + 6211);
+
+      for (let y = 2; y <= maxDecorY; y++) {
+        const idx = chunkLocalIndex(lx, y, lz);
+        const cur = blocks[idx];
+        const ct = caveTypes[idx];
+
+        if (cur === BLOCK_IDS.AIR && ct !== 0) {
+          const belowIdx = chunkLocalIndex(lx, y - 1, lz);
+          const aboveIdx = chunkLocalIndex(lx, y + 1, lz);
+          const belowId = blocks[belowIdx];
+          const aboveId = blocks[aboveIdx];
+
+          // --- LUSH OASIS (5): Underground grass meadows, flowers, hanging leaves vines & wood roots ---
+          if (ct === 5) {
+            if (isMineralFloor(belowId)) {
+              blocks[belowIdx] = BLOCK_IDS.GRASS_BLOCK;
+              if (y >= 3 && blocks[chunkLocalIndex(lx, y - 2, lz)] === BLOCK_IDS.STONE) {
+                blocks[chunkLocalIndex(lx, y - 2, lz)] = BLOCK_IDS.DIRT;
+              }
+              if (aboveId === BLOCK_IDS.AIR) {
+                const plantRoll = hash3D(wx, y, wz, seed + 6301);
+                if (plantRoll < 0.14) {
+                  const fIdx = Math.min(
+                    LUSH_CAVE_FLOWERS.length - 1,
+                    Math.floor(hash3D(wx, y, wz, seed + 6317) * LUSH_CAVE_FLOWERS.length)
+                  );
+                  blocks[idx] = LUSH_CAVE_FLOWERS[fIdx];
+                } else if (plantRoll < 0.44) {
+                  blocks[idx] = BLOCK_IDS.TALL_GRASS;
+                }
+              }
+            } else if (
+              aboveId === BLOCK_IDS.STONE &&
+              y >= 5 &&
+              blocks[belowIdx] === BLOCK_IDS.AIR &&
+              blocks[chunkLocalIndex(lx, y - 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              if (vineRoll < 0.035 && y >= 6 && blocks[chunkLocalIndex(lx, y - 3, lz)] === BLOCK_IDS.AIR) {
+                blocks[idx] = BLOCK_IDS.WOOD;
+                blocks[belowIdx] = BLOCK_IDS.LEAVES;
+              } else if (vineRoll < 0.34) {
+                const vLen = hash3D(wx, y, wz, seed + 6329) < 0.45 ? 1 : hash3D(wx, y, wz, seed + 6337) < 0.78 ? 2 : 3;
+                for (let d = 0; d < vLen; d++) {
+                  const sy = y - d;
+                  if (sy <= 4 || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                  if (blocks[chunkLocalIndex(lx, sy - 1, lz)] !== BLOCK_IDS.AIR) break;
+                  if (blocks[chunkLocalIndex(lx, sy - 2, lz)] !== BLOCK_IDS.AIR) break;
+                  blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.LEAVES;
+                }
+              }
+            }
+          }
+          // --- DRIPSTONE HALL (4): Dense long cathedral stalactites, tall stalagmites & cobble/gravel floor ---
+          else if (ct === 4) {
+            if (belowId === BLOCK_IDS.STONE) {
+              if (floorRoll < 0.28) blocks[belowIdx] = BLOCK_IDS.COBBLESTONE;
+              else if (floorRoll < 0.40) blocks[belowIdx] = BLOCK_IDS.GRAVEL;
+            }
+            if (
+              stalRoll < 0.28 &&
+              (aboveId === BLOCK_IDS.STONE || aboveId === BLOCK_IDS.COBBLESTONE) &&
+              y >= 4 &&
+              belowId === BLOCK_IDS.AIR &&
+              blocks[chunkLocalIndex(lx, y - 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              const lenRoll = hash3D(wx, y, wz, seed + 6151);
+              const targetLen = lenRoll < 0.25 ? 2 : lenRoll < 0.58 ? 3 : lenRoll < 0.84 ? 4 : 5;
+              for (let d = 0; d < targetLen; d++) {
+                const sy = y - d;
+                if (sy <= 3 || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                if (blocks[chunkLocalIndex(lx, sy - 1, lz)] !== BLOCK_IDS.AIR) break;
+                blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.STALACTITE;
+              }
+            } else if (
+              stagRoll < 0.16 &&
+              (blocks[belowIdx] === BLOCK_IDS.STONE || blocks[belowIdx] === BLOCK_IDS.COBBLESTONE) &&
+              aboveId === BLOCK_IDS.AIR &&
+              y + 2 <= maxDecorY &&
+              blocks[chunkLocalIndex(lx, y + 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              const lenRoll = hash3D(wx, y, wz, seed + 6173);
+              const len = lenRoll < 0.35 ? 1 : lenRoll < 0.78 ? 2 : 3;
+              for (let d = 0; d < len; d++) {
+                const sy = y + d;
+                if (sy > maxDecorY || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                if (sy + 1 <= maxDecorY && blocks[chunkLocalIndex(lx, sy + 1, lz)] !== BLOCK_IDS.AIR) break;
+                blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.STALACTITE;
+              }
+            }
+          }
+          // --- RAVINE (3): Canyon cobblestone/gravel scree floor & overhang stalactites ---
+          else if (ct === 3) {
+            if (belowId === BLOCK_IDS.STONE) {
+              if (floorRoll < 0.38) blocks[belowIdx] = BLOCK_IDS.COBBLESTONE;
+              else if (floorRoll < 0.60) blocks[belowIdx] = BLOCK_IDS.GRAVEL;
+            }
+            if (
+              stalRoll < 0.09 &&
+              aboveId === BLOCK_IDS.STONE &&
+              y >= 4 &&
+              belowId === BLOCK_IDS.AIR &&
+              blocks[chunkLocalIndex(lx, y - 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              const targetLen = hash3D(wx, y, wz, seed + 6151) > 0.55 ? 2 : 1;
+              for (let d = 0; d < targetLen; d++) {
+                const sy = y - d;
+                if (sy <= 3 || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                if (blocks[chunkLocalIndex(lx, sy - 1, lz)] !== BLOCK_IDS.AIR) break;
+                blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.STALACTITE;
+              }
+            }
+          }
+          // --- SANDSTONE CATACOMB (7): Layered sand drifts, gravel talus & short dry spikes ---
+          else if (ct === 7) {
+            if (belowId === BLOCK_IDS.STONE || belowId === BLOCK_IDS.GRAVEL) {
+              if (floorRoll < 0.78) blocks[belowIdx] = BLOCK_IDS.SAND;
+              else if (floorRoll < 0.90) blocks[belowIdx] = BLOCK_IDS.GRAVEL;
+            }
+            if (
+              stalRoll < 0.06 &&
+              (aboveId === BLOCK_IDS.STONE || aboveId === BLOCK_IDS.SAND) &&
+              y >= 5 &&
+              belowId === BLOCK_IDS.AIR &&
+              blocks[chunkLocalIndex(lx, y - 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              const targetLen = hash3D(wx, y, wz, seed + 6151) > 0.65 ? 2 : 1;
+              for (let d = 0; d < targetLen; d++) {
+                const sy = y - d;
+                if (sy <= 4 || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                if (blocks[chunkLocalIndex(lx, sy - 1, lz)] !== BLOCK_IDS.AIR) break;
+                blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.STALACTITE;
+              }
+            }
+          }
+          // --- ABANDONED MINE (8): Weathered cobblestone & planks ties, bridge safety ---
+          else if (ct === 8) {
+            if (belowId === BLOCK_IDS.STONE && caveTypes[belowIdx] === 0) {
+              if (floorRoll < 0.18) blocks[belowIdx] = BLOCK_IDS.COBBLESTONE;
+              else if (floorRoll < 0.25) blocks[belowIdx] = BLOCK_IDS.PLANKS;
+            }
+          }
+          // --- CLASSIC TUNNEL (1), GROTTO (2) & CORAL GROTTO AIR DOME (6) ---
+          else {
+            if (
+              stalRoll < 0.085 &&
+              aboveId === BLOCK_IDS.STONE &&
+              y >= 4 &&
+              belowId === BLOCK_IDS.AIR &&
+              blocks[chunkLocalIndex(lx, y - 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              const lenRoll = hash3D(wx, y, wz, seed + 6151);
+              const targetLen = lenRoll < 0.45 ? 1 : lenRoll < 0.82 ? 2 : 3;
+              for (let d = 0; d < targetLen; d++) {
+                const sy = y - d;
+                if (sy <= 3 || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                if (blocks[chunkLocalIndex(lx, sy - 1, lz)] !== BLOCK_IDS.AIR) break;
+                blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.STALACTITE;
+              }
+            } else if (
+              stagRoll < 0.036 &&
+              belowId === BLOCK_IDS.STONE &&
+              aboveId === BLOCK_IDS.AIR &&
+              y + 2 <= maxDecorY &&
+              blocks[chunkLocalIndex(lx, y + 2, lz)] === BLOCK_IDS.AIR
+            ) {
+              const len = hash3D(wx, y, wz, seed + 6173) > 0.6 ? 2 : 1;
+              for (let d = 0; d < len; d++) {
+                const sy = y + d;
+                if (sy > maxDecorY || blocks[chunkLocalIndex(lx, sy, lz)] !== BLOCK_IDS.AIR) break;
+                blocks[chunkLocalIndex(lx, sy, lz)] = BLOCK_IDS.STALACTITE;
+              }
+            }
+          }
+        }
+        // --- SUBMERGED CORAL GROTTO (6) & LUSH SPRING WATER (5) ---
+        else if (cur === BLOCK_IDS.WATER && (ct === 6 || ct === 5)) {
+          const belowIdx = chunkLocalIndex(lx, y - 1, lz);
+          const aboveIdx = chunkLocalIndex(lx, y + 1, lz);
+          const belowId = blocks[belowIdx];
+          if (isMineralFloor(belowId)) {
+            if (ct === 6) {
+              if (floorRoll < 0.038) {
+                blocks[belowIdx] = BLOCK_IDS.RUIN_LANTERN;
+              } else if (floorRoll < 0.11) {
+                blocks[belowIdx] = BLOCK_IDS.RUIN_BRICK;
+              } else if (floorRoll < 0.68) {
+                blocks[belowIdx] = BLOCK_IDS.SAND;
+              } else {
+                blocks[belowIdx] = BLOCK_IDS.GRAVEL;
+              }
+              if (blocks[aboveIdx] === BLOCK_IDS.WATER) {
+                const aquaRoll = hash3D(wx, y, wz, seed + 6353);
+                if (aquaRoll < 0.24) {
+                  const cPick = hash3D(wx, y, wz, seed + 6367);
+                  blocks[idx] =
+                    cPick < 0.34
+                      ? BLOCK_IDS.CORAL_RED
+                      : cPick < 0.68
+                      ? BLOCK_IDS.CORAL_BLUE
+                      : BLOCK_IDS.CORAL_GOLD;
+                } else if (aquaRoll < 0.56) {
+                  blocks[idx] = BLOCK_IDS.SEAGRASS;
+                }
+              }
+            } else {
+              blocks[belowIdx] = floorRoll < 0.6 ? BLOCK_IDS.SAND : BLOCK_IDS.GRAVEL;
+              if (blocks[aboveIdx] === BLOCK_IDS.WATER && hash3D(wx, y, wz, seed + 6379) < 0.35) {
+                blocks[idx] = BLOCK_IDS.SEAGRASS;
+              }
+            }
+          }
+        }
+        // --- EXPOSED CAVE-WALL DRESSING & ORE VEINS ---
+        else if (cur === BLOCK_IDS.STONE && y <= 26) {
+          let touchCave = 0;
+          const upCt = caveTypes[chunkLocalIndex(lx, y + 1, lz)];
+          const dnCt = caveTypes[chunkLocalIndex(lx, y - 1, lz)];
+          if (upCt !== 0) touchCave = upCt;
+          else if (dnCt !== 0) touchCave = dnCt;
+          else if (lx > 0 && caveTypes[chunkLocalIndex(lx - 1, y, lz)] !== 0) {
+            touchCave = caveTypes[chunkLocalIndex(lx - 1, y, lz)];
+          } else if (lx < CHUNK_SIZE - 1 && caveTypes[chunkLocalIndex(lx + 1, y, lz)] !== 0) {
+            touchCave = caveTypes[chunkLocalIndex(lx + 1, y, lz)];
+          } else if (lz > 0 && caveTypes[chunkLocalIndex(lx, y, lz - 1)] !== 0) {
+            touchCave = caveTypes[chunkLocalIndex(lx, y, lz - 1)];
+          } else if (lz < CHUNK_SIZE - 1 && caveTypes[chunkLocalIndex(lx, y, lz + 1)] !== 0) {
+            touchCave = caveTypes[chunkLocalIndex(lx, y, lz + 1)];
+          }
+
+          if (touchCave !== 0) {
+            const wallRoll = hash3D(wx, y, wz, seed + 6287);
+            const veinRoll = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 6221);
+            const fineRoll = hash3D(wx, y, wz, seed + 6247);
+
+            // Cave-biome specific wall materials & subtle exposed ore seams
+            if (touchCave === 7) {
+              // Sandstone Catacomb: slightly gold-enriched stratified sand & cobble walls
+              if (y <= 20 && veinRoll > 0.9972 && fineRoll > 0.62) {
+                blocks[idx] = BLOCK_IDS.GOLD_ORE;
+              } else if ((y & 1) === 0 ? wallRoll < 0.56 : wallRoll < 0.34) {
+                blocks[idx] = BLOCK_IDS.SAND;
+              } else if (wallRoll > 0.86) {
+                blocks[idx] = BLOCK_IDS.COBBLESTONE;
+              }
+            } else if (touchCave === 8) {
+              // Abandoned Mine: masonry reinforcements & subtle exposed ore seams
+              if (y <= 12 && veinRoll > 0.9990 && fineRoll > 0.64) {
+                blocks[idx] = BLOCK_IDS.DIAMOND_ORE;
+              } else if (y <= 20 && veinRoll > 0.9978 && fineRoll > 0.60) {
+                blocks[idx] = BLOCK_IDS.GOLD_ORE;
+              } else if (veinRoll > 0.9958 && fineRoll > 0.58) {
+                blocks[idx] = BLOCK_IDS.IRON_ORE;
+              } else if (wallRoll < 0.05) {
+                blocks[idx] = BLOCK_IDS.STONE_BRICKS;
+              } else if (wallRoll < 0.12) {
+                blocks[idx] = BLOCK_IDS.COBBLESTONE;
+              } else if (wallRoll < 0.15) {
+                blocks[idx] = BLOCK_IDS.RUIN_BRICK;
+              }
+            } else if (touchCave === 6) {
+              // Coral Grotto: glowing sea-lantern crystals & ruin bricks embedded in wet cavern walls
+              if (y <= 11 && wallRoll < 0.022) {
+                blocks[idx] = BLOCK_IDS.RUIN_LANTERN;
+              } else if (wallRoll < 0.11) {
+                blocks[idx] = BLOCK_IDS.RUIN_BRICK;
+              } else if (y <= 12 && veinRoll > 0.9992 && fineRoll > 0.64) {
+                blocks[idx] = BLOCK_IDS.DIAMOND_ORE;
+              }
+            } else {
+              // Standard & Ravine / Dripstone / Lush subtle exposed ore seams
+              if (y <= 12 && veinRoll > 0.9993 && fineRoll > 0.66) {
+                blocks[idx] = BLOCK_IDS.DIAMOND_ORE;
+              } else if (y <= 19 && veinRoll > 0.9984 && fineRoll > 0.62) {
+                blocks[idx] = BLOCK_IDS.GOLD_ORE;
+              } else if (y <= 24 && veinRoll > 0.9968 && fineRoll > 0.60) {
+                blocks[idx] = BLOCK_IDS.IRON_ORE;
+              } else if (touchCave === 3 && wallRoll < 0.14) {
+                blocks[idx] = BLOCK_IDS.COBBLESTONE;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Desert Cacti
   for (let lz = 0; lz < CHUNK_SIZE; lz++) {
     const wz = baseWz + lz;
@@ -482,6 +913,7 @@ export function generateChunkBlocks(
 
       const groundY = getTerrainHeight(wx, wz, seed);
       if (groundY <= WATER_LEVEL + 1) continue;
+      if (sampleCaveAt(wx, groundY, wz, groundY, getOceanBlend(wx, wz, seed), seed).carved) continue;
       const trunkH = 4 + Math.floor(hash2D(wx, wz, seed + 3137) * 3);
       const leanX = hash2D(wx, wz, seed + 3163) > 0.75 ? 1 : 0;
 
@@ -663,9 +1095,9 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
       coveredPlantMap.set(`${wx},${wy},${wz}`, plantId);
     }
   }
-  const metaMap = new Map<string, { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
-  for (const [wx, wy, wz, facing, lit] of input.blockMeta) {
-    metaMap.set(`${wx},${wy},${wz}`, { facing, lit });
+  const metaMap = new Map<string, BlockMeta>();
+  for (const [wx, wy, wz, facing, lit, open, half, chestHalf] of input.blockMeta) {
+    metaMap.set(`${wx},${wy},${wz}`, { facing, lit, open, half, chestHalf });
   }
   const grazedSet = new Set<string>();
   for (const [wx, wy, wz] of input.grazed) {
@@ -714,6 +1146,14 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
   const isSkyFast = (lx: number, ly: number, lz: number): boolean => {
     if (lx < -1 || lx > CHUNK_SIZE || lz < -1 || lz > CHUNK_SIZE) return true;
     return ly > paddedSkyTop[paddedSkyIndex(lx, lz)];
+  };
+
+  /** Returns sky exposure [0.10..1.0]: 1.0 under open sky, 0.34 shallow shade, 0.10 deep underground caves. */
+  const sampleSkyOccFast = (lx: number, ly: number, lz: number): number => {
+    if (lx < -1 || lx > CHUNK_SIZE || lz < -1 || lz > CHUNK_SIZE) return 1.0;
+    const top = paddedSkyTop[paddedSkyIndex(lx, lz)];
+    if (ly > top) return 1.0;
+    return top - ly >= 4 ? 0.10 : 0.34;
   };
 
   const sampleSmoothFaceBlockLight = (
@@ -827,6 +1267,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
   const wDepth: number[] = [];
   const wFoam: number[] = [];
   const wWaveMask: number[] = [];
+  const wSky: number[] = [];
   const wBlockLight: number[] = [];
   const wIdx: number[] = [];
 
@@ -981,6 +1422,10 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
           const topFlushWithCeiling =
             topH00 >= 0.999 && topH10 >= 0.999 && topH11 >= 0.999 && topH01 >= 0.999;
           const waterGlow = blockLightToGlow(Math.max(getLightFast(lx, ly, lz), getLightFast(lx, ly + 1, lz)));
+          const waterSky = Math.max(
+            sampleSkyOccFast(lx, ly, lz),
+            sampleSkyOccFast(lx, Math.min(CHUNK_HEIGHT - 1, ly + 1), lz)
+          );
 
           for (const face of FACE_DIRS) {
             const nlx = lx + face.dir[0];
@@ -1046,6 +1491,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
               }
               wFoam.push(foamVal);
               wWaveMask.push(waveMask);
+              wSky.push(waterSky);
               wBlockLight.push(waterGlow);
             }
             wIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
@@ -1475,8 +1921,498 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
           continue;
         }
 
-        // 6. Standard Solid & Cutout Leaf Cubes
-        const isCutout = bid === BLOCK_IDS.LEAVES;
+        // 6. Custom 3D Building Blocks (Stalactites, Doors, Fences, Gates, Ladders, Slabs, Stairs)
+        const pushSubBox = (
+          useCutout: boolean,
+          x0: number,
+          y0: number,
+          z0: number,
+          x1: number,
+          y1: number,
+          z1: number,
+          tileTop: number,
+          tileSide: number,
+          tileBottom: number,
+          fullUv = false,
+          skipDir?: [number, number, number],
+          tintRgb?: [number, number, number]
+        ) => {
+          const pArr = useCutout ? cPos : oPos;
+          const nArr = useCutout ? cNorm : oNorm;
+          const uArr = useCutout ? cUv : oUv;
+          const aArr = useCutout ? cAO : oAO;
+          const sArr = useCutout ? cSky : oSky;
+          const lArr = useCutout ? cBlockLight : oBlockLight;
+          const tArr = useCutout ? cTint : oTint;
+          const swArr = useCutout ? cSway : oSway;
+          const snArr = useCutout ? cSnowWeight : oSnowWeight;
+          const rArr = useCutout ? cUvRect : oUvRect;
+          const iArr = useCutout ? cIdx : oIdx;
+
+          const subFaces: Array<{
+            dir: [number, number, number];
+            corners: [number, number, number][];
+            uvs: [number, number][];
+            tile: number;
+            shade: number;
+          }> = [
+            {
+              dir: [0, 1, 0],
+              corners: [
+                [x0, y1, z1],
+                [x1, y1, z1],
+                [x1, y1, z0],
+                [x0, y1, z0],
+              ],
+              uvs: fullUv
+                ? [[0, 0], [1, 0], [1, 1], [0, 1]]
+                : [[x0, 1 - z1], [x1, 1 - z1], [x1, 1 - z0], [x0, 1 - z0]],
+              tile: tileTop,
+              shade: 1.0,
+            },
+            {
+              dir: [0, -1, 0],
+              corners: [
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y0, z1],
+                [x0, y0, z1],
+              ],
+              uvs: fullUv
+                ? [[0, 0], [1, 0], [1, 1], [0, 1]]
+                : [[x0, z0], [x1, z0], [x1, z1], [x0, z1]],
+              tile: tileBottom,
+              shade: 0.56,
+            },
+            {
+              dir: [1, 0, 0],
+              corners: [
+                [x1, y0, z1],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x1, y1, z1],
+              ],
+              uvs: fullUv
+                ? [[0, 1], [1, 1], [1, 0], [0, 0]]
+                : [[1 - z1, 1 - y0], [1 - z0, 1 - y0], [1 - z0, 1 - y1], [1 - z1, 1 - y1]],
+              tile: tileSide,
+              shade: 0.84,
+            },
+            {
+              dir: [-1, 0, 0],
+              corners: [
+                [x0, y0, z0],
+                [x0, y0, z1],
+                [x0, y1, z1],
+                [x0, y1, z0],
+              ],
+              uvs: fullUv
+                ? [[0, 1], [1, 1], [1, 0], [0, 0]]
+                : [[z0, 1 - y0], [z1, 1 - y0], [z1, 1 - y1], [z0, 1 - y1]],
+              tile: tileSide,
+              shade: 0.84,
+            },
+            {
+              dir: [0, 0, 1],
+              corners: [
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
+              ],
+              uvs: fullUv
+                ? [[0, 1], [1, 1], [1, 0], [0, 0]]
+                : [[x0, 1 - y0], [x1, 1 - y0], [x1, 1 - y1], [x0, 1 - y1]],
+              tile: tileSide,
+              shade: 0.74,
+            },
+            {
+              dir: [0, 0, -1],
+              corners: [
+                [x1, y0, z0],
+                [x0, y0, z0],
+                [x0, y1, z0],
+                [x1, y1, z0],
+              ],
+              uvs: fullUv
+                ? [[0, 1], [1, 1], [1, 0], [0, 0]]
+                : [[1 - x1, 1 - y0], [1 - x0, 1 - y0], [1 - x0, 1 - y1], [1 - x1, 1 - y1]],
+              tile: tileSide,
+              shade: 0.74,
+            },
+          ];
+
+          const cellLight = blockLightToGlow(
+            Math.max(
+              getLightFast(lx, ly, lz),
+              getLightFast(lx, ly + 1, lz),
+              getLightFast(lx + 1, ly, lz),
+              getLightFast(lx - 1, ly, lz),
+              getLightFast(lx, ly, lz + 1),
+              getLightFast(lx, ly, lz - 1)
+            )
+          );
+          const cellSky = Math.max(sampleSkyOccFast(lx, ly, lz), sampleSkyOccFast(lx, ly + 1, lz));
+
+          for (const f of subFaces) {
+            if (skipDir && f.dir[0] === skipDir[0] && f.dir[1] === skipDir[1] && f.dir[2] === skipDir[2]) {
+              continue;
+            }
+            const rect = getTileUVRectFromLayout(f.tile, atlasLayout);
+            const rw = rect.u1 - rect.u0;
+            const rh = rect.v1 - rect.v0;
+            const vStart = pArr.length / 3;
+            for (let ci = 0; ci < 4; ci++) {
+              const c = f.corners[ci];
+              const uv = f.uvs[ci];
+              pArr.push(lx + c[0], ly + c[1], lz + c[2]);
+              nArr.push(f.dir[0], f.dir[1], f.dir[2]);
+              uArr.push(rect.u0 + clamp(uv[0], 0, 1) * rw, rect.v0 + clamp(uv[1], 0, 1) * rh);
+              aArr.push(f.shade);
+              sArr.push(cellSky);
+              lArr.push(cellLight);
+              if (tintRgb) {
+                tArr.push(tintRgb[0], tintRgb[1], tintRgb[2]);
+              } else {
+                tArr.push(1.0, 1.0, 1.0);
+              }
+              swArr.push(0.0);
+              snArr.push(0.0);
+              rArr.push(rect.u0, rect.v0, rw, rh);
+            }
+            iArr.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+          }
+        };
+
+        // 6a. Cave Dripstone Stalactite / Stalagmite (auto ceiling-hung or floor-standing taper)
+        if (bid === BLOCK_IDS.STALACTITE) {
+          const aboveId = getFast(lx, ly + 1, lz);
+          const belowId = getFast(lx, ly - 1, lz);
+          let anchoredCeiling = false;
+          for (let dy = 1; dy <= 4; dy++) {
+            const upId = getFast(lx, ly + dy, lz);
+            if (upId === BLOCK_IDS.STALACTITE) continue;
+            anchoredCeiling = isOpaqueFast(lx, ly + dy, lz);
+            break;
+          }
+          let anchoredFloor = false;
+          for (let dy = 1; dy <= 4; dy++) {
+            const dnId = getFast(lx, ly - dy, lz);
+            if (dnId === BLOCK_IDS.STALACTITE) continue;
+            anchoredFloor = isOpaqueFast(lx, ly - dy, lz);
+            break;
+          }
+          const hanging = anchoredCeiling || !anchoredFloor;
+          const isTip = hanging ? belowId !== BLOCK_IDS.STALACTITE : aboveId !== BLOCK_IDS.STALACTITE;
+          const isBase = hanging ? isOpaqueFast(lx, ly + 1, lz) : isOpaqueFast(lx, ly - 1, lz);
+
+          if (hanging) {
+            const topHalf = isBase ? 0.34 : 0.24;
+            const midHalf = isTip ? 0.16 : 0.20;
+            const botHalf = isTip ? 0.07 : 0.16;
+            pushSubBox(false, 0.5 - topHalf, 0.62, 0.5 - topHalf, 0.5 + topHalf, 1.0, 0.5 + topHalf, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE);
+            pushSubBox(false, 0.5 - midHalf, 0.28, 0.5 - midHalf, 0.5 + midHalf, 0.62, 0.5 + midHalf, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE);
+            pushSubBox(false, 0.5 - botHalf, isTip ? 0.04 : 0.0, 0.5 - botHalf, 0.5 + botHalf, 0.28, 0.5 + botHalf, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE);
+          } else {
+            const botHalf = isBase ? 0.34 : 0.24;
+            const midHalf = isTip ? 0.16 : 0.20;
+            const topHalf = isTip ? 0.07 : 0.16;
+            pushSubBox(false, 0.5 - botHalf, 0.0, 0.5 - botHalf, 0.5 + botHalf, 0.38, 0.5 + botHalf, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE);
+            pushSubBox(false, 0.5 - midHalf, 0.38, 0.5 - midHalf, 0.5 + midHalf, 0.72, 0.5 + midHalf, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE);
+            pushSubBox(false, 0.5 - topHalf, 0.72, 0.5 - topHalf, 0.5 + topHalf, isTip ? 0.96 : 1.0, 0.5 + topHalf, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE, TILE_INDEX.STALACTITE);
+          }
+          continue;
+        }
+
+        // 6b. 2-Block Wooden Door (opaque lower half, windowed cutout upper half, swings 90 deg on open)
+        if (bid === BLOCK_IDS.WOODEN_DOOR) {
+          const meta = metaMap.get(`${wx},${ly},${wz}`);
+          const facing = meta?.facing ?? 'S';
+          const open = Boolean(meta?.open);
+          const isTop = meta?.half === 'top' || getFast(lx, ly - 1, lz) === BLOCK_IDS.WOODEN_DOOR;
+          const tile = isTop ? TILE_INDEX.DOOR_TOP : TILE_INDEX.DOOR_BOTTOM;
+          const edge: 'N' | 'S' | 'E' | 'W' = !open
+            ? facing === 'N' || facing === 'S' || facing === 'E' || facing === 'W'
+              ? facing
+              : 'S'
+            : facing === 'S'
+            ? 'W'
+            : facing === 'N'
+            ? 'E'
+            : facing === 'E'
+            ? 'S'
+            : 'N';
+          const [x0, z0, x1, z1] =
+            edge === 'S'
+              ? [0, 0.84, 1, 1]
+              : edge === 'N'
+              ? [0, 0, 1, 0.16]
+              : edge === 'E'
+              ? [0.84, 0, 1, 1]
+              : [0, 0, 0.16, 1];
+          pushSubBox(isTop, x0, 0, z0, x1, 1, z1, TILE_INDEX.PLANKS, tile, TILE_INDEX.PLANKS, true);
+          continue;
+        }
+
+        // 6c. Auto-connecting Wooden Fence
+        if (bid === BLOCK_IDS.WOODEN_FENCE) {
+          const connectsTo = (id: BlockId): boolean =>
+            id === BLOCK_IDS.WOODEN_FENCE ||
+            id === BLOCK_IDS.FENCE_GATE ||
+            (id !== BLOCK_IDS.AIR && id !== BLOCK_IDS.WATER && !(BLOCKS[id]?.transparent ?? true));
+          // Central post
+          pushSubBox(false, 0.375, 0, 0.375, 0.625, 1.0, 0.625, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+          if (connectsTo(getFast(lx + 1, ly, lz))) {
+            pushSubBox(false, 0.625, 0.72, 0.4375, 1.0, 0.90, 0.5625, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.625, 0.32, 0.4375, 1.0, 0.50, 0.5625, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+          }
+          if (connectsTo(getFast(lx - 1, ly, lz))) {
+            pushSubBox(false, 0.0, 0.72, 0.4375, 0.375, 0.90, 0.5625, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.0, 0.32, 0.4375, 0.375, 0.50, 0.5625, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+          }
+          if (connectsTo(getFast(lx, ly, lz + 1))) {
+            pushSubBox(false, 0.4375, 0.72, 0.625, 0.5625, 0.90, 1.0, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.4375, 0.32, 0.625, 0.5625, 0.50, 1.0, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+          }
+          if (connectsTo(getFast(lx, ly, lz - 1))) {
+            pushSubBox(false, 0.4375, 0.72, 0.0, 0.5625, 0.90, 0.375, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.4375, 0.32, 0.0, 0.5625, 0.50, 0.375, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+          }
+          continue;
+        }
+
+        // 6d. Hinged Fence Gate (double swinging gate leaves)
+        if (bid === BLOCK_IDS.FENCE_GATE) {
+          const meta = metaMap.get(`${wx},${ly},${wz}`);
+          const facing = meta?.facing ?? 'S';
+          const open = Boolean(meta?.open);
+          const alongZ = facing === 'E' || facing === 'W';
+          if (alongZ) {
+            // Side posts at z=0 and z=1
+            pushSubBox(false, 0.42, 0.0, 0.0, 0.58, 1.0, 0.14, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.42, 0.0, 0.86, 0.58, 1.0, 1.0, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            if (!open) {
+              pushSubBox(false, 0.44, 0.70, 0.14, 0.56, 0.92, 0.86, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+              pushSubBox(false, 0.44, 0.28, 0.14, 0.56, 0.50, 0.86, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+              pushSubBox(false, 0.43, 0.28, 0.44, 0.57, 0.92, 0.56, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            } else {
+              // Swung open leaves
+              const dir = facing === 'E' ? 1 : -1;
+              const gx0 = dir > 0 ? 0.52 : 0.06;
+              const gx1 = dir > 0 ? 0.94 : 0.48;
+              pushSubBox(false, gx0, 0.28, 0.02, gx1, 0.90, 0.14, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+              pushSubBox(false, gx0, 0.28, 0.86, gx1, 0.90, 0.98, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            }
+          } else {
+            // Side posts at x=0 and x=1
+            pushSubBox(false, 0.0, 0.0, 0.42, 0.14, 1.0, 0.58, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.86, 0.0, 0.42, 1.0, 1.0, 0.58, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            if (!open) {
+              pushSubBox(false, 0.14, 0.70, 0.44, 0.86, 0.92, 0.56, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+              pushSubBox(false, 0.14, 0.28, 0.44, 0.86, 0.50, 0.56, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+              pushSubBox(false, 0.44, 0.28, 0.43, 0.56, 0.92, 0.57, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            } else {
+              const dir = facing === 'S' ? 1 : -1;
+              const gz0 = dir > 0 ? 0.52 : 0.06;
+              const gz1 = dir > 0 ? 0.94 : 0.48;
+              pushSubBox(false, 0.02, 0.28, gz0, 0.14, 0.90, gz1, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+              pushSubBox(false, 0.86, 0.28, gz0, 0.98, 0.90, gz1, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            }
+          }
+          continue;
+        }
+
+        // 6e. 3D Wall-Mounted Wooden Ladder (two rails + 4 rungs)
+        if (bid === BLOCK_IDS.LADDER) {
+          const facing = metaMap.get(`${wx},${ly},${wz}`)?.facing ?? 'S';
+          // Facing points AWAY from the supporting wall (matching torch wall facing convention!)
+          if (facing === 'E') {
+            // Attached to west wall (x = 0..0.10)
+            pushSubBox(false, 0.01, 0, 0.10, 0.10, 1, 0.22, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.01, 0, 0.78, 0.10, 1, 0.90, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            for (const ry of [0.10, 0.35, 0.60, 0.85]) {
+              pushSubBox(false, 0.02, ry, 0.22, 0.11, ry + 0.08, 0.78, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            }
+          } else if (facing === 'W') {
+            // Attached to east wall (x = 0.90..0.99)
+            pushSubBox(false, 0.90, 0, 0.10, 0.99, 1, 0.22, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.90, 0, 0.78, 0.99, 1, 0.90, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            for (const ry of [0.10, 0.35, 0.60, 0.85]) {
+              pushSubBox(false, 0.89, ry, 0.22, 0.98, ry + 0.08, 0.78, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            }
+          } else if (facing === 'S') {
+            // Attached to north wall (z = 0..0.10)
+            pushSubBox(false, 0.10, 0, 0.01, 0.22, 1, 0.10, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.78, 0, 0.01, 0.90, 1, 0.10, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            for (const ry of [0.10, 0.35, 0.60, 0.85]) {
+              pushSubBox(false, 0.22, ry, 0.02, 0.78, ry + 0.08, 0.11, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            }
+          } else {
+            // Facing 'N' -> attached to south wall (z = 0.90..0.99)
+            pushSubBox(false, 0.10, 0, 0.90, 0.22, 1, 0.99, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            pushSubBox(false, 0.78, 0, 0.90, 0.90, 1, 0.99, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            for (const ry of [0.10, 0.35, 0.60, 0.85]) {
+              pushSubBox(false, 0.22, ry, 0.89, 0.78, ry + 0.08, 0.98, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS, TILE_INDEX.PLANKS);
+            }
+          }
+          continue;
+        }
+
+        // 6f. Half-Slabs (Bottom, Top, or Stacked Double Slab)
+        if (isSlabBlock(bid)) {
+          const half = metaMap.get(`${wx},${ly},${wz}`)?.half ?? 'bottom';
+          const y0 = half === 'top' ? 0.5 : 0.0;
+          const y1 = half === 'bottom' ? 0.5 : 1.0;
+          pushSubBox(false, 0, y0, 0, 1, y1, 1, def.tileTop, def.tileSide, def.tileBottom);
+          continue;
+        }
+
+        // 6g. Directional 2-Step Stairs (with automatic inner & outer 90° corner connections)
+        if (isStairBlock(bid)) {
+          const facing = normalizeCardinalFacing(metaMap.get(`${wx},${ly},${wz}`)?.facing, 'N');
+          // Bottom full slab
+          pushSubBox(false, 0, 0, 0, 1, 0.5, 1, def.tileTop, def.tileSide, def.tileBottom);
+          // Resolve connected upper step sub-box(es) (straight, outer corner, or inner L-corner)
+          const getNeighborStairFacing = (dx: number, dz: number): CardinalFacing | null => {
+            const nbId = getFast(lx + dx, ly, lz + dz);
+            if (!isStairBlock(nbId)) return null;
+            return normalizeCardinalFacing(metaMap.get(`${wx + dx},${ly},${wz + dz}`)?.facing, 'N');
+          };
+          const { boxes: upperBoxes } = resolveConnectedStairUpperBoxes(facing, getNeighborStairFacing);
+          for (const [bx0, by0, bz0, bx1, by1, bz1] of upperBoxes) {
+            pushSubBox(false, bx0, by0, bz0, bx1, by1, bz1, def.tileTop, def.tileSide, def.tileBottom);
+          }
+          continue;
+        }
+
+        // 6h. Seamless Merged Double Storage Chest (2-block wide, single centered latch, no inner seam)
+        if (bid === BLOCK_IDS.STORAGE_CHEST) {
+          const cMeta = metaMap.get(`${wx},${ly},${wz}`);
+          if (cMeta?.chestHalf === 'left' || cMeta?.chestHalf === 'right') {
+            const chestFacing = normalizeCardinalFacing(cMeta.facing, 'S');
+            const [pdx, pdz] = getDoubleChestPartnerOffset(chestFacing, cMeta.chestHalf);
+            if (getFast(lx + pdx, ly, lz + pdz) === BLOCK_IDS.STORAGE_CHEST) {
+              const cellLight = blockLightToGlow(
+                Math.max(
+                  getLightFast(lx, ly, lz),
+                  getLightFast(lx, ly + 1, lz),
+                  getLightFast(lx + 1, ly, lz),
+                  getLightFast(lx - 1, ly, lz),
+                  getLightFast(lx, ly, lz + 1),
+                  getLightFast(lx, ly, lz - 1)
+                )
+              );
+              const cellSky = Math.max(sampleSkyOccFast(lx, ly, lz), sampleSkyOccFast(lx, ly + 1, lz));
+              const inset = 0.025;
+              const topY = 0.96;
+              const x0 = pdx === -1 ? 0.0 : inset;
+              const x1 = pdx === 1 ? 1.0 : 1.0 - inset;
+              const z0 = pdz === -1 ? 0.0 : inset;
+              const z1 = pdz === 1 ? 1.0 : 1.0 - inset;
+
+              // Each face carries its local U and V world-axis vectors so UV half-splitting works for all 4 facings
+              const chestFaces: Array<{
+                dir: [number, number, number];
+                uAxis: [number, number];
+                vAxis: [number, number];
+                corners: [number, number, number][];
+                uvs: [number, number][];
+                tile: number;
+                shade: number;
+              }> = [
+                {
+                  dir: [0, 1, 0],
+                  uAxis: [1, 0],
+                  vAxis: [0, -1],
+                  corners: [[x0, topY, z1], [x1, topY, z1], [x1, topY, z0], [x0, topY, z0]],
+                  uvs: [[0, 0], [1, 0], [1, 1], [0, 1]],
+                  tile: TILE_INDEX.STORAGE_CHEST_TOP,
+                  shade: 1.0,
+                },
+                {
+                  dir: [0, -1, 0],
+                  uAxis: [1, 0],
+                  vAxis: [0, 1],
+                  corners: [[x0, 0, z0], [x1, 0, z0], [x1, 0, z1], [x0, 0, z1]],
+                  uvs: [[0, 0], [1, 0], [1, 1], [0, 1]],
+                  tile: TILE_INDEX.STORAGE_CHEST_TOP,
+                  shade: 0.56,
+                },
+                {
+                  dir: [1, 0, 0],
+                  uAxis: [0, -1],
+                  vAxis: [0, 0],
+                  corners: [[x1, 0, z1], [x1, 0, z0], [x1, topY, z0], [x1, topY, z1]],
+                  uvs: [[0, 1], [1, 1], [1, 0], [0, 0]],
+                  tile: chestFacing === 'E' ? TILE_INDEX.STORAGE_CHEST_FRONT : TILE_INDEX.STORAGE_CHEST_SIDE,
+                  shade: 0.84,
+                },
+                {
+                  dir: [-1, 0, 0],
+                  uAxis: [0, 1],
+                  vAxis: [0, 0],
+                  corners: [[x0, 0, z0], [x0, 0, z1], [x0, topY, z1], [x0, topY, z0]],
+                  uvs: [[0, 1], [1, 1], [1, 0], [0, 0]],
+                  tile: chestFacing === 'W' ? TILE_INDEX.STORAGE_CHEST_FRONT : TILE_INDEX.STORAGE_CHEST_SIDE,
+                  shade: 0.84,
+                },
+                {
+                  dir: [0, 0, 1],
+                  uAxis: [1, 0],
+                  vAxis: [0, 0],
+                  corners: [[x0, 0, z1], [x1, 0, z1], [x1, topY, z1], [x0, topY, z1]],
+                  uvs: [[0, 1], [1, 1], [1, 0], [0, 0]],
+                  tile: chestFacing === 'S' ? TILE_INDEX.STORAGE_CHEST_FRONT : TILE_INDEX.STORAGE_CHEST_SIDE,
+                  shade: 0.74,
+                },
+                {
+                  dir: [0, 0, -1],
+                  uAxis: [-1, 0],
+                  vAxis: [0, 0],
+                  corners: [[x1, 0, z0], [x0, 0, z0], [x0, topY, z0], [x1, topY, z0]],
+                  uvs: [[0, 1], [1, 1], [1, 0], [0, 0]],
+                  tile: chestFacing === 'N' ? TILE_INDEX.STORAGE_CHEST_FRONT : TILE_INDEX.STORAGE_CHEST_SIDE,
+                  shade: 0.74,
+                },
+              ];
+
+              for (const f of chestFaces) {
+                // Skip the shared internal wall between left & right halves
+                if (f.dir[0] === pdx && f.dir[1] === 0 && f.dir[2] === pdz) continue;
+                const rect = getTileUVRectFromLayout(f.tile, atlasLayout);
+                const rw = rect.u1 - rect.u0;
+                const rh = rect.v1 - rect.v0;
+                const uDot = f.uAxis[0] * pdx + f.uAxis[1] * pdz;
+                const vDot = f.vAxis[0] * pdx + f.vAxis[1] * pdz;
+                const vStart = oPos.length / 3;
+                for (let ci = 0; ci < 4; ci++) {
+                  const c = f.corners[ci];
+                  let lu = f.uvs[ci][0];
+                  let lv = f.uvs[ci][1];
+                  if (uDot > 0) lu = lu * 0.5;
+                  else if (uDot < 0) lu = 0.5 + lu * 0.5;
+                  if (vDot > 0) lv = lv * 0.5;
+                  else if (vDot < 0) lv = 0.5 + lv * 0.5;
+                  oPos.push(lx + c[0], ly + c[1], lz + c[2]);
+                  oNorm.push(f.dir[0], f.dir[1], f.dir[2]);
+                  oUv.push(rect.u0 + lu * rw, rect.v0 + lv * rh);
+                  oAO.push(f.shade);
+                  oSky.push(cellSky);
+                  oBlockLight.push(cellLight);
+                  oTint.push(1.0, 1.0, 1.0);
+                  oSway.push(0.0);
+                  oSnowWeight.push(0.0);
+                  oUvRect.push(rect.u0, rect.v0, rw, rh);
+                }
+                oIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+              }
+              continue;
+            }
+          }
+        }
+
+        // 7. Standard Solid, Cutout Leaf & Clear Glass Cubes
+        const isCutout = bid === BLOCK_IDS.LEAVES || bid === BLOCK_IDS.GLASS;
         const posArr = isCutout ? cPos : oPos;
         const normArr = isCutout ? cNorm : oNorm;
         const uvArr = isCutout ? cUv : oUv;
@@ -1499,7 +2435,10 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
           const neighborId = getFast(nlx, nly, nlz);
           const neighborTransparent = neighborId === BLOCK_IDS.AIR || (BLOCKS[neighborId]?.transparent ?? false);
           if (!neighborTransparent) continue;
-          if (isCutout && neighborId === BLOCK_IDS.LEAVES && (face.dir[1] < 0 || hash3D(wx, ly, wz, 7) > 0.35)) {
+          if (bid === BLOCK_IDS.GLASS && neighborId === BLOCK_IDS.GLASS) {
+            continue;
+          }
+          if (bid === BLOCK_IDS.LEAVES && neighborId === BLOCK_IDS.LEAVES && (face.dir[1] < 0 || hash3D(wx, ly, wz, 7) > 0.35)) {
             continue;
           }
 
@@ -1520,7 +2459,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
           const rw = rect.u1 - rect.u0;
           const rh = rect.v1 - rect.v0;
 
-          const skyExposed = bid === BLOCK_IDS.RUIN_LANTERN ? 1.0 : isSkyFast(nlx, nly, nlz) ? 1.0 : 0.32;
+          const skyExposed = bid === BLOCK_IDS.RUIN_LANTERN ? 1.0 : sampleSkyOccFast(nlx, nly, nlz);
           const useTint = (def.tintTop && face.faceKind === 'top') || bid === BLOCK_IDS.LEAVES;
           const tint: [number, number, number] = useTint ? sampleGrassTint(wx, wz, ly) : [1.0, 1.0, 1.0];
 
@@ -1561,7 +2500,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
             skyArr.push(skyExposed);
             lightArr.push(sampleSmoothFaceBlockLight(lx, ly, lz, face.dir, c, selfEmit));
             tintArr.push(tint[0], tint[1], tint[2]);
-            swayArr.push(isCutout ? 0.16 : 0.0);
+            swayArr.push(bid === BLOCK_IDS.LEAVES ? 0.16 : 0.0);
             snowWeightArr.push(bid === BLOCK_IDS.LEAVES ? 1.0 : 0.0);
             rectArr.push(rect.u0, rect.v0, rw, rh);
           }
@@ -1618,6 +2557,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
             depth: new Float32Array(wDepth),
             foam: new Float32Array(wFoam),
             waveMask: new Float32Array(wWaveMask),
+            sky: new Float32Array(wSky),
             blockLight: new Float32Array(wBlockLight),
             idx: new Uint32Array(wIdx),
           }

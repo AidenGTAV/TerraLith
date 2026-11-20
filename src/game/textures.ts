@@ -1514,6 +1514,310 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       }
       break;
     }
+
+    case TILE_INDEX.GOLD_ORE: {
+      const cracks = crackNetwork(u, v, 5, 3407);
+      const quartz = speckle(u, v, 28, 0.76, 3413);
+      const stoneBase = (100 + macro * 26 + meso * 18 + (micro - 0.5) * 14) * (1.0 - cracks * 0.55);
+      const goldPatches: [number, number, number, number][] = [
+        [0.22, 0.78, 0.12, 0.08],
+        [0.72, 0.70, 0.13, 0.085],
+        [0.44, 0.52, 0.14, 0.08],
+        [0.24, 0.28, 0.11, 0.075],
+        [0.74, 0.24, 0.13, 0.08],
+      ];
+      let inOre = false;
+      let inRim = false;
+      let oreDepth = 0;
+      const warpX = (fbm2D(u * 9, v * 9, 2, 2.0, 0.5, 3433, 9) - 0.5) * 0.06;
+      const warpY = (fbm2D(u * 9 + 5, v * 9 + 3, 2, 2.0, 0.5, 3449, 9) - 0.5) * 0.06;
+      for (const [px, py, rx, ry] of goldPatches) {
+        const dx = (u + warpX - px) / rx;
+        const dy = (v + warpY - py) / ry;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 1.0) {
+          inOre = true;
+          oreDepth = Math.max(oreDepth, 1.0 - Math.sqrt(d2));
+        } else if (d2 < 1.48) {
+          inRim = true;
+        }
+      }
+      if (inOre) {
+        const glint = speckle(u, v, 32, 0.72, 3461);
+        const col = gradientRamp(smoothstep(0.1, 0.85, oreDepth * 0.7 + micro * 0.4), [
+          [0.0, [168, 118, 26]],
+          [0.45, [232, 182, 48]],
+          [0.82, [252, 218, 92]],
+          [1.0, [255, 245, 178]],
+        ]);
+        r = col[0] + glint * 24;
+        g = col[1] + glint * 22;
+        b = col[2] + glint * 18;
+        h = 0.70 + oreDepth * 0.25 + glint * 0.05;
+        ao = bevAO * (0.88 + oreDepth * 0.12);
+        rough = clamp(0.24 - glint * 0.12 - oreDepth * 0.08, 0.08, 0.42);
+        metal = clamp(0.84 + oreDepth * 0.14, 0.75, 0.98);
+      } else {
+        const rimDark = inRim ? 0.72 : 1.0;
+        r = (stoneBase + quartz * 28) * rimDark;
+        g = (stoneBase + quartz * 28) * rimDark;
+        b = (stoneBase + 4 + quartz * 30) * rimDark;
+        h = (0.52 + meso * 0.18 - cracks * 0.32) * (inRim ? 0.76 : 1.0);
+        ao = bevAO * (inRim ? 0.70 : 1.0 - cracks * 0.34);
+        rough = clamp(0.82 - quartz * 0.28, 0.44, 0.94);
+      }
+      break;
+    }
+
+    case TILE_INDEX.DIAMOND_ORE: {
+      const cracks = crackNetwork(u, v, 5, 3511);
+      const quartz = speckle(u, v, 30, 0.78, 3527);
+      const stoneBase = (86 + macro * 24 + meso * 16 + (micro - 0.5) * 14) * (1.0 - cracks * 0.56);
+      const gems: [number, number, number][] = [
+        [0.24, 0.72, 0.105],
+        [0.74, 0.74, 0.095],
+        [0.50, 0.48, 0.115],
+        [0.26, 0.24, 0.09],
+        [0.72, 0.28, 0.10],
+      ];
+      let inGem = false;
+      let inRim = false;
+      let gemDepth = 0;
+      for (const [gx, gy, gr] of gems) {
+        // Faceted diamond rhombus shape
+        const md = (Math.abs(u - gx) + Math.abs(v - gy)) / (gr * 1.32);
+        if (md < 1.0) {
+          inGem = true;
+          gemDepth = Math.max(gemDepth, 1.0 - md);
+        } else if (md < 1.32) {
+          inRim = true;
+        }
+      }
+      if (inGem) {
+        const facet = speckle(u, v, 34, 0.66, 3541);
+        const col = gradientRamp(smoothstep(0.05, 0.9, gemDepth * 0.75 + facet * 0.4), [
+          [0.0, [22, 148, 178]],
+          [0.45, [64, 218, 236]],
+          [0.82, [154, 246, 252]],
+          [1.0, [238, 254, 255]],
+        ]);
+        r = col[0] + facet * 28;
+        g = col[1] + facet * 20;
+        b = col[2] + facet * 12;
+        h = 0.74 + gemDepth * 0.22;
+        ao = 1.0;
+        rough = clamp(0.14 - gemDepth * 0.06, 0.06, 0.28);
+        metal = 0.35;
+      } else {
+        const rimDark = inRim ? 0.68 : 1.0;
+        r = (stoneBase + quartz * 22) * rimDark;
+        g = (stoneBase + 2 + quartz * 24) * rimDark;
+        b = (stoneBase + 10 + quartz * 28) * rimDark;
+        h = (0.50 + meso * 0.18 - cracks * 0.32) * (inRim ? 0.72 : 1.0);
+        ao = bevAO * (inRim ? 0.66 : 1.0 - cracks * 0.35);
+        rough = clamp(0.84 - quartz * 0.26, 0.48, 0.95);
+      }
+      break;
+    }
+
+    case TILE_INDEX.COBBLESTONE: {
+      const cobble = worley2D(u * 4.5 + (macro - 0.5) * 0.35, v * 4.5 + (meso - 0.5) * 0.35, 5, 3607);
+      const edge = cobble.f2 - cobble.f1;
+      const mortar = 1.0 - smoothstep(0.04, 0.13, edge);
+      const stoneShade = 84 + cobble.cellId * 52 + (micro - 0.5) * 18;
+      const moss = smoothstep(0.74, 0.9, macro) * mortar * 0.45;
+      r = (stoneShade * (1.0 - mortar * 0.55) - moss * 22) + (grain - 0.5) * 10;
+      g = (stoneShade * (1.0 - mortar * 0.55) + moss * 26) + (grain - 0.5) * 10;
+      b = ((stoneShade + 4) * (1.0 - mortar * 0.55) - moss * 26) + (grain - 0.5) * 10;
+      h = clamp(0.68 * (1.0 - mortar * 0.72) + micro * 0.14, 0.06, 0.96);
+      ao = bevAO * (1.0 - mortar * 0.62);
+      rough = clamp(0.82 + mortar * 0.14 - (1 - mortar) * 0.1, 0.48, 0.98);
+      break;
+    }
+
+    case TILE_INDEX.STONE_BRICKS: {
+      const row = Math.floor(v * 4.0);
+      const uOff = (u + (row % 2) * 0.5) % 1.0;
+      const fx = (uOff * 2.0) % 1.0;
+      const fy = (v * 4.0) % 1.0;
+      const dX = Math.min(fx, 1.0 - fx);
+      const dY = Math.min(fy, 1.0 - fy);
+      const joint = 1.0 - smoothstep(0.025, 0.065, Math.min(dX * 1.4, dY));
+      const brickId = hash2D(Math.floor(uOff * 2.0) + row * 7, row, 3671);
+      const chip = crackNetwork(u, v, 6, 3691) * 0.35;
+      const tone = 112 + (brickId - 0.5) * 28 + macro * 18 + (micro - 0.5) * 14;
+      const mult = (1.0 - joint * 0.58) * (1.0 - chip * 0.4);
+      r = tone * mult;
+      g = (tone + 1) * mult;
+      b = (tone + 5) * mult;
+      h = clamp(0.72 * (1.0 - joint * 0.74) - chip * 0.25 + micro * 0.08, 0.05, 0.96);
+      ao = bevAO * (1.0 - joint * 0.65);
+      rough = clamp(0.74 + joint * 0.2, 0.45, 0.96);
+      break;
+    }
+
+    case TILE_INDEX.GLASS: {
+      const border = Math.min(u, 1.0 - u, v, 1.0 - v);
+      const isFrame = border < 0.075;
+      const isInnerRim = border >= 0.075 && border < 0.11;
+      // Crisp diagonal glass specular glint streaks inside the clear pane
+      const diag1 = Math.abs((u - 0.24) - (v - 0.72)) < 0.026 && u > 0.14 && u < 0.36;
+      const diag2 = Math.abs((u - 0.68) - (v - 0.26)) < 0.022 && u > 0.60 && u < 0.78;
+      if (isFrame) {
+        r = 186 + (micro - 0.5) * 22;
+        g = 216 + (micro - 0.5) * 20;
+        b = 228 + (micro - 0.5) * 18;
+        a = 255;
+        h = 0.78;
+        ao = 0.92;
+        rough = 0.24;
+        metal = 0.18;
+      } else if (isInnerRim || diag1 || diag2) {
+        r = 224;
+        g = 246;
+        b = 255;
+        a = 255;
+        h = 0.58;
+        ao = 1.0;
+        rough = 0.10;
+        metal = 0.08;
+      } else {
+        r = 210;
+        g = 238;
+        b = 248;
+        a = 0;
+        h = 0.5;
+        ao = 1.0;
+        rough = 0.08;
+      }
+      break;
+    }
+
+    case TILE_INDEX.DOOR_BOTTOM:
+    case TILE_INDEX.DOOR_TOP: {
+      const isTop = tileIdx === TILE_INDEX.DOOR_TOP;
+      const edge = Math.min(u, 1.0 - u, v, 1.0 - v);
+      const grainW = directionalStreaks(u, v, Math.PI * 0.5, 4, 24, 3733 + tileIdx, 16);
+      const plankSeam = Math.abs((u * 4.0) % 1.0 - 0.5) > 0.45 ? 1 : 0;
+      const ironBand =
+        (!isTop && Math.abs(v - 0.22) < 0.045) ||
+        (isTop && Math.abs(v - 0.86) < 0.045);
+      const knob = !isTop && Math.hypot(u - 0.82, v - 0.86) < 0.065;
+      // Upper half has 2x2 framed window cutouts for sightline through closed doors
+      const winX = (u > 0.18 && u < 0.45) || (u > 0.55 && u < 0.82);
+      const winY = (v > 0.20 && v < 0.48) || (v > 0.56 && v < 0.78);
+      if (isTop && winX && winY) {
+        a = 0;
+        r = 210; g = 235; b = 245;
+        h = 0.5;
+        rough = 0.12;
+      } else if (knob) {
+        r = 218; g = 182; b = 78;
+        h = 0.92;
+        rough = 0.22;
+        metal = 0.88;
+      } else if (ironBand) {
+        r = 68; g = 72; b = 78;
+        h = 0.82;
+        rough = 0.42;
+        metal = 0.84;
+      } else {
+        const frame = edge < 0.11;
+        const woodShade = (frame ? 0.82 : 1.0) * (1.0 - plankSeam * 0.28);
+        const wc = gradientRamp(grainW * 0.75 + micro * 0.25, [
+          [0.0, [94, 62, 34]],
+          [0.5, [142, 98, 56]],
+          [1.0, [176, 128, 76]],
+        ]);
+        r = wc[0] * woodShade;
+        g = wc[1] * woodShade;
+        b = wc[2] * woodShade;
+        h = frame ? 0.74 : 0.52 + grainW * 0.18 - plankSeam * 0.22;
+        ao = bevAO * (1.0 - plankSeam * 0.38);
+        rough = 0.76;
+      }
+      break;
+    }
+
+    case TILE_INDEX.LADDER: {
+      const isRail = (u > 0.12 && u < 0.26) || (u > 0.74 && u < 0.88);
+      const rungDist = Math.abs(((v * 4.0) % 1.0) - 0.5);
+      const isRung = rungDist < 0.15 && u > 0.14 && u < 0.86;
+      if (isRail || isRung) {
+        const woodG = directionalStreaks(u, v, isRail ? Math.PI * 0.5 : 0, 4, 24, 3797, 16);
+        const shade = isRail ? 0.92 : 1.06;
+        r = (138 + woodG * 38) * shade;
+        g = (96 + woodG * 28) * shade;
+        b = (54 + woodG * 18) * shade;
+        h = isRung ? 0.78 : 0.64;
+        ao = 0.9;
+        rough = 0.74;
+      } else {
+        a = 0;
+        r = 0; g = 0; b = 0;
+      }
+      break;
+    }
+
+    case TILE_INDEX.STALACTITE: {
+      const streaks = directionalStreaks(u, v, Math.PI * 0.5, 4, 18, 3847, 16);
+      const wet = smoothstep(0.55, 0.85, macro);
+      const col = gradientRamp(streaks * 0.65 + meso * 0.35, [
+        [0.0, [96, 86, 76]],
+        [0.5, [136, 124, 110]],
+        [1.0, [172, 160, 144]],
+      ]);
+      r = col[0] * (1.0 - wet * 0.14);
+      g = col[1] * (1.0 - wet * 0.12);
+      b = col[2] * (1.0 - wet * 0.08);
+      h = 0.45 + streaks * 0.42;
+      ao = bevAO * (0.78 + 0.22 * streaks);
+      rough = clamp(0.68 - wet * 0.34, 0.22, 0.86);
+      break;
+    }
+
+    case TILE_INDEX.STORAGE_CHEST_TOP:
+    case TILE_INDEX.STORAGE_CHEST_SIDE:
+    case TILE_INDEX.STORAGE_CHEST_FRONT: {
+      const border = Math.min(u, 1.0 - u, v, 1.0 - v);
+      const isBand = border < 0.085 || (tileIdx !== TILE_INDEX.STORAGE_CHEST_TOP && Math.abs(v - 0.64) < 0.032);
+      const isLatch =
+        tileIdx === TILE_INDEX.STORAGE_CHEST_FRONT &&
+        Math.abs(u - 0.5) < 0.085 &&
+        v > 0.52 &&
+        v < 0.72;
+      const woodG = directionalStreaks(u, v, 0.0, 5, 22, 3911 + tileIdx, 16);
+      const plankLine = Math.abs(((v * 4.0) % 1.0) - 0.5) > 0.45 ? 1 : 0;
+      if (isLatch) {
+        r = 186; g = 192; b = 202;
+        h = 0.94;
+        ao = 1.0;
+        rough = 0.28;
+        metal = 0.88;
+      } else if (isBand) {
+        r = 66 + micro * 18;
+        g = 70 + micro * 18;
+        b = 76 + micro * 20;
+        h = 0.80;
+        ao = 0.85;
+        rough = 0.42;
+        metal = 0.82;
+      } else {
+        const wc = gradientRamp(woodG * 0.7 + micro * 0.3, [
+          [0.0, [118, 78, 42]],
+          [0.5, [164, 114, 62]],
+          [1.0, [196, 146, 86]],
+        ]);
+        const mult = 1.0 - plankLine * 0.24;
+        r = wc[0] * mult;
+        g = wc[1] * mult;
+        b = wc[2] * mult;
+        h = 0.52 + woodG * 0.22 - plankLine * 0.18;
+        ao = bevAO * (1.0 - plankLine * 0.32);
+        rough = 0.74;
+      }
+      break;
+    }
   }
 
   return {
@@ -1530,7 +1834,7 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
 
 export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBRAtlasSet {
   const pad = 4;
-  const gridCols = 7;
+  const gridCols = 8;
   const slotSize = tileSize + pad * 2;
   const atlasPx = gridCols * slotSize;
   const ss = tileSize <= 64 ? 4 : 2; // 4x4 supersampling up to 64x64, 2x2 for 128x128 (256x256 effective)
@@ -1554,7 +1858,7 @@ export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBR
   const imgO = ctxO.createImageData(atlasPx, atlasPx);
   const imgH = ctxH.createImageData(atlasPx, atlasPx);
 
-  const numTiles = 40;
+  const numTiles = 52;
   const tileAvgColors: THREE.Color[] = [];
   const heightBuf = new Float32Array(tileSize * tileSize);
 

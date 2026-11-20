@@ -10,7 +10,9 @@ import {
   CHUNK_HEIGHT,
   CHUNK_SIZE,
   WATER_LEVEL,
+  isDoorOrGateBlock,
   isLandPlant,
+  isSlabBlock,
   isWaterLoggedPlant,
   type BlockId,
 } from './constants';
@@ -20,14 +22,18 @@ import {
   SNOW_NATURAL_MAX_LAYERS,
   canSnowAccumulateOn,
   getChunkSnowSweepColumn,
+  getDoubleChestPartnerOffset,
   getSnowLayerHeight,
   isCactusSupportedOn,
+  isDoorSupportedOn,
+  isLadderSupportedOn,
   isLandPlantSupportedOn,
   isSnowLayerSupportedOn,
   isTorchSupportedOn,
   isWaterLoggedPlantSupportedOn,
   stepSnowLayerGrowth,
   stepSnowLayerMelt,
+  type BlockMeta,
 } from './rules';
 import { getTileUVRect, type PBRAtlasSet } from './textures';
 import {
@@ -120,7 +126,8 @@ interface FallingBlockEntity {
   vy: number;
   delay: number;
   blockId: BlockId;
-  mesh: THREE.Mesh;
+  mesh: THREE.Mesh | null;
+  shatterOnLand?: boolean;
 }
 
 // Face definitions live in ./chunkCore (shared with WebWorker)
@@ -139,14 +146,14 @@ export class VoxelWorld {
   public diffs = new Map<string, Map<number, number>>();
   public grazedAt = new Map<string, number>(); // "wx,wy,wz" -> simTime when grazed
   public playerPlacedBlocks = new Set<string>(); // tracks player-built blocks for Zombie siege/path logic
-  public blockMeta = new Map<string, { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean }>();
+  public blockMeta = new Map<string, BlockMeta>();
   public torchPositions = new Set<string>(); // "wx,wy,wz" of active placed torches for ember particles
   public snowLayers = new Map<string, number>(); // "wx,wy,wz" -> 1..8 layers
   public waterLevels = new Map<string, number>(); // "wx,wy,wz" -> 1..8 (absent = source level 0)
-  public generatedChests = new Map<string, { kind: 'ruin' | 'buried'; ruinX?: number; ruinZ?: number }>();
+  public generatedChests = new Map<string, { kind: 'ruin' | 'buried' | 'mine'; ruinX?: number; ruinZ?: number }>();
   public newlyGeneratedChests: Array<{
     key: string;
-    kind: 'ruin' | 'buried';
+    kind: 'ruin' | 'buried' | 'mine';
     ruinX?: number;
     ruinZ?: number;
   }> = [];
@@ -169,6 +176,7 @@ export class VoxelWorld {
   private fallingQueueSet = new Set<string>();
   private fallingBlocks: FallingBlockEntity[] = [];
   private fallingGeos = new Map<BlockId, THREE.BufferGeometry>();
+  private collapsingStalactite = false;
   private landedEvents: LandedBlockEvent[] = [];
   private poppedBlocks: PoppedBlockEvent[] = [];
   private waterQueue: Array<[number, number, number]> = [];
@@ -286,8 +294,10 @@ export class VoxelWorld {
     for (const geo of this.fallingGeos.values()) geo.dispose();
     this.fallingGeos.clear();
     for (const fb of this.fallingBlocks) {
-      fb.mesh.material = opaqueMat;
-      fb.mesh.geometry = this.getFallingBlockGeo(fb.blockId);
+      if (fb.mesh) {
+        fb.mesh.material = opaqueMat;
+        fb.mesh.geometry = this.getFallingBlockGeo(fb.blockId);
+      }
     }
     for (const chunk of this.chunks.values()) {
       if (chunk.opaqueMesh) chunk.opaqueMesh.material = opaqueMat;
@@ -364,6 +374,25 @@ export class VoxelWorld {
     for (const posKey of this.torchPositions) {
       const facing = this.blockMeta.get(posKey)?.facing ?? 'UP';
       out.push([posKey, facing]);
+    }
+    return out;
+  }
+
+  public loadBlockMeta(entries?: Array<[string, BlockMeta]>): void {
+    if (!entries) return;
+    for (const [posKey, meta] of entries) {
+      if (!meta || typeof meta !== 'object') continue;
+      const prev = this.blockMeta.get(posKey) ?? {};
+      this.blockMeta.set(posKey, { ...prev, ...meta });
+    }
+  }
+
+  public exportBlockMeta(): Array<[string, BlockMeta]> {
+    const out: Array<[string, BlockMeta]> = [];
+    for (const [posKey, meta] of this.blockMeta.entries()) {
+      if (meta && (meta.facing !== undefined || meta.lit !== undefined || meta.open !== undefined || meta.half !== undefined)) {
+        out.push([posKey, { ...meta }]);
+      }
     }
     return out;
   }
@@ -619,20 +648,34 @@ export class VoxelWorld {
   }
 
   public isSolid(wx: number, wy: number, wz: number): boolean {
-    const id = this.getBlock(wx, wy, wz);
+    const bx = Math.floor(wx);
+    const by = Math.floor(wy);
+    const bz = Math.floor(wz);
+    const id = this.getBlock(bx, by, bz);
     if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER) return false;
+    if (isDoorOrGateBlock(id) && this.blockMeta.get(`${bx},${by},${bz}`)?.open) {
+      return false;
+    }
     return BLOCKS[id]?.solid ?? false;
   }
 
   /**
    * Returns the world Y top surface of block (bx, by, bz) if it is solid,
-   * accounting for fractional snow layers, or null if non-solid.
+   * accounting for fractional snow layers, slabs, fences, and open doors/gates, or null if non-solid.
    */
   public sampleSolidTopY(bx: number, by: number, bz: number): number | null {
     const id = this.getBlock(bx, by, bz);
     if (id === BLOCK_IDS.AIR || id === BLOCK_IDS.WATER || !BLOCKS[id]?.solid) return null;
+    const meta = this.blockMeta.get(`${bx},${by},${bz}`);
+    if (isDoorOrGateBlock(id) && meta?.open) return null;
     if (id === BLOCK_IDS.SNOW_LAYER) {
       return by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz));
+    }
+    if (isSlabBlock(id)) {
+      return by + (meta?.half === 'top' || meta?.half === 'double' ? 1.0 : 0.5);
+    }
+    if (id === BLOCK_IDS.WOODEN_FENCE || id === BLOCK_IDS.FENCE_GATE) {
+      return by + 1.55;
     }
     return by + 1;
   }
@@ -704,9 +747,20 @@ export class VoxelWorld {
     if (byPlayer && blockId !== BLOCK_IDS.AIR) {
       this.playerPlacedBlocks.add(posKey);
     } else if (blockId === BLOCK_IDS.AIR) {
+      const removedMeta = this.blockMeta.get(posKey);
       this.playerPlacedBlocks.delete(posKey);
       this.grazedAt.delete(posKey);
       this.blockMeta.delete(posKey);
+      if (removedMeta?.chestHalf) {
+        const [pdx, pdz] = getDoubleChestPartnerOffset(removedMeta.facing, removedMeta.chestHalf);
+        const px = bx + pdx;
+        const pz = bz + pdz;
+        const pKey = `${px},${by},${pz}`;
+        const pMeta = this.blockMeta.get(pKey);
+        if (pMeta?.chestHalf && this.getBlock(px, by, pz) === BLOCK_IDS.STORAGE_CHEST) {
+          this.setBlockMeta(px, by, pz, { ...pMeta, chestHalf: undefined });
+        }
+      }
     }
 
     // Mark adjacent chunks dirty if on chunk edge for cross-chunk face culling & AO
@@ -737,7 +791,7 @@ export class VoxelWorld {
           this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
         }
       }
-      // Break wall-mounted torches attached to the 4 side faces of this block and emit drop events
+      // Break wall-mounted torches & ladders attached to the 4 side faces of this block and emit drop events
       const wallChecks: Array<[number, number, 'E' | 'W' | 'S' | 'N']> = [
         [bx + 1, bz, 'E'],
         [bx - 1, bz, 'W'],
@@ -745,11 +799,27 @@ export class VoxelWorld {
         [bx, bz - 1, 'N'],
       ];
       for (const [nx, nz, expectedFacing] of wallChecks) {
-        if (this.getBlock(nx, by, nz) === BLOCK_IDS.TORCH) {
+        const nb = this.getBlock(nx, by, nz);
+        if (nb === BLOCK_IDS.TORCH || (nb === BLOCK_IDS.LADDER && !isLadderSupportedOn(blockId))) {
           const nf = this.blockMeta.get(`${nx},${by},${nz}`)?.facing ?? 'UP';
           if (nf === expectedFacing) {
-            this.poppedBlocks.push({ wx: nx, wy: by, wz: nz, blockId: BLOCK_IDS.TORCH });
+            this.poppedBlocks.push({ wx: nx, wy: by, wz: nz, blockId: nb });
             this.setBlock(nx, by, nz, BLOCK_IDS.AIR, recordDiff, false);
+          }
+        }
+      }
+    }
+    if (!isTorchSupportedOn(blockId) && !this.collapsingStalactite) {
+      this.checkStalactiteCollapseAround(bx, by, bz, recordDiff);
+    }
+    if (!isDoorSupportedOn(blockId) && by + 1 < CHUNK_HEIGHT) {
+      if (this.getBlock(bx, by + 1, bz) === BLOCK_IDS.WOODEN_DOOR) {
+        const dMeta = this.blockMeta.get(`${bx},${by + 1},${bz}`);
+        if (dMeta?.half !== 'top') {
+          this.poppedBlocks.push({ wx: bx, wy: by + 1, wz: bz, blockId: BLOCK_IDS.WOODEN_DOOR });
+          this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+          if (by + 2 < CHUNK_HEIGHT && this.getBlock(bx, by + 2, bz) === BLOCK_IDS.WOODEN_DOOR) {
+            this.setBlock(bx, by + 2, bz, BLOCK_IDS.AIR, recordDiff, false);
           }
         }
       }
@@ -799,6 +869,82 @@ export class VoxelWorld {
     this.fallingQueue.push([bx, by, bz]);
   }
 
+  public getActiveFallingBlockCount(): number {
+    return this.fallingBlocks.length;
+  }
+
+  /**
+   * Collapses unsupported hanging stalactites below (bx, by, bz) or unsupported
+   * rising stalagmites above (bx, by, bz) into falling dripstone entities that
+   * shatter on impact into collectible dripstone drops.
+   */
+  private checkStalactiteCollapseAround(bx: number, by: number, bz: number, recordDiff: boolean): void {
+    this.collapsingStalactite = true;
+    try {
+      // 1. Hanging stalactite chain below the removed ceiling/upper segment
+      if (by - 1 >= 1 && this.getBlock(bx, by - 1, bz) === BLOCK_IDS.STALACTITE) {
+        let chainBottom = by - 1;
+        while (chainBottom > 1 && this.getBlock(bx, chainBottom - 1, bz) === BLOCK_IDS.STALACTITE) {
+          chainBottom--;
+        }
+        const hasFloorAnchor =
+          chainBottom - 1 >= 0 && isTorchSupportedOn(this.getBlock(bx, chainBottom - 1, bz));
+        if (!hasFloorAnchor) {
+          for (let sy = by - 1; sy >= chainBottom; sy--) {
+            const delay = Math.min(0.14, (by - 1 - sy) * 0.025);
+            this.spawnFallingDripstone(bx, sy, bz, delay, recordDiff);
+          }
+        }
+      }
+
+      // 2. Rising stalagmite chain above a removed floor/lower segment
+      if (by + 1 < CHUNK_HEIGHT && this.getBlock(bx, by + 1, bz) === BLOCK_IDS.STALACTITE) {
+        let chainTop = by + 1;
+        while (chainTop + 1 < CHUNK_HEIGHT && this.getBlock(bx, chainTop + 1, bz) === BLOCK_IDS.STALACTITE) {
+          chainTop++;
+        }
+        const hasCeilingAnchor =
+          chainTop + 1 < CHUNK_HEIGHT && isTorchSupportedOn(this.getBlock(bx, chainTop + 1, bz));
+        if (!hasCeilingAnchor) {
+          for (let sy = by + 1; sy <= chainTop; sy++) {
+            const delay = Math.min(0.14, (sy - (by + 1)) * 0.025);
+            this.spawnFallingDripstone(bx, sy, bz, delay, recordDiff);
+          }
+        }
+      }
+    } finally {
+      this.collapsingStalactite = false;
+    }
+  }
+
+  private spawnFallingDripstone(
+    bx: number,
+    by: number,
+    bz: number,
+    delay: number,
+    recordDiff: boolean
+  ): void {
+    this.setBlock(bx, by, bz, BLOCK_IDS.AIR, recordDiff, false);
+    let mesh: THREE.Mesh | null = null;
+    if (this.atlas && this.opaqueMat) {
+      mesh = new THREE.Mesh(this.getFallingBlockGeo(BLOCK_IDS.STALACTITE), this.opaqueMat);
+      mesh.position.set(bx + 0.5, by, bz + 0.5);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.sceneGroup.add(mesh);
+    }
+    this.fallingBlocks.push({
+      x: bx,
+      y: by,
+      z: bz,
+      vy: -0.6,
+      delay,
+      blockId: BLOCK_IDS.STALACTITE,
+      mesh,
+      shatterOnLand: true,
+    });
+  }
+
   private markDirty(cx: number, cz: number, priority = false): void {
     const c = this.chunks.get(chunkKey(cx, cz));
     if (c) {
@@ -812,7 +958,7 @@ export class VoxelWorld {
     wx: number,
     wy: number,
     wz: number,
-    meta: { facing?: 'UP' | 'N' | 'S' | 'E' | 'W'; lit?: boolean } | null
+    meta: BlockMeta | null
   ): void {
     const bx = Math.floor(wx);
     const by = Math.floor(wy);
@@ -826,7 +972,8 @@ export class VoxelWorld {
       this.blockMeta.set(posKey, { ...prev, ...meta });
     }
     const nextLit = Boolean(this.blockMeta.get(posKey)?.lit);
-    this.markDirty(Math.floor(bx / CHUNK_SIZE), Math.floor(bz / CHUNK_SIZE));
+    this.markDirtyWithNeighbors(bx, bz, true);
+    this.worldVersion++;
     if (prevLit !== nextLit) {
       const prevPrio = this.lightPriorityEdit;
       this.lightPriorityEdit = true;
@@ -900,9 +1047,22 @@ export class VoxelWorld {
         const info =
           chest.kind === 'ruin'
             ? { kind: 'ruin' as const, ruinX: chest.ruinX, ruinZ: chest.ruinZ }
+            : chest.kind === 'mine'
+            ? { kind: 'mine' as const }
             : { kind: 'buried' as const };
         this.generatedChests.set(chest.key, info);
         this.newlyGeneratedChests.push({ key: chest.key, ...info });
+      }
+    }
+
+    // Track naturally generated torches (e.g. inside abandoned mineshafts)
+    for (let idx = 0; idx < blocks.length; idx++) {
+      if (blocks[idx] === BLOCK_IDS.TORCH) {
+        const lx = idx % CHUNK_SIZE;
+        const rem = (idx - lx) / CHUNK_SIZE;
+        const lz = rem % CHUNK_SIZE;
+        const ly = (rem - lz) / CHUNK_SIZE;
+        this.torchPositions.add(`${baseWx + lx},${ly},${baseWz + lz}`);
       }
     }
 
@@ -1187,31 +1347,44 @@ export class VoxelWorld {
     const uvRect: number[] = [];
     const idx: number[] = [];
 
-    for (const face of FACE_DIRS) {
-      const tileIdx =
-        face.faceKind === 'top'
-          ? def.tileTop
-          : face.faceKind === 'bottom'
-          ? def.tileBottom
-          : def.tileSide;
-      const rect = getTileUVRect(tileIdx, this.atlas);
-      const rw = rect.u1 - rect.u0;
-      const rh = rect.v1 - rect.v0;
-      const vStart = pos.length / 3;
-      for (let ci = 0; ci < 4; ci++) {
-        const c = face.corners[ci];
-        const fuv = face.uvs[ci];
-        pos.push(c[0] - 0.5, c[1], c[2] - 0.5);
-        norm.push(face.dir[0], face.dir[1], face.dir[2]);
-        uv.push(rect.u0 + fuv[0] * rw, rect.v0 + fuv[1] * rh);
-        ao.push(face.shade);
-        sky.push(1.0);
-        tint.push(1.0, 1.0, 1.0);
-        sway.push(0.0);
-        snowWeight.push(0.0);
-        uvRect.push(rect.u0, rect.v0, rw, rh);
+    const pushBox = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => {
+      for (const face of FACE_DIRS) {
+        const tileIdx =
+          face.faceKind === 'top'
+            ? def.tileTop
+            : face.faceKind === 'bottom'
+            ? def.tileBottom
+            : def.tileSide;
+        const rect = getTileUVRect(tileIdx, this.atlas);
+        const rw = rect.u1 - rect.u0;
+        const rh = rect.v1 - rect.v0;
+        const vStart = pos.length / 3;
+        for (let ci = 0; ci < 4; ci++) {
+          const c = face.corners[ci];
+          const fuv = face.uvs[ci];
+          const vx = x0 + c[0] * (x1 - x0);
+          const vy = y0 + c[1] * (y1 - y0);
+          const vz = z0 + c[2] * (z1 - z0);
+          pos.push(vx - 0.5, vy, vz - 0.5);
+          norm.push(face.dir[0], face.dir[1], face.dir[2]);
+          uv.push(rect.u0 + fuv[0] * rw, rect.v0 + fuv[1] * rh);
+          ao.push(face.shade);
+          sky.push(1.0);
+          tint.push(1.0, 1.0, 1.0);
+          sway.push(0.0);
+          snowWeight.push(0.0);
+          uvRect.push(rect.u0, rect.v0, rw, rh);
+        }
+        idx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
       }
-      idx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+    };
+
+    if (blockId === BLOCK_IDS.STALACTITE) {
+      // Tapered downward-pointing falling dripstone spike
+      pushBox(0.26, 0.48, 0.26, 0.74, 1.0, 0.74);
+      pushBox(0.38, 0.0, 0.38, 0.62, 0.48, 0.62);
+    } else {
+      pushBox(0, 0, 0, 1, 1, 1);
     }
 
     const geo = this.buildBufferGeo(pos, norm, uv, ao, sky, tint, sway, snowWeight, uvRect, idx);
@@ -1219,7 +1392,7 @@ export class VoxelWorld {
     return geo;
   }
 
-  private stepFallingBlocks(dt: number): void {
+  public stepFallingBlocks(dt: number): void {
     // Convert unsupported queued gravity blocks into smooth falling entities (staggered column collapse)
     const budget = Math.min(12, this.fallingQueue.length);
     for (let i = 0; i < budget; i++) {
@@ -1245,11 +1418,14 @@ export class VoxelWorld {
 
       // Remove voxel from chunk and spawn smooth mesh entity
       this.setBlock(bx, by, bz, BLOCK_IDS.AIR, true, false);
-      const mesh = new THREE.Mesh(this.getFallingBlockGeo(id), this.opaqueMat);
-      mesh.position.set(bx + 0.5, by, bz + 0.5);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      this.sceneGroup.add(mesh);
+      let mesh: THREE.Mesh | null = null;
+      if (this.atlas && this.opaqueMat) {
+        mesh = new THREE.Mesh(this.getFallingBlockGeo(id), this.opaqueMat);
+        mesh.position.set(bx + 0.5, by, bz + 0.5);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        this.sceneGroup.add(mesh);
+      }
 
       this.fallingBlocks.push({
         x: bx,
@@ -1270,10 +1446,12 @@ export class VoxelWorld {
       if (fb.delay > 0) {
         fb.delay -= dt;
         // Subtle wobble right before detaching
-        fb.mesh.position.x = fb.x + 0.5 + Math.sin(this.simTime * 42 + fb.y) * 0.015;
+        if (fb.mesh) {
+          fb.mesh.position.x = fb.x + 0.5 + Math.sin(this.simTime * 42 + fb.y) * 0.015;
+        }
         continue;
       }
-      fb.mesh.position.x = fb.x + 0.5;
+      if (fb.mesh) fb.mesh.position.x = fb.x + 0.5;
       fb.vy = Math.max(maxFallSpeed, fb.vy - gravityAccel * dt);
       const nextY = fb.y + fb.vy * dt;
       const checkGridY = Math.floor(nextY);
@@ -1283,24 +1461,37 @@ export class VoxelWorld {
         while (landY < CHUNK_HEIGHT - 1 && !this.canFallThrough(fb.x, landY, fb.z)) {
           landY++;
         }
-        // Clear any cross-plant at landing spot
-        const atLand = this.getBlock(fb.x, landY, fb.z);
-        if (isLandPlant(atLand)) {
-          this.setBlock(fb.x, landY, fb.z, BLOCK_IDS.AIR, true, false);
-        }
-        this.sceneGroup.remove(fb.mesh);
+        if (fb.mesh) this.sceneGroup.remove(fb.mesh);
         this.fallingBlocks.splice(i, 1);
-        this.setBlock(fb.x, landY, fb.z, fb.blockId, true, false);
-        this.landedEvents.push({
-          x: fb.x + 0.5,
-          y: landY,
-          z: fb.z + 0.5,
-          blockId: fb.blockId,
-          impactSpeed: Math.abs(fb.vy),
-        });
+
+        if (fb.shatterOnLand) {
+          // Falling dripstone shatters on impact into collectible drops + stone dust/sound
+          this.poppedBlocks.push({ wx: fb.x, wy: landY, wz: fb.z, blockId: fb.blockId });
+          this.landedEvents.push({
+            x: fb.x + 0.5,
+            y: landY,
+            z: fb.z + 0.5,
+            blockId: fb.blockId,
+            impactSpeed: Math.abs(fb.vy),
+          });
+        } else {
+          // Clear any cross-plant at landing spot
+          const atLand = this.getBlock(fb.x, landY, fb.z);
+          if (isLandPlant(atLand)) {
+            this.setBlock(fb.x, landY, fb.z, BLOCK_IDS.AIR, true, false);
+          }
+          this.setBlock(fb.x, landY, fb.z, fb.blockId, true, false);
+          this.landedEvents.push({
+            x: fb.x + 0.5,
+            y: landY,
+            z: fb.z + 0.5,
+            blockId: fb.blockId,
+            impactSpeed: Math.abs(fb.vy),
+          });
+        }
       } else {
         fb.y = nextY;
-        fb.mesh.position.y = fb.y;
+        if (fb.mesh) fb.mesh.position.y = fb.y;
       }
     }
   }
@@ -1881,15 +2072,15 @@ export class VoxelWorld {
       }
     }
 
-    const blockMeta: Array<[number, number, number, 'UP' | 'N' | 'S' | 'E' | 'W', boolean]> = [];
+    const blockMeta: ChunkMeshInput['blockMeta'] = [];
     if (this.blockMeta.size > 0) {
       for (const [posKey, meta] of this.blockMeta.entries()) {
         const parts = posKey.split(',');
         const wx = Number(parts[0]);
         const wy = Number(parts[1]);
         const wz = Number(parts[2]);
-        if (wx >= baseWx && wx < baseWx + CHUNK_SIZE && wz >= baseWz && wz < baseWz + CHUNK_SIZE) {
-          blockMeta.push([wx, wy, wz, meta.facing ?? 'S', Boolean(meta.lit)]);
+        if (wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ) {
+          blockMeta.push([wx, wy, wz, meta.facing ?? 'S', Boolean(meta.lit), meta.open, meta.half, meta.chestHalf]);
         }
       }
     }
@@ -2013,6 +2204,7 @@ export class VoxelWorld {
     geo.setAttribute('aDepth', new THREE.BufferAttribute(buf.depth, 1));
     geo.setAttribute('aFoam', new THREE.BufferAttribute(buf.foam, 1));
     geo.setAttribute('aWaveMask', new THREE.BufferAttribute(buf.waveMask, 1));
+    geo.setAttribute('aSkyOcc', new THREE.BufferAttribute(buf.sky, 1));
     geo.setAttribute('aBlockLight', new THREE.BufferAttribute(buf.blockLight, 1));
     geo.setIndex(new THREE.BufferAttribute(buf.idx, 1));
     geo.computeBoundingSphere();
@@ -2071,7 +2263,7 @@ export class VoxelWorld {
     this.genQueue = [];
     this.queuedSet.clear();
     for (const fb of this.fallingBlocks) {
-      this.sceneGroup.remove(fb.mesh);
+      if (fb.mesh) this.sceneGroup.remove(fb.mesh);
     }
     this.fallingBlocks = [];
     for (const geo of this.fallingGeos.values()) {
@@ -2118,15 +2310,22 @@ export class VoxelWorld {
       if (by >= 0 && by < CHUNK_HEIGHT) {
         const bid = this.getBlock(bx, by, bz);
         if (bid !== BLOCK_IDS.AIR && (includeWater || bid !== BLOCK_IDS.WATER)) {
-          if (bid === BLOCK_IDS.SNOW_LAYER) {
-            const topY = by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz));
+          if (bid === BLOCK_IDS.SNOW_LAYER || isSlabBlock(bid)) {
+            const slabHalf = isSlabBlock(bid) ? (this.blockMeta.get(`${bx},${by},${bz}`)?.half ?? 'bottom') : null;
+            const boxMinY = slabHalf === 'top' ? by + 0.5 : by;
+            const boxMaxY =
+              bid === BLOCK_IDS.SNOW_LAYER
+                ? by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz))
+                : slabHalf === 'bottom'
+                ? by + 0.5
+                : by + 1.0;
             const invX = vx !== 0 ? 1 / vx : 1e9;
             const invY = vy !== 0 ? 1 / vy : 1e9;
             const invZ = vz !== 0 ? 1 / vz : 1e9;
             const tx1 = (bx - origin.x) * invX;
             const tx2 = (bx + 1 - origin.x) * invX;
-            const ty1 = (by - origin.y) * invY;
-            const ty2 = (topY - origin.y) * invY;
+            const ty1 = (boxMinY - origin.y) * invY;
+            const ty2 = (boxMaxY - origin.y) * invY;
             const tz1 = (bz - origin.z) * invZ;
             const tz2 = (bz + 1 - origin.z) * invZ;
             const txMin = Math.min(tx1, tx2);

@@ -478,6 +478,7 @@ export const FurnaceModal: React.FC<FurnaceModalProps> = ({
           language={language}
           keyBindings={keyBindings}
           idleText={ui.furnaceIdle}
+          stacked
         />
 
         <ItemTooltip

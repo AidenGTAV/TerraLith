@@ -73,6 +73,16 @@ export interface UIStrings {
   hintCraftingTable: string;
   hintFurnace: string;
   hintChest: string;
+  hintStorageChest: string;
+  hintDoubleChest: string;
+  hintDoor: string;
+  hintGate: string;
+  hintShieldBlock: string;
+  shieldBlockingLabel: string;
+  storageChestTitle: string;
+  storageChestSubtitle: string;
+  doubleChestTitle: string;
+  doubleChestSubtitle: string;
   hintBoatBoard: string;
   hintBoatWater: string;
   hintBucketScoop: string;
@@ -299,6 +309,16 @@ const DE_STRINGS: UIStrings = {
   hintCraftingTable: '[Rechtsklick] Werkbank (3×3) öffnen',
   hintFurnace: '[Rechtsklick] Ofen öffnen',
   hintChest: '[Rechtsklick] Schatztruhe öffnen',
+  hintStorageChest: '[Rechtsklick] Lagertruhe öffnen',
+  hintDoubleChest: '[Rechtsklick] Doppel-Lagertruhe öffnen',
+  hintDoor: '[Rechtsklick] Holztür öffnen / schließen',
+  hintGate: '[Rechtsklick] Zauntor öffnen / schließen',
+  hintShieldBlock: '[Rechtsklick halten] Schild hochhalten',
+  shieldBlockingLabel: 'Schild aktiv',
+  storageChestTitle: 'Lagertruhe',
+  storageChestSubtitle: 'Sichere Lagerung für deine Vorräte & Ausrüstung',
+  doubleChestTitle: 'Doppel-Lagertruhe',
+  doubleChestSubtitle: '54 Plätze vereinter Stauraum für deine Basis',
   hintBoatBoard: '[Rechtsklick] Ins Boot einsteigen',
   hintBoatWater: '[Rechtsklick aufs Wasser] Holzboot einsetzen',
   hintBucketScoop: '[Rechtsklick aufs Wasser] Wasser schöpfen',
@@ -551,6 +571,16 @@ const EN_STRINGS: UIStrings = {
   hintCraftingTable: '[Right Click] Open Crafting Table (3×3)',
   hintFurnace: '[Right Click] Open Furnace',
   hintChest: '[Right Click] Open Treasure Chest',
+  hintStorageChest: '[Right Click] Open Storage Chest',
+  hintDoubleChest: '[Right Click] Open Double Chest',
+  hintDoor: '[Right Click] Open / Close Wooden Door',
+  hintGate: '[Right Click] Open / Close Fence Gate',
+  hintShieldBlock: '[Hold Right Click] Raise Shield',
+  shieldBlockingLabel: 'Blocking',
+  storageChestTitle: 'Storage Chest',
+  storageChestSubtitle: 'Store supplies, ores & gear safely in your base',
+  doubleChestTitle: 'Double Storage Chest',
+  doubleChestSubtitle: '54 combined slots for large base storage',
   hintBoatBoard: '[Right Click] Board Boat',
   hintBoatWater: '[Right Click Water] Place Wooden Boat',
   hintBucketScoop: '[Right Click Water] Scoop Water',
@@ -812,6 +842,23 @@ export function getBiomeLabel(deName: string, lang: Language): string {
   return deName;
 }
 
+const CAVE_TYPE_LABELS: Record<string, { de: string; en: string }> = {
+  tunnel: { de: '3D-Höhlen-Tunnel', en: '3D Cave Tunnel' },
+  grotto: { de: 'Steingrotte', en: 'Stone Grotto' },
+  ravine: { de: 'Tiefe Erdschlucht', en: 'Deep Ravine' },
+  dripstone_hall: { de: 'Tropfstein-Kathedrale', en: 'Dripstone Cathedral' },
+  lush_oasis: { de: 'Üppige Oasen-Höhle', en: 'Lush Oasis Cave' },
+  coral_grotto: { de: 'Leuchtende Korallen-Grotte', en: 'Glowing Coral Grotto' },
+  sandstone_catacomb: { de: 'Sandstein-Höhle', en: 'Sandstone Catacomb' },
+  abandoned_mine: { de: 'Verlassener Minenschacht', en: 'Abandoned Mineshaft' },
+};
+
+export function getCaveTypeLabel(caveType: string, lang: Language): string | null {
+  const entry = CAVE_TYPE_LABELS[caveType];
+  if (!entry) return null;
+  return lang === 'en' ? entry.en : entry.de;
+}
+
 const EN_QUALITY: Record<QualityPresetName, string> = {
   Niedrig: 'Low',
   Mittel: 'Medium',
@@ -923,6 +970,44 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   iron_chestplate: { name: 'Iron Chestplate', description: 'Polished forged steel cuirass for maximum protection (+6 Armor).' },
   iron_leggings: { name: 'Iron Leggings', description: 'Articulated iron greaves for reliable defense (+5 Armor).' },
   iron_boots: { name: 'Iron Boots', description: 'Reinforced forged iron sabatons (+4 Armor).' },
+
+  // Gold & Diamond Ores, Gems, Tools, Armor
+  gold_ore: { name: 'Gold Ore', description: 'Glistening gold veins deep in caves. Mine with an Iron Pickaxe and smelt in a furnace.' },
+  gold_ingot: { name: 'Gold Ingot', description: 'Pure smelted gold bar for ultra-fast gold tools and ornate gold armor.' },
+  diamond_ore: { name: 'Diamond Ore', description: 'Ultra-rare crystalline diamond seams deep near bedrock. Mine with an Iron Pickaxe.' },
+  diamond: { name: 'Diamond', description: 'Flawless crystalline gem for top-tier tools, weapons, and armor.' },
+  gold_pickaxe: { name: 'Gold Pickaxe', description: 'Blazing-fast golden pickaxe with moderate durability.' },
+  gold_axe: { name: 'Gold Axe', description: 'Swift golden axe for rapid timber chopping.' },
+  gold_shovel: { name: 'Gold Shovel', description: 'Feather-fast golden shovel for dirt, sand & gravel.' },
+  gold_sword: { name: 'Gold Sword', description: 'Ornate golden blade with swift strikes.' },
+  diamond_pickaxe: { name: 'Diamond Pickaxe', description: 'Masterwork diamond pickaxe built for deep caving and maximal durability.' },
+  diamond_axe: { name: 'Diamond Axe', description: 'Crystal-edged battle and felling axe with immense durability.' },
+  diamond_shovel: { name: 'Diamond Shovel', description: 'Top-tier diamond shovel for rapid excavation.' },
+  diamond_sword: { name: 'Diamond Sword', description: 'Legendary crystal blade delivering maximum melee damage.' },
+  gold_helmet: { name: 'Gold Helmet', description: 'Polished royal gold helm with crested ridge (+3 Armor).' },
+  gold_chestplate: { name: 'Gold Chestplate', description: 'Ornate golden cuirass (+5 Armor).' },
+  gold_leggings: { name: 'Gold Leggings', description: 'Articulated golden greaves (+5 Armor).' },
+  gold_boots: { name: 'Gold Boots', description: 'Shining golden sabatons (+3 Armor).' },
+  diamond_helmet: { name: 'Diamond Helmet', description: 'Crystalline knight helm with unrivaled durability (+4 Armor).' },
+  diamond_chestplate: { name: 'Diamond Chestplate', description: 'Unbreakable diamond cuirass for maximum defense (+7 Armor).' },
+  diamond_leggings: { name: 'Diamond Leggings', description: 'Masterwork crystalline leg armor (+5 Armor).' },
+  diamond_boots: { name: 'Diamond Boots', description: 'Crystalline war boots (+4 Armor).' },
+
+  // Shield, Storage Chest & Building Blocks
+  shield: { name: 'Shield', description: 'Iron-rimmed oak shield. Hold Right Click to block frontal arrows and melee hits.' },
+  storage_chest: { name: 'Storage Chest', description: 'Craftable 27-slot wooden chest for your base (Right Click).' },
+  cobblestone: { name: 'Cobblestone', description: 'Rustic rough-hewn stone masonry; smelts back into smooth stone.' },
+  stone_bricks: { name: 'Stone Bricks', description: 'Dressed ashlar stone brickwork for castles and halls.' },
+  glass: { name: 'Glass', description: 'Clear window glass smelted from sand.' },
+  wooden_door: { name: 'Wooden Door', description: 'Two-block-tall oak door with upper window; Right Click to open or close.' },
+  wooden_fence: { name: 'Wooden Fence', description: 'Auto-connecting timber fence too tall to jump over.' },
+  fence_gate: { name: 'Fence Gate', description: 'Hinged wooden gate for fences; Right Click to open or close.' },
+  ladder: { name: 'Ladder', description: 'Wall-mounted wooden ladder for safe climbing without fall damage.' },
+  wooden_stairs: { name: 'Wooden Stairs', description: 'Oak staircase allowing smooth step-up walking without jumping.' },
+  stone_stairs: { name: 'Stone Stairs', description: 'Solid stone stairs for fortresses and cave shafts.' },
+  wooden_slab: { name: 'Wooden Slab', description: 'Half-height oak slab; stack two to form a full block.' },
+  stone_slab: { name: 'Stone Slab', description: 'Half-height stone brick slab for paths and terraces.' },
+  stalactite: { name: 'Dripstone Stalactite', description: 'Tapered limestone dripstone formed inside deep 3D caves.' },
 };
 
 export function getItemName(itemId: string, lang: Language): string {
