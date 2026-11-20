@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   BLOCK_IDS,
   BLOCKS,
+  CHUNK_HEIGHT,
   DEFAULT_AUDIO_VOLUMES,
   DEFAULT_KEY_BINDINGS,
   DEFAULT_SETTINGS,
@@ -157,7 +158,7 @@ test('noise and worldgen are deterministic and bounded', () => {
   const h1 = getTerrainHeight(12, -34, 9999);
   const h2 = getTerrainHeight(12, -34, 9999);
   assert.equal(h1, h2);
-  assert.ok(h1 >= 4 && h1 <= 96);
+  assert.ok(h1 >= 4 && h1 <= CHUNK_HEIGHT - 16);
 
   const b = getBiomeBlend(120, -240, 9999);
   assert.ok(b >= 0 && b <= 1);
@@ -1008,7 +1009,7 @@ test('all 7 flower varieties have valid blocks, atlas tiles, drops, DE/EN i18n, 
         for (let lx = 0; lx < 16; lx++) {
           const wx = cx * 16 + lx;
           const wz = cz * 16 + lz;
-          for (let y = WATER_LEVEL + 1; y < 70; y++) {
+          for (let y = WATER_LEVEL + 1; y < CHUNK_HEIGHT - 1; y++) {
             const bid = world.getBlock(wx, y, wz);
             if (isFlowerBlock(bid)) {
               foundFlowers.add(bid);
@@ -1113,7 +1114,7 @@ test('desert cacti have valid atlas tiles, inset contact detection, desert world
         for (let lx = 0; lx < 16; lx++) {
           const wx = cx * 16 + lx;
           const wz = cz * 16 + lz;
-          for (let y = WATER_LEVEL + 1; y < 80; y++) {
+          for (let y = WATER_LEVEL + 1; y < CHUNK_HEIGHT - 1; y++) {
             if (world.getBlock(wx, y, wz) === BLOCK_IDS.CACTUS && world.getBlock(wx, y - 1, wz) !== BLOCK_IDS.CACTUS) {
               assert.equal(world.getBlock(wx, y - 1, wz), BLOCK_IDS.SAND);
               let h = 1;
@@ -1360,8 +1361,8 @@ test('snow accumulates and melts both on tree canopies and on terrain beneath tr
   // Column (6, *, 6): synthetic open tree canopy above grassy ground
   const bx = 6;
   const bz = 6;
-  const groundY = 26;
-  for (let y = groundY + 1; y <= groundY + 12; y++) {
+  const groundY = WATER_LEVEL + 24;
+  for (let y = groundY + 1; y < CHUNK_HEIGHT - 1; y++) {
     world.setBlock(bx, y, bz, BLOCK_IDS.AIR, true, false);
   }
   world.setBlock(bx, groundY, bz, BLOCK_IDS.GRASS_BLOCK, true, false);
@@ -1382,7 +1383,7 @@ test('snow accumulates and melts both on tree canopies and on terrain beneath tr
 
   // Column (7, *, 6): opaque stone roof at y=30 keeps ground cave interior dry & snow-free
   const rx = 7;
-  for (let y = groundY + 1; y <= groundY + 12; y++) {
+  for (let y = groundY + 1; y < CHUNK_HEIGHT - 1; y++) {
     world.setBlock(rx, y, bz, BLOCK_IDS.AIR, true, false);
   }
   world.setBlock(rx, groundY, bz, BLOCK_IDS.GRASS_BLOCK, true, false);
@@ -2109,7 +2110,7 @@ test('chunkCore and VoxelWorld WebWorker pipeline generate, mesh, and discard st
   // Pure worker generation produces deterministic terrain & sky heights
   const genA = generateChunkBlocks(0, 0, 424242, []);
   const genB = generateChunkBlocks(0, 0, 424242, []);
-  assert.equal(genA.blocks.length, 16 * 128 * 16);
+  assert.equal(genA.blocks.length, 16 * CHUNK_HEIGHT * 16);
   assert.equal(genA.skyTop.length, 16 * 16);
   assert.deepEqual(genA.blocks, genB.blocks);
 
@@ -2289,8 +2290,8 @@ test('snow covers flowers and tall grass, accumulates uniformly across distant l
   world.generateChunkData(4, 4);
 
   // Place tall grass and flower in open sky in chunk (0,0) and flat grass in distant chunk (4,4)
-  const testY = 30;
-  for (let y = testY + 1; y <= testY + 12; y++) {
+  const testY = WATER_LEVEL + 28;
+  for (let y = testY + 1; y < CHUNK_HEIGHT - 1; y++) {
     world.setBlock(4, y, 4, BLOCK_IDS.AIR, true, false);
     world.setBlock(5, y, 4, BLOCK_IDS.AIR, true, false);
     world.setBlock(68, y, 68, BLOCK_IDS.AIR, true, false);

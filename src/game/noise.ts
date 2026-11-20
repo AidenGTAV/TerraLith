@@ -2,6 +2,8 @@
 // DETERMINISTIC NOISE, PROCEDURAL PATTERN GENERATORS & WORLDGEN
 // ============================================================================
 
+import { CHUNK_HEIGHT, WATER_LEVEL } from './constants';
+
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -314,15 +316,16 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
   const cont = fbm2D(wx * 0.006, wz * 0.006, 4, 2.05, 0.5, seed + 11);
   const detail = fbm2D(wx * 0.025, wz * 0.025, 3, 2.1, 0.48, seed + 73);
   const hills = ridgedNoise2D(wx * 0.011, wz * 0.011, 3, seed + 139);
-  const plainsH = 25.5 + (cont - 0.46) * 20 + (detail - 0.5) * 5 + Math.max(0, hills - 0.58) * 22;
+  const plainsH =
+    WATER_LEVEL + 3.5 + (cont - 0.46) * 20 + (detail - 0.5) * 5 + Math.max(0, hills - 0.58) * 24;
 
   // Sweeping Desert dunes (with rare oasis basins)
   const duneWave = Math.sin(wx * 0.085 + fbm2D(wx * 0.02, wz * 0.02, 2, 2, 0.5, seed + 211) * 3.5) * 2.2;
-  const desertH = 25 + (cont - 0.45) * 13 + duneWave + (detail - 0.5) * 3.5;
+  const desertH = WATER_LEVEL + 3.0 + (cont - 0.45) * 13 + duneWave + (detail - 0.5) * 3.5;
 
   let rawH = lerp(plainsH, desertH, biome);
 
-  // Organic lake basins & meandering river channels dipping reliably below WATER_LEVEL (22)
+  // Organic lake basins & meandering river channels dipping reliably below WATER_LEVEL
   const lakeNoise = fbm2D(wx * 0.009, wz * 0.009, 3, 2.0, 0.5, seed + 613);
   const lakeCarve = (1.0 - smoothstep(0.24, 0.42, lakeNoise)) * (1.0 - biome * 0.65);
 
@@ -336,7 +339,7 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
 
   const waterStrength = Math.max(lakeCarve, riverCarve * 0.92, spawnLake);
   if (waterStrength > 0.001) {
-    const bedDepth = 17.5 + (detail - 0.5) * 2.2;
+    const bedDepth = WATER_LEVEL - 4.5 + (detail - 0.5) * 2.2;
     const lowered = rawH - waterStrength * 8.5;
     const carved = lerp(lowered, bedDepth, smoothstep(0.32, 0.92, waterStrength));
     rawH = Math.min(rawH, carved);
@@ -345,8 +348,8 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
   // Deep Ocean Biome carving & gentle sandy coastal shelf
   if (ocean > 0.001) {
     const oceanTrench = fbm2D(wx * 0.018, wz * 0.018, 3, 2.0, 0.5, seed + 701);
-    const coastalShelf = 23.0 - smoothstep(0.06, 0.40, ocean) * 4.2;
-    const deepSeafloor = 12.2 + (oceanTrench - 0.5) * 4.8 + (detail - 0.5) * 2.2;
+    const coastalShelf = WATER_LEVEL + 1.0 - smoothstep(0.06, 0.40, ocean) * 4.2;
+    const deepSeafloor = WATER_LEVEL - 9.8 + (oceanTrench - 0.5) * 4.8 + (detail - 0.5) * 2.2;
     const oceanTarget = lerp(coastalShelf, deepSeafloor, smoothstep(0.30, 0.85, ocean));
     rawH = lerp(rawH, Math.min(rawH, oceanTarget), smoothstep(0.02, 0.52, ocean));
   }
@@ -354,16 +357,17 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
   // Smooth dry spawn plateau right around (0,0) (radius ~9m)
   const spawnDist = Math.hypot(wx, wz);
   const spawnFlat = smoothstep(5, 14, spawnDist);
-  const finalH = lerp(27, rawH, spawnFlat);
-  return Math.max(4, Math.min(96, Math.round(finalH)));
+  const finalH = lerp(WATER_LEVEL + 5, rawH, spawnFlat);
+  return Math.max(6, Math.min(CHUNK_HEIGHT - 28, Math.round(finalH)));
 }
 
 // ============================================================================
 // PROCEDURAL 3D CAVES, GROTTOS, RAVINES, MINESHAFTS & SUBTERRANEAN BIOMES
 // ============================================================================
 
-export const CAVE_WATER_LEVEL = 7;
-export const MINE_CELL_SIZE = 76;
+export const CAVE_WATER_LEVEL = 18;
+export const MINE_CELL_SIZE = 92;
+export const CAVE_REGION_CELL_SIZE = 72;
 
 export type CaveType =
   | 'none'
@@ -387,6 +391,23 @@ export const CAVE_TYPES: readonly Exclude<CaveType, 'none'>[] = [
   'abandoned_mine',
 ] as const;
 
+export type RegionalCaveArchetype =
+  | 'tunnel'
+  | 'grotto'
+  | 'dripstone_hall'
+  | 'lush_oasis'
+  | 'coral_grotto'
+  | 'sandstone_catacomb';
+
+const REGIONAL_CAVE_ARCHETYPES: readonly RegionalCaveArchetype[] = [
+  'tunnel',
+  'grotto',
+  'dripstone_hall',
+  'lush_oasis',
+  'coral_grotto',
+  'sandstone_catacomb',
+] as const;
+
 export type MineStructurePart = 'air' | 'beam' | 'post' | 'torch' | 'chest' | 'bridge';
 
 export interface CaveSample {
@@ -404,6 +425,8 @@ export interface CaveColumnInfo {
   caveDensity: number;
   caveClimate: number;
   caveWetness: number;
+  regionArchetype: RegionalCaveArchetype;
+  regionBorderMargin: number;
   ravineActive: boolean;
   ravineFault: number;
   ravineCanBreach: boolean;
@@ -414,6 +437,76 @@ export interface CaveColumnInfo {
   mineAlong: number;
   mineOffset: number;
   mineIsChestSpot: boolean;
+}
+
+/**
+ * Deterministic stratified Voronoi macro-region selector: each ~72x72 block
+ * subterranean province holds ONE single primary cave archetype, while every
+ * 2x3 superblock covers all 6 regional archetypes in a shuffled permutation so
+ * individual caves stay cohesive (1–3 types) yet all 8 types remain well balanced.
+ */
+function sampleRegionalCaveArchetype(
+  wx: number,
+  wz: number,
+  seed: number
+): { archetype: RegionalCaveArchetype; borderMargin: number } {
+  const warpX = (fbm2D(wx * 0.007, wz * 0.007, 2, 2.0, 0.5, seed + 5711) - 0.5) * 32;
+  const warpZ = (fbm2D(wx * 0.007 + 23.1, wz * 0.007 - 17.4, 2, 2.0, 0.5, seed + 5737) - 0.5) * 32;
+  const px = (wx + warpX) / CAVE_REGION_CELL_SIZE;
+  const pz = (wz + warpZ) / CAVE_REGION_CELL_SIZE;
+  const gx = Math.floor(px);
+  const gz = Math.floor(pz);
+
+  let bestCellX = gx;
+  let bestCellZ = gz;
+  let bestDistSq = Infinity;
+  let secondDistSq = Infinity;
+
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = gx + dx;
+      const cz = gz + dz;
+      const jx = 0.2 + hash2D(cx, cz, seed + 5749) * 0.6;
+      const jz = 0.2 + hash2D(cx, cz, seed + 5779) * 0.6;
+      const ddx = cx + jx - px;
+      const ddz = cz + jz - pz;
+      const dSq = ddx * ddx + ddz * ddz;
+      if (dSq < bestDistSq) {
+        secondDistSq = bestDistSq;
+        bestDistSq = dSq;
+        bestCellX = cx;
+        bestCellZ = cz;
+      } else if (dSq < secondDistSq) {
+        secondDistSq = dSq;
+      }
+    }
+  }
+
+  // Stratified 2x3 superblock Latin permutation guarantees balanced representation across the world
+  // while keeping each province strictly a single cave archetype.
+  const superX = Math.floor(bestCellX / 2);
+  const superZ = Math.floor(bestCellZ / 3);
+  const localX = ((bestCellX % 2) + 2) % 2;
+  const localZ = ((bestCellZ % 3) + 3) % 3;
+  const slot = localZ * 2 + localX; // 0..5
+
+  // Deterministic Fisher-Yates shuffle of [0..5] per superblock
+  const perm = [0, 1, 2, 3, 4, 5];
+  let h = (superX * 73856093) ^ (superZ * 19349663) ^ (seed * 83492791);
+  for (let i = 5; i > 0; i--) {
+    h = Math.imul(h ^ (h >>> 15), 2246822519);
+    h = (h ^ (h >>> 13)) >>> 0;
+    const j = h % (i + 1);
+    const tmp = perm[i];
+    perm[i] = perm[j];
+    perm[j] = tmp;
+  }
+
+  const borderMargin = Math.max(0, Math.sqrt(secondDistSq) - Math.sqrt(bestDistSq));
+  return {
+    archetype: REGIONAL_CAVE_ARCHETYPES[perm[slot]],
+    borderMargin,
+  };
 }
 
 /**
@@ -429,40 +522,49 @@ export function sampleCaveColumnInfo(
   biomeBlend = 0
 ): CaveColumnInfo {
   const spawnDist = Math.hypot(wx, wz);
-  const isWaterBed = terrainH <= 22 || oceanBlend > 0.22;
+  const isWaterBed = terrainH <= WATER_LEVEL || oceanBlend > 0.22;
 
-  // Regional cave density mask keeps solid stone landmasses between cave systems
-  const caveDensity = fbm2D(wx * 0.0095, wz * 0.0095, 2, 2.0, 0.5, seed + 5683);
+  // Low-frequency macro cave-system mask: rarer overall, with wide solid stone regions
+  // separating long-extending subterranean cave networks.
+  const caveDensity = fbm2D(wx * 0.0072, wz * 0.0072, 2, 2.0, 0.5, seed + 5683);
 
-  // Surface cave mouths are distinct landmarks rather than ubiquitous pits
+  // Surface cave mouths are rarer distinct landmarks rather than ubiquitous pits
   const canBreachSurface =
     !isWaterBed &&
-    terrainH >= 26 &&
-    spawnDist > 26 &&
-    caveDensity > 0.48 &&
-    valueNoise2D(wx * 0.018, wz * 0.018, seed + 5003) > 0.76;
+    terrainH >= WATER_LEVEL + 4 &&
+    spawnDist > 30 &&
+    caveDensity > 0.49 &&
+    valueNoise2D(wx * 0.015, wz * 0.015, seed + 5003) > 0.80;
 
-  // Smooth regional underground cave climate & wetness fields (wavelength ~85 blocks)
-  const caveClimate = fbm2D(wx * 0.012, wz * 0.012, 2, 2.0, 0.5, seed + 5701);
-  const caveWetness = fbm2D(wx * 0.012 + 19.4, wz * 0.012 - 11.2, 2, 2.0, 0.5, seed + 5743);
+  // Smooth regional underground climate/wetness fields & single macro-region archetype
+  const caveClimate = fbm2D(wx * 0.0075, wz * 0.0075, 2, 2.0, 0.5, seed + 5701);
+  const caveWetness = fbm2D(wx * 0.0075 + 19.4, wz * 0.0075 - 11.2, 2, 2.0, 0.5, seed + 5743);
+  const regionSample = sampleRegionalCaveArchetype(wx, wz, seed);
+  const regionArchetype = regionSample.archetype;
+  const regionBorderMargin = regionSample.borderMargin;
 
-  // Vertical geological fault ravines / canyons (rare dramatic scars)
-  const ravineRegion = valueNoise2D(wx * 0.009, wz * 0.009, seed + 5953);
-  const ravineZone = !isWaterBed && spawnDist > 22 && ravineRegion > 0.67;
+  // Vertical geological fault ravines / canyons (rare dramatic deep scars)
+  const ravineRegion = valueNoise2D(wx * 0.0075, wz * 0.0075, seed + 5953);
+  const ravineZone = !isWaterBed && spawnDist > 26 && ravineRegion > 0.72;
   let ravineFault = 1.0;
   if (ravineZone) {
-    const warp = fbm2D(wx * 0.015, wz * 0.015, 2, 2.0, 0.5, seed + 5903) * 14;
+    const warp = fbm2D(wx * 0.011, wz * 0.011, 2, 2.0, 0.5, seed + 5903) * 18;
     ravineFault = Math.abs(
-      fbm2D((wx + warp) * 0.011, (wz - warp * 0.8) * 0.011, 2, 2.0, 0.5, seed + 5927) - 0.5
+      fbm2D((wx + warp) * 0.009, (wz - warp * 0.8) * 0.009, 2, 2.0, 0.5, seed + 5927) - 0.5
     );
   }
   const ravineCanBreach =
-    ravineZone && ravineRegion > 0.75 && !isWaterBed && terrainH >= 26 && spawnDist > 28 && biomeBlend < 0.85;
+    ravineZone &&
+    ravineRegion > 0.81 &&
+    !isWaterBed &&
+    terrainH >= WATER_LEVEL + 4 &&
+    spawnDist > 34 &&
+    biomeBlend < 0.85;
 
   // Natural cathedral stone column mask for Dripstone Halls
-  const pillarMask = valueNoise2D(wx * 0.145, wz * 0.145, seed + 5981);
+  const pillarMask = valueNoise2D(wx * 0.14, wz * 0.14, seed + 5981);
 
-  // Grid-aligned Abandoned Mineshaft corridors (main gallery + perpendicular branch)
+  // Grid-aligned Abandoned Mineshaft corridors (rarer cells, longer multi-depth galleries)
   let mineBaseY = -1;
   let mineInMain = false;
   let mineInCross = false;
@@ -470,25 +572,25 @@ export function sampleCaveColumnInfo(
   let mineOffset = 0;
   let mineIsChestSpot = false;
 
-  if (spawnDist >= 20) {
+  if (spawnDist >= 24) {
     const cellX = Math.floor(wx / MINE_CELL_SIZE);
     const cellZ = Math.floor(wz / MINE_CELL_SIZE);
-    const active = hash2D(cellX, cellZ, seed + 5801) > 0.58;
+    const active = hash2D(cellX, cellZ, seed + 5801) > 0.62;
     if (active) {
-      // Keep mineshafts cleanly above the unified CAVE_WATER_LEVEL (y = 8..15)
-      const baseY = CAVE_WATER_LEVEL + 1 + Math.floor(hash2D(cellX, cellZ, seed + 5813) * 8);
-      const minCover = isWaterBed ? 5 : 4;
+      // Keep mineshafts cleanly above the unified CAVE_WATER_LEVEL (y = 21..43)
+      const baseY = CAVE_WATER_LEVEL + 3 + Math.floor(hash2D(cellX, cellZ, seed + 5813) * 23);
+      const minCover = isWaterBed ? 7 : 6;
       if (baseY + minCover <= terrainH) {
         const lx = wx - cellX * MINE_CELL_SIZE;
         const lz = wz - cellZ * MINE_CELL_SIZE;
         const mainAxis = hash2D(cellX, cellZ, seed + 5827) < 0.5 ? 0 : 1;
-        const mainCoord = 18 + Math.floor(hash2D(cellX, cellZ, seed + 5839) * 40);
-        const mainStart = 8 + Math.floor(hash2D(cellX, cellZ, seed + 5849) * 10);
-        const mainEnd = 56 + Math.floor(hash2D(cellX, cellZ, seed + 5857) * 12);
+        const mainCoord = 20 + Math.floor(hash2D(cellX, cellZ, seed + 5839) * 52);
+        const mainStart = 6 + Math.floor(hash2D(cellX, cellZ, seed + 5849) * 10);
+        const mainEnd = 68 + Math.floor(hash2D(cellX, cellZ, seed + 5857) * 16);
 
-        const crossCoord = 20 + Math.floor(hash2D(cellX, cellZ, seed + 5867) * 36);
-        const crossStart = 12 + Math.floor(hash2D(cellX, cellZ, seed + 5879) * 10);
-        const crossEnd = 54 + Math.floor(hash2D(cellX, cellZ, seed + 5881) * 12);
+        const crossCoord = 22 + Math.floor(hash2D(cellX, cellZ, seed + 5867) * 48);
+        const crossStart = 10 + Math.floor(hash2D(cellX, cellZ, seed + 5879) * 12);
+        const crossEnd = 66 + Math.floor(hash2D(cellX, cellZ, seed + 5881) * 16);
 
         if (mainAxis === 0) {
           mineInMain = lx >= mainStart && lx <= mainEnd && Math.abs(lz - mainCoord) <= 1;
@@ -530,7 +632,9 @@ export function sampleCaveColumnInfo(
     caveDensity,
     caveClimate,
     caveWetness,
-    ravineActive: ravineZone && ravineFault < 0.032,
+    regionArchetype,
+    regionBorderMargin,
+    ravineActive: ravineZone && ravineFault < 0.028,
     ravineFault,
     ravineCanBreach,
     pillarMask,
@@ -547,6 +651,10 @@ export function sampleCaveColumnInfo(
  * Deterministic 3D cave carver supporting 8 distinct cave types with a single
  * flat subterranean water table (wy <= CAVE_WATER_LEVEL) so underground lakes
  * never form floating vertical water walls.
+ *
+ * Each macro region selects ONE primary cavern archetype so an individual cave
+ * naturally contains 1 type (or 2–3 types when a long tunnel spans across a
+ * region boundary or intersects a mine/ravine), never all types jumbled together.
  */
 export function sampleCaveAt(
   wx: number,
@@ -565,12 +673,12 @@ export function sampleCaveAt(
 
   const col = precomputedCol ?? sampleCaveColumnInfo(wx, wz, terrainH, oceanBlend, seed, biomeBlend);
 
-  if (col.spawnDist < 12 && wy > terrainH - 7) {
+  if (col.spawnDist < 14 && wy > terrainH - 12) {
     return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
   }
 
   // Seal seafloors, riverbeds & coastal shelves so surface water never drains into caves
-  if (col.isWaterBed && wy > terrainH - 3) {
+  if (col.isWaterBed && wy > terrainH - 4) {
     return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
   }
 
@@ -607,12 +715,13 @@ export function sampleCaveAt(
   }
 
   // 2. Deep Vertical Ravines / Geological Fault Canyons
-  if (col.ravineActive && wy >= 4) {
-    const maxRavineY = col.ravineCanBreach ? terrainH : terrainH - 4;
+  if (col.ravineActive && wy >= 6) {
+    const maxRavineY = col.ravineCanBreach ? terrainH : Math.min(terrainH - 6, WATER_LEVEL - 4);
     if (wy <= maxRavineY) {
-      const midFrac = smoothstep(3.5, 9, wy) * (1.0 - smoothstep(maxRavineY - 5, maxRavineY + 2, wy) * 0.32);
-      const ledge = Math.sin(wy * 0.72 + wx * 0.08) * 0.0028;
-      const halfWidth = 0.013 + midFrac * 0.012 + ledge;
+      const midFrac =
+        smoothstep(5.5, 18, wy) * (1.0 - smoothstep(maxRavineY - 10, maxRavineY + 2, wy) * 0.34);
+      const ledge = Math.sin(wy * 0.42 + wx * 0.06) * 0.0024;
+      const halfWidth = 0.011 + midFrac * 0.011 + ledge;
       if (col.ravineFault < halfWidth) {
         if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
           return {
@@ -633,20 +742,28 @@ export function sampleCaveAt(
     }
   }
 
-  const maxCarveY = col.canBreachSurface ? terrainH : terrainH - 3;
+  const maxCarveY = col.canBreachSurface ? terrainH : terrainH - 5;
   if (wy > maxCarveY) {
     return { carved: false, caveType: 'none', isCavern: false, hasAquiferWater: false };
   }
 
-  // 3. Specialized Underground Cavern Biomes (gated by regional caveDensity for balanced rarity)
-  if (col.caveDensity > 0.34 && wy >= 2 && wy <= Math.min(23, terrainH - 3)) {
-    const cavernField = fbm3D(wx * 0.032, wy * 0.052, wz * 0.032, 2, 2.0, 0.42, seed + 5407);
+  // 3. Single Primary Specialized Underground Cavern Archetype per Macro Region
+  // Keep a thin natural stone buffer along Voronoi province borders so distinct cavern
+  // archetypes don't accidentally merge wall-to-wall into 4-5+ mixed-type mega-caverns.
+  const arch = col.regionArchetype;
+  if (
+    arch !== 'tunnel' &&
+    col.regionBorderMargin > 0.10 &&
+    col.caveDensity > 0.38 &&
+    wy >= 3 &&
+    wy <= Math.min(54, terrainH - 5)
+  ) {
+    const cavernField = fbm3D(wx * 0.022, wy * 0.044, wz * 0.022, 2, 2.0, 0.42, seed + 5407);
 
-    // 3a. Flooded Glowing Coral Grottos (deep aquatic basins y = 2..12; water smoothly fills y <= 7)
-    const isCoralBiome = col.caveWetness > 0.56 || (oceanBlend > 0.24 && col.caveWetness > 0.44);
-    if (isCoralBiome && wy >= 2 && wy <= Math.min(13, terrainH - 4)) {
-      const coralEnv = smoothstep(1.5, 4.0, wy) * (1.0 - smoothstep(9.5, 13.5, wy));
-      if (cavernField * (0.76 + 0.34 * coralEnv) > 0.684) {
+    // 3a. Flooded Glowing Coral Grottos (deep aquatic basins y = 3..29; water smoothly fills y <= 18)
+    if (arch === 'coral_grotto' && wy >= 3 && wy <= Math.min(29, terrainH - 6)) {
+      const coralEnv = smoothstep(2.5, 8.0, wy) * (1.0 - smoothstep(21.0, 29.5, wy));
+      if (cavernField * (0.76 + 0.34 * coralEnv) > 0.690) {
         if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
           return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
         }
@@ -659,13 +776,12 @@ export function sampleCaveAt(
       }
     }
 
-    // 3b. Stratified Sandstone & Desert Catacombs (dry elevated galleries y = 8..23 above water table)
-    const isSandstoneBiome = col.caveDensity > 0.42 && (biomeBlend > 0.24 || (col.caveClimate > 0.56 && col.caveWetness < 0.50));
-    if (isSandstoneBiome && wy >= CAVE_WATER_LEVEL + 1 && wy <= Math.min(23, terrainH - 3)) {
-      const strataField = fbm3D(wx * 0.027, wy * 0.072, wz * 0.027, 2, 2.0, 0.40, seed + 5471);
-      const strataBand = Math.sin(wy * 0.95) * 0.026;
-      const sandEnv = smoothstep(7.5, 10.5, wy) * (1.0 - smoothstep(18.0, 23.5, wy));
-      if ((strataField + strataBand) * (0.76 + 0.30 * sandEnv) > 0.692) {
+    // 3b. Stratified Sandstone & Desert Catacombs (dry elevated galleries y = 19..54 above water table)
+    else if (arch === 'sandstone_catacomb' && wy >= CAVE_WATER_LEVEL + 1 && wy <= Math.min(54, terrainH - 5)) {
+      const strataField = fbm3D(wx * 0.021, wy * 0.056, wz * 0.021, 2, 2.0, 0.42, seed + 5471);
+      const strataBand = Math.sin(wy * 0.75) * 0.022;
+      const sandEnv = smoothstep(CAVE_WATER_LEVEL + 0.5, 26.0, wy) * (1.0 - smoothstep(44.0, 54.5, wy));
+      if ((strataField + strataBand) * (0.76 + 0.32 * sandEnv) > 0.706) {
         if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
           return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
         }
@@ -678,12 +794,11 @@ export function sampleCaveAt(
       }
     }
 
-    // 3c. Lush Underground Oasis Groves (mid-depth humid terraced pockets y = 7..22)
-    const isLushBiome = col.caveClimate >= 0.44 && col.caveClimate <= 0.62 && col.caveWetness >= 0.44;
-    if (isLushBiome && wy >= 7 && wy <= Math.min(22, terrainH - 4)) {
-      const lushField = fbm3D(wx * 0.026, wy * 0.074, wz * 0.026, 2, 2.0, 0.40, seed + 5527);
-      const lushEnv = smoothstep(6.5, 10.0, wy) * (1.0 - smoothstep(17.0, 22.5, wy));
-      if (lushField * (0.76 + 0.32 * lushEnv) > 0.688) {
+    // 3c. Lush Underground Oasis Groves (mid-depth humid terraced pockets y = 18..50)
+    else if (arch === 'lush_oasis' && wy >= CAVE_WATER_LEVEL && wy <= Math.min(50, terrainH - 6)) {
+      const lushField = fbm3D(wx * 0.020, wy * 0.056, wz * 0.020, 2, 2.0, 0.42, seed + 5527);
+      const lushEnv = smoothstep(CAVE_WATER_LEVEL - 0.5, 25.0, wy) * (1.0 - smoothstep(41.0, 50.5, wy));
+      if (lushField * (0.76 + 0.34 * lushEnv) > 0.692) {
         if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
           return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
         }
@@ -696,13 +811,12 @@ export function sampleCaveAt(
       }
     }
 
-    // 3d. Tall Pillared Dripstone Cathedrals (cool rocky chambers with natural columns)
-    const isDripstoneBiome = col.caveDensity > 0.42 && col.caveClimate < 0.45 && wy >= 3 && wy <= Math.min(22, terrainH - 4);
-    if (isDripstoneBiome) {
-      const dripEnv = smoothstep(2.5, 6.0, wy) * (1.0 - smoothstep(16.5, 22.5, wy));
+    // 3d. Tall Pillared Dripstone Cathedrals (deep rocky chambers with natural columns y = 6..50)
+    else if (arch === 'dripstone_hall' && wy >= 6 && wy <= Math.min(50, terrainH - 6)) {
+      const dripEnv = smoothstep(5.5, 14.0, wy) * (1.0 - smoothstep(38.0, 50.5, wy));
       const effective = cavernField * (0.75 + 0.35 * dripEnv);
-      const isPillar = col.pillarMask > 0.80 && effective < 0.79;
-      if (effective > 0.690 && !isPillar) {
+      const isPillar = col.pillarMask > 0.79 && effective < 0.80;
+      if (effective > 0.720 && !isPillar) {
         if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
           return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
         }
@@ -715,10 +829,10 @@ export function sampleCaveAt(
       }
     }
 
-    // 3e. Classic Vaulted Underground Stone Grottos (neutral chambers)
-    if (col.caveDensity > 0.42 && wy >= 3 && wy <= Math.min(20, terrainH - 4)) {
-      const yEnvelope = smoothstep(2.5, 6.5, wy) * (1.0 - smoothstep(14.5, 20.5, wy));
-      const effective = cavernField * (0.72 + 0.34 * yEnvelope);
+    // 3e. Classic Vaulted Underground Stone Grottos (deep/mid stone chambers y = 5..46)
+    else if (arch === 'grotto' && wy >= 5 && wy <= Math.min(46, terrainH - 6)) {
+      const yEnvelope = smoothstep(4.5, 13.0, wy) * (1.0 - smoothstep(35.0, 46.5, wy));
+      const effective = cavernField * (0.76 + 0.34 * yEnvelope);
       if (effective > 0.706) {
         if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {
           return { carved: true, caveType: 'abandoned_mine', isCavern: false, hasAquiferWater: false, minePart: 'bridge' };
@@ -733,14 +847,15 @@ export function sampleCaveAt(
     }
   }
 
-  // 4. Winding Walkable 3D Spaghetti Tunnels (connects grottos, ravines, mines & hillside mouths)
-  if (col.caveDensity > 0.42) {
-    const nA = fbm3D(wx * 0.044, wy * 0.064, wz * 0.044, 2, 2.1, 0.36, seed + 5101);
-    const nB = fbm3D(wx * 0.044 + 37.3, wy * 0.062, wz * 0.044 - 23.7, 2, 2.1, 0.36, seed + 5209);
+  // 4. Long-Extending Winding 3D Spaghetti Tunnels (rarer macro belts, sweeping 100-200+ blocks)
+  const tunnelDensityThresh = arch === 'tunnel' ? 0.42 : 0.48;
+  if (col.caveDensity > tunnelDensityThresh) {
+    const nA = fbm3D(wx * 0.022, wy * 0.044, wz * 0.022, 2, 2.05, 0.36, seed + 5101);
+    const nB = fbm3D(wx * 0.022 + 37.3, wy * 0.043, wz * 0.022 - 23.7, 2, 2.05, 0.36, seed + 5209);
     const depthFactor =
-      smoothstep(2, 6, wy) *
-      (1.0 - smoothstep(terrainH - 5, terrainH + 1, wy) * (col.canBreachSurface ? 0.14 : 0.68));
-    const tunnelRadius = 0.049 + depthFactor * 0.020;
+      smoothstep(3, 12, wy) *
+      (1.0 - smoothstep(terrainH - 10, terrainH + 1, wy) * (col.canBreachSurface ? 0.14 : 0.72));
+    const tunnelRadius = (arch === 'tunnel' ? 0.047 : 0.041) + depthFactor * 0.017;
     const distTunnel = Math.hypot(nA - 0.5, nB - 0.5);
     if (distTunnel < tunnelRadius) {
       if (col.mineBaseY >= 2 && wy === col.mineBaseY - 1) {

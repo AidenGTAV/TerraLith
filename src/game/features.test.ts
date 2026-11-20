@@ -9,6 +9,7 @@ import {
   RECIPES,
   SMELTING_RECIPES,
   TILE_INDEX,
+  WATER_LEVEL,
 } from './constants';
 import {
   MAX_BLOCK_LIGHT,
@@ -696,8 +697,8 @@ test('Snow pattern is randomized per chunk/epoch, covered plants stay visible in
   // and only disappear when completely buried under full 8-layer snow
   const world = new VoxelWorld(777111, null as never, null as never, null as never, null as never);
   world.generateChunkData(0, 0);
-  const testY = 40;
-  for (let y = testY + 1; y <= testY + 8; y++) {
+  const testY = WATER_LEVEL + 24;
+  for (let y = testY + 1; y < CHUNK_HEIGHT - 1; y++) {
     world.setBlock(4, y, 4, BLOCK_IDS.AIR, true, false);
     world.setBlock(5, y, 4, BLOCK_IDS.AIR, true, false);
   }
@@ -716,7 +717,7 @@ test('Snow pattern is randomized per chunk/epoch, covered plants stay visible in
   assert.equal(world.getCoveredPlant(5, testY + 1, 4), BLOCK_IDS.ROSE);
 
   // Build isolated chunk mesh containing ONLY snow-covered rose at (4, 10, 4)
-  const paddedBlocks = new Uint8Array(18 * 128 * 18);
+  const paddedBlocks = new Uint8Array(18 * CHUNK_HEIGHT * 18);
   const paddedSkyTop = new Uint8Array(18 * 18);
   const pIdx = (lx: number, ly: number, lz: number) => ((ly * 18 + (lz + 1)) * 18) + (lx + 1);
   paddedBlocks[pIdx(4, 9, 4)] = BLOCK_IDS.GRASS_BLOCK;
@@ -1234,7 +1235,7 @@ test('All 8 cave types (2 classic + 6 new) generate distinct existing-block biom
           const ocean = getOceanBlend(wx, wz, seed);
           const col = sampleCaveColumnInfo(wx, wz, h, ocean, seed, biome);
 
-          for (let y = 2; y <= Math.min(h - 2, 26); y++) {
+          for (let y = 2; y <= Math.min(h - 2, 58); y++) {
             const sample = sampleCaveAt(wx, y, wz, h, ocean, seed, biome, col);
             if (!sample.carved) continue;
             counts[sample.caveType] = (counts[sample.caveType] ?? 0) + 1;
@@ -1374,10 +1375,10 @@ test('Dripstone chains fall and shatter when upper/support block is mined, and o
       }
     }
   }
-  assert.ok(coal / chunks >= 6 && coal / chunks <= 16, `Coal per chunk should be ~10, got ${(coal / chunks).toFixed(1)}`);
-  assert.ok(iron / chunks >= 2.5 && iron / chunks <= 9, `Iron per chunk should be ~5, got ${(iron / chunks).toFixed(1)}`);
-  assert.ok(gold / chunks >= 1.2 && gold / chunks <= 5.5, `Gold per chunk should be ~3, got ${(gold / chunks).toFixed(1)}`);
-  assert.ok(diamond / chunks >= 0.4 && diamond / chunks <= 2.2, `Diamond per chunk should be ~1, got ${(diamond / chunks).toFixed(2)}`);
+  assert.ok(coal / chunks >= 5 && coal / chunks <= 15, `Coal per chunk should be ~10, got ${(coal / chunks).toFixed(1)}`);
+  assert.ok(iron / chunks >= 2.0 && iron / chunks <= 7.5, `Iron per chunk should be ~4.5, got ${(iron / chunks).toFixed(1)}`);
+  assert.ok(gold / chunks >= 0.5 && gold / chunks <= 3.2, `Gold per chunk should be ~1.8, got ${(gold / chunks).toFixed(1)}`);
+  assert.ok(diamond / chunks >= 0.15 && diamond / chunks <= 1.2, `Diamond per chunk should be ~0.55, got ${(diamond / chunks).toFixed(2)}`);
   assert.ok(diamond > 0 && diamond < gold && gold < iron && iron < coal, 'Strict rarity ordering must hold');
 });
 
@@ -1494,7 +1495,7 @@ test('Corner stairs auto-connect (inner/outer), Double Chests merge visually & a
       const bi = getBiomeBlend(wx, wz, 13371337);
       const oc = getOceanBlend(wx, wz, 13371337);
       const col = sampleCaveColumnInfo(wx, wz, h, oc, 13371337, bi);
-      for (let wy = 2; wy <= Math.min(20, h - 3); wy++) {
+      for (let wy = 2; wy <= Math.min(54, h - 3); wy++) {
         const s = sampleCaveAt(wx, wy, wz, h, oc, 13371337, bi, col);
         if (!s.carved || s.caveType === 'abandoned_mine') continue;
         assert.equal(
@@ -1510,3 +1511,207 @@ test('Corner stairs auto-connect (inner/outer), Double Chests merge visually & a
   assert.ok(getUI('de').doubleChestTitle.length > 0 && getUI('de').hintDoubleChest.length > 0);
   assert.ok(getUI('en').doubleChestTitle.length > 0 && getUI('en').hintDoubleChest.length > 0);
 });
+
+// ============================================================================
+// 14. CHEST CONTENT DROPS, DEEPER WORLD, DARK CAVE MONSTERS, BALANCED CAVES & ZERO UNDERGROUND WIND SWAY
+// ============================================================================
+
+test('Chest destruction extracts all stored contents, dark caves spawn monsters when unlit, caves are longer & cohesive (1-3 types), and underground foliage has zero wind sway', async () => {
+  const {
+    CAVE_SPAWN_MAX_BLOCK_LIGHT,
+    computeHostileNightCap,
+    createEmptyChestSlots,
+    createSlotItem,
+    extractContainerDropStacks,
+    findDarkCaveSpawnY,
+    isValidDarkCaveSpawn,
+  } = await import('./rules');
+  const { buildChunkMeshBuffers, PADDED_SIZE, paddedBlockIndex } = await import('./chunkCore');
+  const {
+    CAVE_WATER_LEVEL,
+    getBiomeBlend,
+    getOceanBlend,
+    getTerrainHeight,
+    sampleCaveAt,
+    sampleCaveColumnInfo,
+  } = await import('./noise');
+
+  // 1. Chest destruction drops: preserves itemId, count, durability, and treasureTarget without losing any stack
+  const chestSlots = createEmptyChestSlots();
+  chestSlots[0] = createSlotItem('diamond', 4);
+  chestSlots[5] = { itemId: 'iron_pickaxe', count: 1, durability: 87 };
+  chestSlots[12] = { itemId: 'treasure_map', count: 1, treasureTarget: { x: -120, z: 48 } };
+  chestSlots[26] = createSlotItem('torch', 16);
+  const droppedStacks = extractContainerDropStacks(chestSlots);
+  assert.equal(droppedStacks.length, 4, 'All 4 non-empty chest stacks must drop on destruction');
+  assert.equal(droppedStacks[0].itemId, 'diamond');
+  assert.equal(droppedStacks[0].count, 4);
+  assert.equal(droppedStacks[1].itemId, 'iron_pickaxe');
+  assert.equal(droppedStacks[1].durability, 87, 'Damaged tool durability must be preserved when chest breaks');
+  assert.deepEqual(droppedStacks[2].treasureTarget, { x: -120, z: 48 }, 'Treasure map target must be preserved');
+  assert.equal(droppedStacks[3].itemId, 'torch');
+  assert.equal(droppedStacks[3].count, 16);
+  assert.deepEqual(extractContainerDropStacks(null), []);
+
+  // 2. Deeper world dimensions & sea level
+  assert.equal(CHUNK_HEIGHT, 192, 'World height should be expanded to 192 for deep underground exploration');
+  assert.equal(WATER_LEVEL, 64, 'Sea level should sit at y=64 leaving ~64 blocks of underground strata');
+  assert.equal(CAVE_WATER_LEVEL, 18, 'Underground aquifer water table should sit deep at y=18');
+  assert.ok(getTerrainHeight(0, 0, 13371337) >= WATER_LEVEL + 4, 'Spawn plateau must sit well above raised sea level');
+
+  // 3. Dark cave monster spawning: valid in unlit underground cave, suppressed by torches, suppressed under open sky
+  const world = new VoxelWorld(13371337, null as never, null as never, null as never, null as never);
+  world.generateChunkData(0, 0);
+  const cx = 8;
+  const cz = 8;
+  const surfY = world.getSurfaceY(cx, cz);
+  const caveFloorY = 28;
+  // Carve a dark enclosed 3x3x3 cave pocket underground at y = 29..31 with solid stone ceiling & floor
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      world.setBlock(cx + dx, caveFloorY, cz + dz, BLOCK_IDS.STONE, false, false);
+      world.setBlock(cx + dx, caveFloorY + 1, cz + dz, BLOCK_IDS.AIR, false, false);
+      world.setBlock(cx + dx, caveFloorY + 2, cz + dz, BLOCK_IDS.AIR, false, false);
+      world.setBlock(cx + dx, caveFloorY + 3, cz + dz, BLOCK_IDS.AIR, false, false);
+      world.setBlock(cx + dx, caveFloorY + 4, cz + dz, BLOCK_IDS.STONE, false, false);
+    }
+  }
+  // Ensure solid opaque ceiling above pocket so it is not sky-exposed
+  world.setBlock(cx, surfY - 1, cz, BLOCK_IDS.STONE, false, false);
+  assert.equal(world.isSkyExposed(cx, caveFloorY + 1, cz), false);
+  assert.equal(world.getBlockLight(cx, caveFloorY + 1, cz), 0);
+  assert.equal(
+    isValidDarkCaveSpawn(world, cx, caveFloorY + 1, cz, surfY, CAVE_SPAWN_MAX_BLOCK_LIGHT),
+    true,
+    'Dark unlit underground cave floor must allow monster spawning'
+  );
+  const foundCaveY = findDarkCaveSpawnY(world, cx, cz, surfY, caveFloorY + 1, 10, CAVE_SPAWN_MAX_BLOCK_LIGHT);
+  assert.equal(foundCaveY, caveFloorY + 1, 'findDarkCaveSpawnY must locate the dark cave floor');
+
+  // Place a torch inside the cave -> block light rises above threshold and suppresses monster spawning
+  world.setBlock(cx + 1, caveFloorY + 1, cz, BLOCK_IDS.TORCH, true, false);
+  assert.ok(world.getBlockLight(cx, caveFloorY + 1, cz) > CAVE_SPAWN_MAX_BLOCK_LIGHT, 'Nearby torch must light cave');
+  assert.equal(
+    isValidDarkCaveSpawn(world, cx, caveFloorY + 1, cz, surfY, CAVE_SPAWN_MAX_BLOCK_LIGHT),
+    false,
+    'Lit cave near a torch must block monster spawning'
+  );
+
+  // Daytime cap stays 1 on sunlit surface, but rises to 2..6 when player is underground in caves
+  assert.equal(computeHostileNightCap(1.0, false, 1.0, false), 1);
+  assert.ok(computeHostileNightCap(0.8, false, 1.0, true) >= 4, 'Underground daytime cap must allow dark cave monsters');
+
+  // 4. Caves are rarer overall, stretch long distances, and stay cohesive (1-3 types per cave, never 5-8 jumbled)
+  const grid = new Map<string, string>();
+  let totalSub = 0;
+  for (let wx = -112; wx <= 112; wx += 2) {
+    for (let wz = -112; wz <= 112; wz += 2) {
+      const h = getTerrainHeight(wx, wz, 13371337);
+      const bi = getBiomeBlend(wx, wz, 13371337);
+      const oc = getOceanBlend(wx, wz, 13371337);
+      const col = sampleCaveColumnInfo(wx, wz, h, oc, 13371337, bi);
+      for (let wy = 2; wy <= Math.min(h - 3, 56); wy += 2) {
+        totalSub++;
+        const s = sampleCaveAt(wx, wy, wz, h, oc, 13371337, bi, col);
+        if (s.carved) grid.set(`${wx},${wy},${wz}`, s.caveType);
+      }
+    }
+  }
+  const carvedRatio = grid.size / Math.max(1, totalSub);
+  assert.ok(
+    carvedRatio > 0.01 && carvedRatio < 0.08,
+    `Caves should be balanced & rarer overall (1%..8% of deep stone), got ${(carvedRatio * 100).toFixed(2)}%`
+  );
+
+  const seen = new Set<string>();
+  let longestSpan = 0;
+  let majorCaves = 0;
+  let cohesiveCaves = 0;
+  let maxTypesInSingleCave = 0;
+  for (const k of grid.keys()) {
+    if (seen.has(k)) continue;
+    const q = [k];
+    seen.add(k);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    const types = new Set<string>();
+    let sz = 0;
+    while (q.length > 0) {
+      const cur = q.pop()!;
+      sz++;
+      types.add(grid.get(cur)!);
+      const [x, y, z] = cur.split(',').map(Number);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+      for (const [dx, dy, dz] of [
+        [2, 0, 0],
+        [-2, 0, 0],
+        [0, 2, 0],
+        [0, -2, 0],
+        [0, 0, 2],
+        [0, 0, -2],
+      ]) {
+        const nk = `${x + dx},${y + dy},${z + dz}`;
+        if (!seen.has(nk) && grid.has(nk)) {
+          seen.add(nk);
+          q.push(nk);
+        }
+      }
+    }
+    if (sz >= 15) {
+      majorCaves++;
+      const span = Math.hypot(maxX - minX, maxZ - minZ);
+      if (span > longestSpan) longestSpan = span;
+      if (types.size <= 3) cohesiveCaves++;
+      if (types.size > maxTypesInSingleCave) maxTypesInSingleCave = types.size;
+    }
+  }
+  assert.ok(majorCaves >= 5, `Expected multiple distinct cave systems, got ${majorCaves}`);
+  assert.ok(longestSpan >= 60, `Expected long-extending caves (>= 60 blocks), longest was ${longestSpan.toFixed(1)}`);
+  assert.ok(
+    cohesiveCaves / majorCaves >= 0.85 && maxTypesInSingleCave <= 4,
+    `Caves must stay cohesive (1-3 types each); cohesive=${cohesiveCaves}/${majorCaves}, maxTypes=${maxTypesInSingleCave}`
+  );
+
+  // 5. Underground wind sway is strictly 0 for leaves, tall grass & flowers, while open-sky surface foliage sways > 0
+  const atlasLayout = { tileSize: 64, pad: 4, gridCols: 8, atlasPx: 576 };
+
+  const buildSingleFoliageSway = (blockId: number, underground: boolean): number => {
+    const pBlocks = new Uint8Array(PADDED_SIZE * CHUNK_HEIGHT * PADDED_SIZE);
+    const pSkyTop = new Uint8Array(PADDED_SIZE * PADDED_SIZE);
+    pBlocks[paddedBlockIndex(6, 20, 6)] = BLOCK_IDS.GRASS_BLOCK;
+    pBlocks[paddedBlockIndex(6, 21, 6)] = blockId;
+    if (underground) {
+      pBlocks[paddedBlockIndex(6, 30, 6)] = BLOCK_IDS.STONE;
+      pSkyTop[(6 + 1) * PADDED_SIZE + (6 + 1)] = 30;
+    } else {
+      pSkyTop[(6 + 1) * PADDED_SIZE + (6 + 1)] = 20;
+    }
+    const mesh = buildChunkMeshBuffers({
+      cx: 0,
+      cz: 0,
+      seed: 1,
+      paddedBlocks: pBlocks,
+      paddedSkyTop: pSkyTop,
+      neighborLoadedMask: 15,
+      atlasLayout,
+      snowLayers: [],
+      blockMeta: [],
+      grazed: [],
+    });
+    assert.ok(mesh.cutout && mesh.cutout.sway.length > 0, `Expected cutout mesh for block ${blockId}`);
+    return Math.max(...Array.from(mesh.cutout!.sway));
+  };
+
+  for (const foliageId of [BLOCK_IDS.LEAVES, BLOCK_IDS.TALL_GRASS, BLOCK_IDS.ROSE, BLOCK_IDS.DANDELION]) {
+    const ugSway = buildSingleFoliageSway(foliageId, true);
+    const skySway = buildSingleFoliageSway(foliageId, false);
+    assert.equal(ugSway, 0, `Underground block ${foliageId} must have zero wind sway, got ${ugSway}`);
+    assert.ok(skySway > 0.1, `Open-sky surface block ${foliageId} must sway in wind, got ${skySway}`);
+  }
+});
+

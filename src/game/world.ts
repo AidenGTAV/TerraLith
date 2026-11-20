@@ -1012,7 +1012,7 @@ export class VoxelWorld {
         return y + 1;
       }
     }
-    return 28;
+    return WATER_LEVEL + 6;
   }
 
   public isSkyExposed(wx: number, wy: number, wz: number): boolean {

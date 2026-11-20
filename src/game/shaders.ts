@@ -252,8 +252,9 @@ export function createTerrainMaterials(
           vUvRect = aUvRect;
           vec4 wpInit = modelMatrix * vec4(transformed, 1.0);
           if (aSway > 0.01) {
+            float skyWindFactor = smoothstep(0.28, 0.72, aSkyOcc);
             float gust = sin(uTime * 2.4 + wpInit.x * 0.7 + wpInit.z * 0.6) * 0.5 + 0.5;
-            float swayAmp = aSway * (0.04 + length(uWindVec) * 0.035) * (0.5 + gust);
+            float swayAmp = aSway * skyWindFactor * (0.04 + length(uWindVec) * 0.035) * (0.5 + gust);
             transformed.x += uWindVec.x * swayAmp;
             transformed.z += uWindVec.y * swayAmp;
           }

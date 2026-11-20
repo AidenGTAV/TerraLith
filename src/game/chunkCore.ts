@@ -16,6 +16,7 @@ import {
   type BlockId,
 } from './constants';
 import {
+  CAVE_WATER_LEVEL,
   clamp,
   getBiomeBlend,
   getOceanBlend,
@@ -364,13 +365,13 @@ export function generateChunkBlocks(
         const goldFine = hash3D(wx, y, wz, seed + 839);
         const diaVein = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 947);
         const diaFine = hash3D(wx, y, wz, seed + 967);
-        if (y >= 2 && y <= 12 && y < h - 5 && diaVein > 0.9990 && diaFine > 0.62) {
+        if (y >= 2 && y <= 13 && y < h - 20 && diaVein > 0.99948 && diaFine > 0.66) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.DIAMOND_ORE;
-        } else if (y >= 2 && y <= 20 && y < h - 5 && goldVein > 0.9980 && goldFine > 0.55) {
+        } else if (y >= 2 && y <= 20 && y < h - 16 && goldVein > 0.99895 && goldFine > 0.64) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.GOLD_ORE;
-        } else if (y >= 2 && y <= 36 && y < h - 4 && ironVein > 0.9962 && ironFine > 0.52) {
+        } else if (y >= 4 && y <= 44 && y < h - 10 && ironVein > 0.99882 && ironFine > 0.62) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.IRON_ORE;
-        } else if (y >= 2 && coalVein > 0.9942 && coalFine > 0.50) {
+        } else if (y >= 6 && y < h - 4 && coalVein > 0.99840 && coalFine > 0.56) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.COAL_ORE;
         } else {
           blocks[chunkLocalIndex(lx, y, lz)] = pocket > 0.93 && y < h - 5 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
@@ -784,8 +785,8 @@ export function generateChunkBlocks(
             }
           }
         }
-        // --- EXPOSED CAVE-WALL DRESSING & ORE VEINS ---
-        else if (cur === BLOCK_IDS.STONE && y <= 26) {
+        // --- EXPOSED CAVE-WALL DRESSING & DEEP RARE ORE SEAMS ---
+        else if (cur === BLOCK_IDS.STONE && y <= maxDecorY) {
           let touchCave = 0;
           const upCt = caveTypes[chunkLocalIndex(lx, y + 1, lz)];
           const dnCt = caveTypes[chunkLocalIndex(lx, y - 1, lz)];
@@ -806,10 +807,10 @@ export function generateChunkBlocks(
             const veinRoll = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 6221);
             const fineRoll = hash3D(wx, y, wz, seed + 6247);
 
-            // Cave-biome specific wall materials & subtle exposed ore seams
+            // Cave-biome specific wall materials & rare deep exposed ore seams
             if (touchCave === 7) {
-              // Sandstone Catacomb: slightly gold-enriched stratified sand & cobble walls
-              if (y <= 20 && veinRoll > 0.9972 && fineRoll > 0.62) {
+              // Sandstone Catacomb: stratified sand & cobble walls with occasional deep gold
+              if (y <= 20 && veinRoll > 0.9992 && fineRoll > 0.68) {
                 blocks[idx] = BLOCK_IDS.GOLD_ORE;
               } else if ((y & 1) === 0 ? wallRoll < 0.56 : wallRoll < 0.34) {
                 blocks[idx] = BLOCK_IDS.SAND;
@@ -817,12 +818,12 @@ export function generateChunkBlocks(
                 blocks[idx] = BLOCK_IDS.COBBLESTONE;
               }
             } else if (touchCave === 8) {
-              // Abandoned Mine: masonry reinforcements & subtle exposed ore seams
-              if (y <= 12 && veinRoll > 0.9990 && fineRoll > 0.64) {
+              // Abandoned Mine: masonry reinforcements & rare deep exposed ore seams
+              if (y <= 13 && veinRoll > 0.9996 && fineRoll > 0.70) {
                 blocks[idx] = BLOCK_IDS.DIAMOND_ORE;
-              } else if (y <= 20 && veinRoll > 0.9978 && fineRoll > 0.60) {
+              } else if (y <= 20 && veinRoll > 0.9992 && fineRoll > 0.68) {
                 blocks[idx] = BLOCK_IDS.GOLD_ORE;
-              } else if (veinRoll > 0.9958 && fineRoll > 0.58) {
+              } else if (y <= 44 && veinRoll > 0.9986 && fineRoll > 0.64) {
                 blocks[idx] = BLOCK_IDS.IRON_ORE;
               } else if (wallRoll < 0.05) {
                 blocks[idx] = BLOCK_IDS.STONE_BRICKS;
@@ -833,20 +834,20 @@ export function generateChunkBlocks(
               }
             } else if (touchCave === 6) {
               // Coral Grotto: glowing sea-lantern crystals & ruin bricks embedded in wet cavern walls
-              if (y <= 11 && wallRoll < 0.022) {
+              if (y <= CAVE_WATER_LEVEL + 4 && wallRoll < 0.022) {
                 blocks[idx] = BLOCK_IDS.RUIN_LANTERN;
               } else if (wallRoll < 0.11) {
                 blocks[idx] = BLOCK_IDS.RUIN_BRICK;
-              } else if (y <= 12 && veinRoll > 0.9992 && fineRoll > 0.64) {
+              } else if (y <= 13 && veinRoll > 0.99965 && fineRoll > 0.70) {
                 blocks[idx] = BLOCK_IDS.DIAMOND_ORE;
               }
             } else {
-              // Standard & Ravine / Dripstone / Lush subtle exposed ore seams
-              if (y <= 12 && veinRoll > 0.9993 && fineRoll > 0.66) {
+              // Standard & Ravine / Dripstone / Lush rare deep exposed ore seams
+              if (y <= 13 && veinRoll > 0.99968 && fineRoll > 0.72) {
                 blocks[idx] = BLOCK_IDS.DIAMOND_ORE;
-              } else if (y <= 19 && veinRoll > 0.9984 && fineRoll > 0.62) {
+              } else if (y <= 20 && veinRoll > 0.99935 && fineRoll > 0.68) {
                 blocks[idx] = BLOCK_IDS.GOLD_ORE;
-              } else if (y <= 24 && veinRoll > 0.9968 && fineRoll > 0.60) {
+              } else if (y <= 44 && veinRoll > 0.99890 && fineRoll > 0.64) {
                 blocks[idx] = BLOCK_IDS.IRON_ORE;
               } else if (touchCave === 3 && wallRoll < 0.14) {
                 blocks[idx] = BLOCK_IDS.COBBLESTONE;
@@ -1308,7 +1309,9 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
     const rect = getTileUVRectFromLayout(plantDef.tileTop, atlasLayout);
     const rw = rect.u1 - rect.u0;
     const rh = rect.v1 - rect.v0;
-    const skyExposed = isSkyFast(lx, snowCoverH > 0 ? ly + 1 : ly, lz) ? 1.0 : 0.45;
+    const plantSkyY = snowCoverH > 0 ? ly + 1 : ly;
+    const isSky = isSkyFast(lx, plantSkyY, lz);
+    const skyExposed = isSky ? 1.0 : sampleSkyOccFast(lx, plantSkyY, lz);
     const baseTint: [number, number, number] = plantDef.tintTop ? sampleGrassTint(wx, wz, ly) : [1.0, 1.0, 1.0];
     const frostMix = snowCoverH > 0 ? clamp(0.06 + snowCoverH * 0.24, 0.06, 0.22) : 0;
     const tint: [number, number, number] =
@@ -1323,7 +1326,12 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
     const jx = (hash2D(wx, wz, 51) - 0.5) * 0.24;
     const jz = (hash2D(wx, wz, 79) - 0.5) * 0.24;
     const swayDamp = snowCoverH > 0 ? clamp(1.0 - snowCoverH * 0.85, 0.14, 0.9) : 1.0;
-    const topSway = (isSubmerged ? (plantId === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) : 1.0) * swayDamp;
+    // Wind only moves sky-exposed surface grasses & flowers; underground sheltered plants stay completely still
+    const topSway = isSubmerged
+      ? (plantId === BLOCK_IDS.SEAGRASS ? 1.45 : 0.65) * swayDamp
+      : isSky
+      ? 1.0 * swayDamp
+      : 0.0;
     const planes: [[number, number], [number, number]][] = [
       [
         [0.15, 0.15],
@@ -1339,17 +1347,17 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
     );
     for (const [p0, p1] of planes) {
       const vStart = cPos.length / 3;
-      const pts: [number, number, number, number, number, number][] = [
-        [lx + p0[0] + jx, ly, lz + p0[1] + jz, rect.u0, rect.v1, 0.0],
-        [lx + p1[0] + jx, ly, lz + p1[1] + jz, rect.u1, rect.v1, 0.0],
-        [lx + p1[0] + jx, ly + topH, lz + p1[1] + jz, rect.u1, rect.v0, topSway],
-        [lx + p0[0] + jx, ly + topH, lz + p0[1] + jz, rect.u0, rect.v0, topSway],
+      const pts: [number, number, number, number, number, number, boolean][] = [
+        [lx + p0[0] + jx, ly, lz + p0[1] + jz, rect.u0, rect.v1, 0.0, false],
+        [lx + p1[0] + jx, ly, lz + p1[1] + jz, rect.u1, rect.v1, 0.0, false],
+        [lx + p1[0] + jx, ly + topH, lz + p1[1] + jz, rect.u1, rect.v0, topSway, true],
+        [lx + p0[0] + jx, ly + topH, lz + p0[1] + jz, rect.u0, rect.v0, topSway, true],
       ];
-      for (const [px, py, pz, u, v, sway] of pts) {
+      for (const [px, py, pz, u, v, sway, isTopVert] of pts) {
         cPos.push(px, py, pz);
         cNorm.push(0, 1, 0);
         cUv.push(u, v);
-        cAO.push(sway > 0.05 ? 1.0 : 0.72);
+        cAO.push(isTopVert ? 1.0 : 0.72);
         cSky.push(skyExposed);
         cBlockLight.push(plantGlow);
         cTint.push(tint[0], tint[1], tint[2]);
@@ -2500,7 +2508,8 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
             skyArr.push(skyExposed);
             lightArr.push(sampleSmoothFaceBlockLight(lx, ly, lz, face.dir, c, selfEmit));
             tintArr.push(tint[0], tint[1], tint[2]);
-            swayArr.push(bid === BLOCK_IDS.LEAVES ? 0.16 : 0.0);
+            // Only sky-exposed surface leaves sway in the wind; underground leaves stay completely still
+            swayArr.push(bid === BLOCK_IDS.LEAVES && isSkyFast(lx, ly, lz) ? 0.16 : 0.0);
             snowWeightArr.push(bid === BLOCK_IDS.LEAVES ? 1.0 : 0.0);
             rectArr.push(rect.u0, rect.v0, rw, rh);
           }

@@ -13,8 +13,8 @@ export type { AudioCategory, AudioVolumes };
 export { DEFAULT_AUDIO_VOLUMES, DEFAULT_MASTER_VOLUME };
 
 export const CHUNK_SIZE = 16;
-export const CHUNK_HEIGHT = 128;
-export const WATER_LEVEL = 22;
+export const CHUNK_HEIGHT = 192;
+export const WATER_LEVEL = 64;
 export const PLAYER_EYE_HEIGHT = 1.62;
 export const PLAYER_HEIGHT = 1.8;
 export const PLAYER_RADIUS = 0.32;

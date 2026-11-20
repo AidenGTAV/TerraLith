@@ -45,12 +45,14 @@ import {
   type TurtleLifecycleState,
 } from './turtle';
 import {
+  CAVE_SPAWN_MAX_BLOCK_LIGHT,
   computeAnimalWaterMotion,
   computeHostileNightCap,
+  findDarkCaveSpawnY,
   getSnowLayerHeight,
   resolveCreatureHorizontalStep,
 } from './rules';
-import { type VoxelWorld } from './world';
+import { chunkKey, type VoxelWorld } from './world';
 import { type ParticleSystem } from './particles';
 import { type ProceduralAudioEngine } from './audio';
 import {
@@ -2059,7 +2061,20 @@ export class AIManager {
 
     // Dynamic moderated hostile budget (Zombies + Skeletons) coupled to GPU renderScale (§10.8)
     const gpuScaleFactor = renderScale < 0.8 ? 0.55 : 1.0;
-    const nightCap = computeHostileNightCap(this.directorStats.aggressionLevel, isNight, gpuScaleFactor);
+    const playerSurfY = this.world.getSurfaceY(playerPos.x, playerPos.z);
+    const playerUnderground =
+      !this.world.isSkyExposed(playerPos.x, playerPos.y + 1.4, playerPos.z) ||
+      playerPos.y < playerSurfY - 5;
+    const nightCap = computeHostileNightCap(
+      this.directorStats.aggressionLevel,
+      isNight,
+      gpuScaleFactor,
+      playerUnderground
+    );
+    // Even during sunlit daytime on the surface, allow up to 2–3 monsters to lurk inside nearby dark caves
+    const caveCap = playerUnderground
+      ? nightCap
+      : Math.max(nightCap, Math.round(3 * gpuScaleFactor));
 
     const hostileCount = this.agents.filter((a) => isHostileKind(a.kind) && !a.dead).length;
     let animalAgents = this.agents.filter((a) => a.kind === 'animal' && !a.dead);
@@ -2210,41 +2225,105 @@ export class AIManager {
 
     this.spawnCheckTimer -= dt;
     if (this.spawnCheckTimer <= 0) {
-      this.spawnCheckTimer = isNight
-        ? AI_CONFIG.hostileSpawnIntervalNightSec * (0.85 + Math.random() * 0.3)
-        : AI_CONFIG.hostileSpawnIntervalDaySec;
+      this.spawnCheckTimer =
+        isNight || playerUnderground
+          ? AI_CONFIG.hostileSpawnIntervalNightSec * (0.85 + Math.random() * 0.3)
+          : AI_CONFIG.hostileSpawnIntervalDaySec * 0.65;
 
-      // Spawn Zombie or Skeleton in balanced cold sector 20-40 blocks away, out of player FOV
-      if (hostileCount < nightCap) {
-        // Choose coldest sector not directly in front of player
-        let bestSector = 0;
-        let bestScore = Infinity;
-        for (let s = 0; s < 8; s++) {
-          const ang = (s / 8) * Math.PI * 2;
-          const dirX = Math.cos(ang);
-          const dirZ = Math.sin(ang);
-          const dotFront = dirX * playerLookDir.x + dirZ * playerLookDir.z;
-          const fovPenalty = dotFront > 0.35 ? 10 : 0;
-          const score = this.directorStats.sectorHeat[s] + fovPenalty + Math.random() * 0.6;
-          if (score < bestScore) {
-            bestScore = score;
-            bestSector = s;
+      // Spawn Zombie or Skeleton in dark underground caves (day or night) or on the night surface
+      const activeCap = Math.max(nightCap, caveCap);
+      if (hostileCount < activeCap) {
+        let spawnedHostile = false;
+
+        // 1. Dark cave spawning: probe underground caverns whenever underground, during daytime, or ~45% of night ticks
+        const tryCaveSpawn = playerUnderground || !isNight || Math.random() < 0.45;
+        if (tryCaveSpawn && hostileCount < caveCap) {
+          const caveMinDist = 12;
+          const caveMaxDist = 36;
+          const preferredY = playerUnderground
+            ? Math.floor(playerPos.y)
+            : Math.max(8, Math.floor(playerSurfY - 22));
+          const verticalSpan = playerUnderground ? 24 : 32;
+
+          for (let probe = 0; probe < 14; probe++) {
+            const ang = Math.random() * Math.PI * 2;
+            const dist = caveMinDist + Math.random() * (caveMaxDist - caveMinDist);
+            const bx = Math.floor(playerPos.x + Math.cos(ang) * dist);
+            const bz = Math.floor(playerPos.z + Math.sin(ang) * dist);
+            const cChunk = this.world.chunks.get(
+              chunkKey(Math.floor(bx / CHUNK_SIZE), Math.floor(bz / CHUNK_SIZE))
+            );
+            if (!cChunk || !cChunk.generated) continue;
+            const colSurfY = this.world.getSurfaceY(bx, bz);
+            const caveY = findDarkCaveSpawnY(
+              this.world,
+              bx,
+              bz,
+              colSurfY,
+              preferredY,
+              verticalSpan,
+              CAVE_SPAWN_MAX_BLOCK_LIGHT
+            );
+            if (caveY === null) continue;
+            const spawnPt = new THREE.Vector3(bx + 0.5, caveY, bz + 0.5);
+            const dist3D = spawnPt.distanceTo(playerPos);
+            if (dist3D < 11 || dist3D > 42) continue;
+
+            if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
+              this.spawnSkeleton(spawnPt);
+            } else {
+              this.spawnZombie(spawnPt);
+            }
+            const sec = ((Math.round((ang / (Math.PI * 2)) * 8) % 8) + 8) % 8;
+            this.directorStats.sectorHeat[sec] += 1.0;
+            this.directorStats.totalSpawns++;
+            spawnedHostile = true;
+            break;
           }
         }
-        const ang = (bestSector / 8) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
-        const dist = AI_CONFIG.zombieSpawnMinDist + Math.random() * (AI_CONFIG.zombieSpawnMaxDist - AI_CONFIG.zombieSpawnMinDist);
-        const sx = playerPos.x + Math.cos(ang) * dist;
-        const sz = playerPos.z + Math.sin(ang) * dist;
-        const sy = this.world.getSurfaceY(sx, sz);
-        // Never spawn underwater; daytime spawns only in shade
-        if (sy > WATER_LEVEL && !this.world.isWater(sx, sy, sz) && (isNight || !this.world.isSkyExposed(sx, sy, sz))) {
-          if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
-            this.spawnSkeleton(new THREE.Vector3(sx, sy, sz));
-          } else {
-            this.spawnZombie(new THREE.Vector3(sx, sy, sz));
+
+        // 2. Surface night spawning (respects block light so torchlit player bases remain safe)
+        if (!spawnedHostile && hostileCount < nightCap) {
+          let bestSector = 0;
+          let bestScore = Infinity;
+          for (let s = 0; s < 8; s++) {
+            const ang = (s / 8) * Math.PI * 2;
+            const dirX = Math.cos(ang);
+            const dirZ = Math.sin(ang);
+            const dotFront = dirX * playerLookDir.x + dirZ * playerLookDir.z;
+            const fovPenalty = dotFront > 0.35 ? 10 : 0;
+            const score = this.directorStats.sectorHeat[s] + fovPenalty + Math.random() * 0.6;
+            if (score < bestScore) {
+              bestScore = score;
+              bestSector = s;
+            }
           }
-          this.directorStats.sectorHeat[bestSector] += 1.0;
-          this.directorStats.totalSpawns++;
+          const ang = (bestSector / 8) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+          const dist =
+            AI_CONFIG.zombieSpawnMinDist +
+            Math.random() * (AI_CONFIG.zombieSpawnMaxDist - AI_CONFIG.zombieSpawnMinDist);
+          const sx = playerPos.x + Math.cos(ang) * dist;
+          const sz = playerPos.z + Math.sin(ang) * dist;
+          const sy = this.world.getSurfaceY(sx, sz);
+          const bx = Math.floor(sx);
+          const by = Math.floor(sy);
+          const bz = Math.floor(sz);
+          const darkEnough = this.world.getBlockLight(bx, by, bz) <= CAVE_SPAWN_MAX_BLOCK_LIGHT + 1;
+          // Never spawn underwater; daytime spawns only in shade; torchlit spots stay safe
+          if (
+            sy > WATER_LEVEL &&
+            !this.world.isWater(sx, sy, sz) &&
+            darkEnough &&
+            (isNight || !this.world.isSkyExposed(sx, sy, sz))
+          ) {
+            if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
+              this.spawnSkeleton(new THREE.Vector3(sx, sy, sz));
+            } else {
+              this.spawnZombie(new THREE.Vector3(sx, sy, sz));
+            }
+            this.directorStats.sectorHeat[bestSector] += 1.0;
+            this.directorStats.totalSpawns++;
+          }
         }
       }
 

@@ -2347,17 +2347,119 @@ export function computeBowShotParams(charge: number): {
 }
 
 // ============================================================================
-// MODERATED NIGHT HOSTILE SPAWN CAP (ZOMBIES + SKELETONS)
+// CONTAINER DROP EXTRACTION (CHESTS & FURNACES ON DESTRUCTION)
 // ============================================================================
+
+/**
+ * Extracts all non-empty item stacks from a container (chest or furnace) when
+ * destroyed, preserving itemId, count, durability, and treasureTarget so no
+ * stored contents ever vanish when the block is broken.
+ */
+export function extractContainerDropStacks(slots: SlotArray | null | undefined): InventorySlot[] {
+  if (!slots || slots.length === 0) return [];
+  const drops: InventorySlot[] = [];
+  for (const slot of slots) {
+    if (!slot || slot.count <= 0) continue;
+    drops.push({
+      itemId: slot.itemId,
+      count: slot.count,
+      ...(slot.durability !== undefined ? { durability: slot.durability } : {}),
+      ...(slot.treasureTarget ? { treasureTarget: { ...slot.treasureTarget } } : {}),
+    });
+  }
+  return drops;
+}
+
+// ============================================================================
+// MODERATED NIGHT & DARK CAVE HOSTILE SPAWN CAP + CAVE SPAWN VALIDATOR
+// ============================================================================
+
+export const CAVE_SPAWN_MAX_BLOCK_LIGHT = 4;
+
+export interface CaveSpawnWorldSampler {
+  getBlock(wx: number, wy: number, wz: number): number;
+  isWater(wx: number, wy: number, wz: number): boolean;
+  isSkyExposed(wx: number, wy: number, wz: number): boolean;
+  getBlockLight(wx: number, wy: number, wz: number): number;
+}
+
+export function isValidDarkCaveSpawn(
+  world: CaveSpawnWorldSampler,
+  bx: number,
+  by: number,
+  bz: number,
+  surfaceY: number,
+  maxBlockLight = CAVE_SPAWN_MAX_BLOCK_LIGHT
+): boolean {
+  if (by < 2 || by > surfaceY - 3) return false;
+  // Must be truly sheltered underground (not open to sky)
+  if (world.isSkyExposed(bx, by, bz) || world.isSkyExposed(bx, by + 1, bz)) return false;
+  // Must be dark (torches / lanterns suppress spawns)
+  if (world.getBlockLight(bx, by, bz) > maxBlockLight) return false;
+  // Must stand on solid, walkable, non-hazardous ground
+  const floorId = world.getBlock(bx, by - 1, bz);
+  const floorDef = BLOCKS[floorId];
+  if (
+    !floorDef?.solid ||
+    floorId === BLOCK_IDS.CACTUS ||
+    floorId === BLOCK_IDS.LEAVES ||
+    floorId === BLOCK_IDS.SNOW_LAYER ||
+    floorId === BLOCK_IDS.STALACTITE ||
+    world.isWater(bx, by - 1, bz)
+  ) {
+    return false;
+  }
+  // Needs 2 blocks of non-solid, non-water headroom for Zombie/Skeleton
+  const feetId = world.getBlock(bx, by, bz);
+  const headId = world.getBlock(bx, by + 1, bz);
+  if (BLOCKS[feetId]?.solid || BLOCKS[headId]?.solid) return false;
+  if (world.isWater(bx, by, bz) || world.isWater(bx, by + 1, bz)) return false;
+  return true;
+}
+
+/**
+ * Scans an underground column (bx, bz) near preferredY (expanding outward up to
+ * searchHalfSpan) for a dark, dry, walkable cave floor where a Zombie or
+ * Skeleton can safely spawn.
+ */
+export function findDarkCaveSpawnY(
+  world: CaveSpawnWorldSampler,
+  bx: number,
+  bz: number,
+  surfaceY: number,
+  preferredY: number,
+  searchHalfSpan = 28,
+  maxBlockLight = CAVE_SPAWN_MAX_BLOCK_LIGHT
+): number | null {
+  const maxY = Math.floor(surfaceY) - 3;
+  if (maxY < 2) return null;
+  const centerY = Math.max(2, Math.min(maxY, Math.floor(preferredY)));
+
+  for (let offset = 0; offset <= searchHalfSpan; offset++) {
+    const candidates = offset === 0 ? [centerY] : [centerY - offset, centerY + offset];
+    for (const cy of candidates) {
+      if (cy < 2 || cy > maxY) continue;
+      if (isValidDarkCaveSpawn(world, bx, cy, bz, surfaceY, maxBlockLight)) {
+        return cy;
+      }
+    }
+  }
+  return null;
+}
 
 export function computeHostileNightCap(
   aggressionLevel: number,
   isNight: boolean,
-  gpuScaleFactor: number
+  gpuScaleFactor: number,
+  playerUnderground = false
 ): number {
   const agg = Math.max(0, Math.min(1, aggressionLevel));
   const scale = Math.max(0.4, Math.min(1, gpuScaleFactor));
   if (!isNight) {
+    if (playerUnderground) {
+      // Active hostile budget inside dark underground caves even during daytime (2..6)
+      return Math.max(2, Math.min(AI_CONFIG.maxHostiles, Math.round((2 + agg * 4) * scale)));
+    }
     return Math.max(1, Math.round(1 * scale));
   }
   // Moderated simultaneous cap: 3..7 hostiles at full GPU scale (down from 9..14)

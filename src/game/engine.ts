@@ -65,6 +65,7 @@ import {
   damageToolInSlot,
   doesPlayerAabbOverlapBlock,
   evaluateShieldBlock,
+  extractContainerDropStacks,
   extractDropFromSlot,
   findTouchingCactus,
   generateBuriedTreasureChestLoot,
@@ -614,7 +615,7 @@ export class TerraLithEngine {
       const geo = new THREE.PlaneGeometry(780, 780);
       geo.rotateX(-Math.PI / 2);
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.y = 110 + i * 7;
+      mesh.position.y = 164 + i * 8;
       mesh.frustumCulled = false;
       this.cloudMeshes.push(mesh);
       this.cloudMaterials.push(mat);
@@ -4801,9 +4802,24 @@ export class TerraLithEngine {
         this.activeFurnaceKey = null;
       }
     }
-    const brokenChest = isChestBlock(hit.blockId) ? this.chests.get(posKey) : undefined;
+    let brokenChest: SlotArray | undefined;
     if (isChestBlock(hit.blockId)) {
+      this.syncGeneratedChests();
+      brokenChest = this.chests.get(posKey);
+      // If a naturally generated treasure/mine/ruin chest is broken before ever being opened,
+      // resolve its deterministic loot table so its contents spill onto the ground rather than vanishing.
+      if (!brokenChest && hit.blockId === BLOCK_IDS.TREASURE_CHEST) {
+        const genInfo = this.world.generatedChests.get(posKey);
+        if (genInfo?.kind === 'ruin' && genInfo.ruinX !== undefined && genInfo.ruinZ !== undefined) {
+          brokenChest = generateSunkenRuinChestLoot(genInfo.ruinX, genInfo.ruinZ, this.seed);
+        } else if (genInfo?.kind === 'mine') {
+          brokenChest = generateMineChestLoot(hit.wx, hit.wz, this.seed);
+        } else if (genInfo?.kind === 'buried') {
+          brokenChest = generateBuriedTreasureChestLoot(hit.wx, hit.wz, this.seed);
+        }
+      }
       this.chests.delete(posKey);
+      this.world.generatedChests.delete(posKey);
       if (this.activeChestKey === posKey || this.activeChestPartnerKey === posKey) {
         this.activeChestKey = null;
         this.activeChestPartnerKey = null;
@@ -4840,6 +4856,43 @@ export class TerraLithEngine {
     const tileAvg = this.atlas.tileAvgColors[bDef.tileSide] ?? _colTileDefault;
     this.particles.spawnBurst(pos.x, pos.y, pos.z, tileAvg, 12, 2.8, 0.13);
 
+    // Always spill stored container contents (chest / furnace) onto the ground on destruction
+    // in both Survival and Creative modes so items never silently vanish.
+    const containerDrops = [
+      ...extractContainerDropStacks(
+        brokenFurnace ? [brokenFurnace.input, brokenFurnace.fuel, brokenFurnace.output] : null
+      ),
+      ...extractContainerDropStacks(brokenChest),
+    ];
+    for (let di = 0; di < containerDrops.length; di++) {
+      const extra = containerDrops[di];
+      const extraMesh = createItemModel(extra.itemId, this.atlas);
+      extraMesh.scale.setScalar(0.55);
+      if (extra.treasureTarget) {
+        this.droppedTreasureTargets.set(extraMesh, extra.treasureTarget);
+      }
+      const ang = (di / Math.max(1, containerDrops.length)) * Math.PI * 2 + Math.random() * 0.65;
+      const spread = 0.14 + Math.random() * 0.14;
+      const dropPos = new THREE.Vector3(
+        pos.x + Math.cos(ang) * spread,
+        pos.y + 0.08,
+        pos.z + Math.sin(ang) * spread
+      );
+      const dropVel = new THREE.Vector3(
+        Math.cos(ang) * (1.2 + Math.random() * 1.4),
+        2.6 + Math.random() * 1.5,
+        Math.sin(ang) * (1.2 + Math.random() * 1.4)
+      );
+      this.aiManager.spawnDroppedItem(
+        extra.itemId,
+        extra.count,
+        dropPos,
+        extraMesh,
+        ITEMS[extra.itemId]?.rareGlow,
+        { vel: dropVel, pickupDelay: 0.55, durability: extra.durability }
+      );
+    }
+
     if (this.gameMode === 'survival') {
       const dropItem = getBlockDrop(hit.blockId, heldId);
       if (dropItem) {
@@ -4847,27 +4900,6 @@ export class TerraLithEngine {
         const dropMesh = createItemModel(dropItem, this.atlas);
         dropMesh.scale.setScalar(0.55);
         this.aiManager.spawnDroppedItem(dropItem, dropCount, pos, dropMesh, ITEMS[dropItem]?.rareGlow);
-      }
-      if (brokenFurnace) {
-        for (const extra of [brokenFurnace.input, brokenFurnace.fuel, brokenFurnace.output]) {
-          if (extra && extra.count > 0) {
-            const extraMesh = createItemModel(extra.itemId, this.atlas);
-            extraMesh.scale.setScalar(0.55);
-            this.aiManager.spawnDroppedItem(extra.itemId, extra.count, pos, extraMesh, ITEMS[extra.itemId]?.rareGlow);
-          }
-        }
-      }
-      if (brokenChest) {
-        for (const extra of brokenChest) {
-          if (extra && extra.count > 0) {
-            const extraMesh = createItemModel(extra.itemId, this.atlas);
-            extraMesh.scale.setScalar(0.55);
-            if (extra.treasureTarget) {
-              this.droppedTreasureTargets.set(extraMesh, extra.treasureTarget);
-            }
-            this.aiManager.spawnDroppedItem(extra.itemId, extra.count, pos, extraMesh, ITEMS[extra.itemId]?.rareGlow);
-          }
-        }
       }
       if (heldId && bDef.solid) {
         const heldDef = ITEMS[heldId];
