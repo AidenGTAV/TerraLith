@@ -183,6 +183,12 @@ export const HUD: React.FC<HUDProps> = ({
           <span>
             {telemetry.weatherLabel} ({ui.weatherStagePrefix} {telemetry.weatherIntensity}/10)
           </span>
+          {telemetry.mode === 'creative' && (
+            <>
+              <span className="text-slate-400">·</span>
+              <span className="text-amber-200 font-semibold">{ui.modeCreativeShort}</span>
+            </>
+          )}
           {telemetry.muted && (
             <>
               <span className="text-slate-400">·</span>

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import type { GameMode, Language } from '../game/constants';
+import { getDefaultRoleForMode, type GameMode, type Language, type PlayerRole } from '../game/constants';
 import { getUI } from '../game/i18n';
 import {
   formatSaveTimestamp,
@@ -15,8 +15,8 @@ interface WorldManagerModalProps {
   language: Language;
   initialView?: WorldManagerInitialView;
   onPlayWorld: (world: WorldRecord) => void;
-  onCreateWorld: (params: { name: string; seedInput: string; mode: GameMode }) => void;
-  onEditWorld: (worldId: string, patch: { name: string; mode: GameMode }) => void;
+  onCreateWorld: (params: { name: string; seedInput: string; mode: GameMode; role: PlayerRole }) => void;
+  onEditWorld: (worldId: string, patch: { name: string; mode: GameMode; role: PlayerRole }) => void;
   onDeleteWorld: (worldId: string) => void;
   onExportWorldJson?: (world: WorldRecord) => void;
   onImportWorldJson?: (file: File) => Promise<{ ok: boolean; error?: string }>;
@@ -49,12 +49,15 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
   const [createName, setCreateName] = useState('');
   const [createSeed, setCreateSeed] = useState(() => generateRandomSeedString());
   const [createMode, setCreateMode] = useState<GameMode>('survival');
+  const [createRole, setCreateRole] = useState<PlayerRole>('player');
+  const [createRoleTouched, setCreateRoleTouched] = useState(false);
   const [createAttempted, setCreateAttempted] = useState(false);
 
   // Edit form state
   const [editingWorld, setEditingWorld] = useState<WorldRecord | null>(null);
   const [editName, setEditName] = useState('');
   const [editMode, setEditMode] = useState<GameMode>('survival');
+  const [editRole, setEditRole] = useState<PlayerRole>('player');
 
   const parsedCreateSeed = useMemo(() => {
     if (!createSeed.trim()) return null;
@@ -68,6 +71,8 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
     setCreateName('');
     setCreateSeed(prefillSeed ?? generateRandomSeedString());
     setCreateMode('survival');
+    setCreateRole('player');
+    setCreateRoleTouched(false);
     setCreateAttempted(false);
     setConfirmDeleteId(null);
     setView('create');
@@ -77,8 +82,16 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
     setEditingWorld(world);
     setEditName(world.name);
     setEditMode(world.mode);
+    setEditRole(world.role ?? getDefaultRoleForMode(world.mode));
     setConfirmDeleteId(null);
     setView('edit');
+  };
+
+  const handleSelectCreateMode = (mode: GameMode) => {
+    setCreateMode(mode);
+    if (!createRoleTouched) {
+      setCreateRole(getDefaultRoleForMode(mode));
+    }
   };
 
   const handleCreateSubmit = (e: React.FormEvent) => {
@@ -89,6 +102,7 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
       name: createName.trim(),
       seedInput: createSeed.trim(),
       mode: createMode,
+      role: createRole,
     });
   };
 
@@ -98,6 +112,7 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
     onEditWorld(editingWorld.id, {
       name: editName.trim(),
       mode: editMode,
+      role: editRole,
     });
     setEditingWorld(null);
     setView('list');
@@ -316,13 +331,18 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
                             {isCreative ? ui.modeCreativeShort : ui.modeSurvivalShort}
                           </span>
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-300/90 font-mono-tabular">
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-300/90 font-mono-tabular">
                           <span>
                             {ui.worldSeedLabel}: <span className="text-amber-200/95">{world.seedInput}</span>
                             {showNumericHint && (
                               <span className="text-slate-400"> ({world.seed})</span>
                             )}
                           </span>
+                          <span aria-hidden="true" className="text-slate-500">·</span>
+                          <span className={world.role === 'admin' ? 'text-amber-300 font-semibold' : 'text-slate-300'}>
+                            {world.role === 'admin' ? ui.roleAdminShort : ui.rolePlayerShort}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-500">·</span>
                           <span className="text-slate-400">
                             {ui.savedOn} {formatSaveTimestamp(world.updatedAt, language)}
                           </span>
@@ -454,7 +474,7 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setCreateMode('survival')}
+                  onClick={() => handleSelectCreateMode('survival')}
                   className={`text-left rounded-xl p-3.5 border transition-all cursor-pointer ${
                     createMode === 'survival'
                       ? 'bg-emerald-950/60 border-emerald-400/75 shadow-[0_0_0_1px_rgba(52,211,153,0.35)]'
@@ -476,7 +496,7 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setCreateMode('creative')}
+                  onClick={() => handleSelectCreateMode('creative')}
                   className={`text-left rounded-xl p-3.5 border transition-all cursor-pointer ${
                     createMode === 'creative'
                       ? 'bg-amber-950/55 border-amber-400/75 shadow-[0_0_0_1px_rgba(251,191,36,0.35)]'
@@ -494,6 +514,51 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">{ui.modeCreativeDesc}</p>
+                </button>
+              </div>
+            </div>
+
+            {/* Permission / Role Selector */}
+            <div>
+              <div className="text-xs font-semibold text-amber-100 mb-1.5">{ui.roleLabel}</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateRole('player');
+                    setCreateRoleTouched(true);
+                  }}
+                  aria-pressed={createRole === 'player'}
+                  className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
+                    createRole === 'player'
+                      ? 'bg-slate-800/80 border-slate-300/65'
+                      : 'bg-slate-900/60 border-white/12 hover:border-white/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-0.5">
+                    <span className="font-semibold text-xs text-slate-100">{ui.rolePlayer}</span>
+                    {createRole === 'player' && <span className="text-[11px] text-slate-200">✓</span>}
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-snug">{ui.rolePlayerDesc}</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateRole('admin');
+                    setCreateRoleTouched(true);
+                  }}
+                  aria-pressed={createRole === 'admin'}
+                  className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
+                    createRole === 'admin'
+                      ? 'bg-amber-950/55 border-amber-400/75'
+                      : 'bg-slate-900/60 border-white/12 hover:border-white/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-0.5">
+                    <span className="font-semibold text-xs text-amber-200">{ui.roleAdmin}</span>
+                    {createRole === 'admin' && <span className="text-[11px] text-amber-300">✓</span>}
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-snug">{ui.roleAdminDesc}</p>
                 </button>
               </div>
             </div>
@@ -573,6 +638,39 @@ export const WorldManagerModal: React.FC<WorldManagerModalProps> = ({
                     {ui.modeCreative}
                   </div>
                   <p className="text-[11px] text-slate-300 mt-0.5">{ui.modeCreativeDesc}</p>
+                </button>
+              </div>
+            </div>
+
+            {/* Editable Permission Role */}
+            <div>
+              <div className="text-xs font-semibold text-amber-100 mb-1.5">{ui.roleLabel}</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setEditRole('player')}
+                  aria-pressed={editRole === 'player'}
+                  className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
+                    editRole === 'player'
+                      ? 'bg-slate-800/80 border-slate-300/65'
+                      : 'bg-slate-900/60 border-white/12 hover:border-white/25'
+                  }`}
+                >
+                  <div className="font-semibold text-xs text-slate-100">{ui.rolePlayer}</div>
+                  <p className="text-[11px] text-slate-300 mt-0.5">{ui.rolePlayerDesc}</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditRole('admin')}
+                  aria-pressed={editRole === 'admin'}
+                  className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
+                    editRole === 'admin'
+                      ? 'bg-amber-950/55 border-amber-400/75'
+                      : 'bg-slate-900/60 border-white/12 hover:border-white/25'
+                  }`}
+                >
+                  <div className="font-semibold text-xs text-amber-200">{ui.roleAdmin}</div>
+                  <p className="text-[11px] text-slate-300 mt-0.5">{ui.roleAdminDesc}</p>
                 </button>
               </div>
             </div>

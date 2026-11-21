@@ -827,7 +827,11 @@ export class VoxelWorld {
     if (blockId !== BLOCK_IDS.AIR && by + 1 < CHUNK_HEIGHT) {
       const aboveImmediate = this.getBlock(bx, by + 1, bz);
       if (aboveImmediate === BLOCK_IDS.CACTUS && !isCactusSupportedOn(blockId)) {
-        this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
+        for (let yy = by + 1; yy < Math.min(CHUNK_HEIGHT, by + 24); yy++) {
+          if (this.getBlock(bx, yy, bz) !== BLOCK_IDS.CACTUS) break;
+          this.poppedBlocks.push({ wx: bx, wy: yy, wz: bz, blockId: BLOCK_IDS.CACTUS });
+          this.setBlock(bx, yy, bz, BLOCK_IDS.AIR, recordDiff, false);
+        }
       } else if (aboveImmediate === BLOCK_IDS.SNOW_LAYER && !isSnowLayerSupportedOn(blockId, 0)) {
         this.setBlock(bx, by + 1, bz, BLOCK_IDS.AIR, recordDiff, false);
       } else if (isLandPlant(aboveImmediate) && !isLandPlantSupportedOn(blockId)) {
@@ -851,6 +855,7 @@ export class VoxelWorld {
         } else if (above === BLOCK_IDS.CACTUS) {
           const belowAbove = this.getBlock(bx, yy - 1, bz);
           if (!isCactusSupportedOn(belowAbove)) {
+            this.poppedBlocks.push({ wx: bx, wy: yy, wz: bz, blockId: BLOCK_IDS.CACTUS });
             this.setBlock(bx, yy, bz, BLOCK_IDS.AIR, recordDiff, false);
           } else {
             break;

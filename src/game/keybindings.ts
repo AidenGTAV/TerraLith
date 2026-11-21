@@ -19,6 +19,7 @@ export const KEY_ACTION_ORDER: KeyAction[] = [
   'sneak',
   'inventory',
   'dropItem',
+  'openChat',
   'togglePerspective',
   'toggleMute',
   'toggleHud',

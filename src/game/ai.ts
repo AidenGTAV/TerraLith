@@ -4425,6 +4425,25 @@ export class AIManager {
     });
   }
 
+  public clearAgents(filter: 'all' | 'hostile' | 'passive' = 'all'): number {
+    let removed = 0;
+    const kept: AIAgent[] = [];
+    for (const a of this.agents) {
+      const hostile = isHostileKind(a.kind);
+      const shouldRemove =
+        filter === 'all' || (filter === 'hostile' && hostile) || (filter === 'passive' && !hostile);
+      if (shouldRemove) {
+        a.dead = true;
+        this.removeAgentScene(a);
+        removed++;
+      } else {
+        kept.push(a);
+      }
+    }
+    this.agents = kept;
+    return removed;
+  }
+
   public getDebugSnapshot(playerPos: THREE.Vector3): AIDebugSnapshot {
     let animals = 0;
     let zombies = 0;

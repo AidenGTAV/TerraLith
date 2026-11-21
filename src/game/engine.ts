@@ -27,13 +27,16 @@ import {
   isDoorOrGateBlock,
   isSlabBlock,
   isStairBlock,
+  getDefaultRoleForMode,
   type BlockId,
   type GameMode,
   type GameSettings,
   type KeyAction,
+  type PlayerRole,
   type QualityPresetName,
   type WeatherId,
 } from './constants';
+import { type MobKillFilter, type SummonableMobId } from './commands';
 import { formatBoatHint, isActionHeldInSet, matchesAction, normalizeKeyBindings } from './keybindings';
 import { getBiomeBlend, getBiomeName, getOceanBlend, getTerrainHeight, sampleCaveAt, clamp } from './noise';
 import {
@@ -261,6 +264,7 @@ export interface EngineTelemetry {
   slots: SlotArray;
   armor: ArmorSlots;
   mode: GameMode;
+  role: PlayerRole;
   cameraMode: 0 | 1 | 2;
   isSoftwareGl: boolean;
   aiDebug: AIDebugSnapshot;
@@ -432,6 +436,9 @@ export class TerraLithEngine {
   // Player State
   public playState: PlayState = 'title';
   private gameMode: GameMode = 'survival';
+  private playerRole: PlayerRole = 'player';
+  private customSpawn: { x: number; y: number; z: number } | null = null;
+  private inputSuspended = false;
   private playerPos = new THREE.Vector3(0.5, 36, 0.5);
   private playerVel = new THREE.Vector3(0, 0, 0);
   private yaw = 0;
@@ -957,6 +964,7 @@ export class TerraLithEngine {
       worldId?: string;
       worldName?: string;
       seedInput?: string;
+      role?: PlayerRole;
       spawnNearLake?: boolean;
       spawnNearOcean?: boolean;
       spawnNearDesert?: boolean;
@@ -964,6 +972,9 @@ export class TerraLithEngine {
   ): void {
     this.audio.unlock();
     this.gameMode = mode;
+    this.playerRole = opts?.role ?? getDefaultRoleForMode(mode);
+    this.customSpawn = null;
+    this.inputSuspended = false;
     this.playerProfile = createDefaultProfile();
     this.directorStats = createDefaultDirectorStats();
     const newSeed =
@@ -1170,6 +1181,9 @@ export class TerraLithEngine {
   public loadSavedGame(save: SaveGameData): void {
     this.audio.unlock();
     this.gameMode = save.mode;
+    this.playerRole = save.role ?? getDefaultRoleForMode(save.mode);
+    this.customSpawn = save.customSpawn ? { ...save.customSpawn } : null;
+    this.inputSuspended = false;
     this.currentWorldId = save.worldId;
     this.currentWorldName = save.worldName;
     this.currentSeedInput = save.seedInput ?? String(save.seed);
@@ -1322,6 +1336,8 @@ export class TerraLithEngine {
       savedAt: new Date().toISOString(),
       seed: this.seed,
       mode: this.gameMode,
+      role: this.playerRole,
+      ...(this.customSpawn ? { customSpawn: { ...this.customSpawn } } : {}),
       player: {
         x: this.playerPos.x,
         y: this.playerPos.y,
@@ -1458,10 +1474,16 @@ export class TerraLithEngine {
   }
 
   public respawnPlayer(): void {
-    const sy = this.world.getSurfaceY(0.5, 0.5);
-    this.playerPos.set(0.5, sy + 0.2, 0.5);
+    if (this.customSpawn) {
+      this.world.ensureAreaSync(this.customSpawn.x, this.customSpawn.z, this.isSoftwareGl ? 1 : 2);
+      this.playerPos.set(this.customSpawn.x, this.customSpawn.y, this.customSpawn.z);
+      this.fallPeakY = this.customSpawn.y;
+    } else {
+      const sy = this.world.getSurfaceY(0.5, 0.5);
+      this.playerPos.set(0.5, sy + 0.2, 0.5);
+      this.fallPeakY = sy;
+    }
     this.playerVel.set(0, 0, 0);
-    this.fallPeakY = sy;
     this.health = 20;
     this.hunger = 20;
     this.hungerSaturation = 2.0;
@@ -1478,6 +1500,213 @@ export class TerraLithEngine {
     this.resetBowState();
     this.playState = 'playing';
     this.pushTelemetryNow();
+  }
+
+  public setInputSuspended(suspended: boolean): void {
+    this.inputSuspended = suspended;
+    if (suspended) {
+      this.keys.clear();
+      this.sprinting = false;
+      this.doubleTapSprinting = false;
+      this.mouseLeftDown = false;
+      this.mouseRightDown = false;
+      this.activeMineProgress = 0;
+      this.activeMineKey = '';
+      this.crackMesh.visible = false;
+      this.resetEatingState();
+      this.resetBowState();
+      this.exitPointerLock();
+    }
+  }
+
+  public getPlayerRole(): PlayerRole {
+    return this.playerRole;
+  }
+
+  public setPlayerRole(role: PlayerRole): void {
+    this.playerRole = role;
+    this.pushTelemetryNow();
+  }
+
+  public setGameMode(mode: GameMode): void {
+    this.gameMode = mode;
+    if (mode !== 'creative') {
+      this.flying = false;
+    } else {
+      this.health = 20;
+      this.hunger = 20;
+      this.air = MAX_AIR;
+      this.drownTimer = 0;
+    }
+    this.pushTelemetryNow();
+  }
+
+  public getCommandContextMeta(): {
+    role: PlayerRole;
+    mode: GameMode;
+    seed: number;
+    seedInput: string;
+    playerPos: [number, number, number];
+    timeOfDay: number;
+    customSpawn: { x: number; y: number; z: number } | null;
+  } {
+    return {
+      role: this.playerRole,
+      mode: this.gameMode,
+      seed: this.seed,
+      seedInput: this.currentSeedInput ?? String(this.seed),
+      playerPos: [this.playerPos.x, this.playerPos.y, this.playerPos.z],
+      timeOfDay: this.timeOfDay,
+      customSpawn: this.customSpawn ? { ...this.customSpawn } : null,
+    };
+  }
+
+  public giveItem(itemId: string, count: number): { added: number; overflow: number } {
+    const def = ITEMS[itemId];
+    if (!def || count <= 0) return { added: 0, overflow: count };
+    const beforeRemaining = count;
+    const result = addItemToInventory(this.slots, itemId, count);
+    this.slots = result.slots;
+    // If giving a treasure map, attach a valid buried treasure target so the map works immediately
+    if (itemId === 'treasure_map' && result.remaining < beforeRemaining) {
+      const site = getBuriedTreasureSiteForRuin(-76, -6, this.seed);
+      for (const s of this.slots) {
+        if (s && s.itemId === 'treasure_map' && !s.treasureTarget) {
+          s.treasureTarget = { x: site.x, z: site.z };
+        }
+      }
+    }
+    const added = beforeRemaining - result.remaining;
+    if (added > 0) {
+      this.audio.playUIClick(1);
+      this.syncHeldItemModel();
+      this.emitInventorySignal();
+      this.pushTelemetryNow();
+    }
+    return { added, overflow: result.remaining };
+  }
+
+  public clearInventory(itemId?: string): number {
+    let removed = 0;
+    const nextSlots: SlotArray = this.slots.map((slot) => {
+      if (!slot) return null;
+      if (!itemId || slot.itemId === itemId) {
+        removed += slot.count;
+        return null;
+      }
+      return slot;
+    });
+    this.slots = nextSlots;
+    this.syncHeldItemModel();
+    this.emitInventorySignal();
+    this.pushTelemetryNow();
+    return removed;
+  }
+
+  public teleportPlayer(x: number, y: number, z: number): { x: number; y: number; z: number } {
+    const clampedY = clamp(y, 1.5, CHUNK_HEIGHT - 2);
+    this.world.ensureAreaSync(x, z, this.isSoftwareGl ? 1 : 2);
+    if (this.ridingBoatId !== null) {
+      this.ridingBoatId = null;
+    }
+    this.playerPos.set(x, clampedY, z);
+    this.playerVel.set(0, 0, 0);
+    this.fallPeakY = clampedY;
+    this.pushTelemetryNow();
+    return { x, y: clampedY, z };
+  }
+
+  public setCustomSpawn(x: number, y: number, z: number): { x: number; y: number; z: number } {
+    const clampedY = clamp(y, 1.5, CHUNK_HEIGHT - 2);
+    this.customSpawn = { x, y: clampedY, z };
+    return { ...this.customSpawn };
+  }
+
+  public teleportToSpawn(): { x: number; y: number; z: number } {
+    if (this.customSpawn) {
+      return this.teleportPlayer(this.customSpawn.x, this.customSpawn.y, this.customSpawn.z);
+    }
+    this.world.ensureAreaSync(0.5, 0.5, this.isSoftwareGl ? 1 : 2);
+    const sy = this.world.getSurfaceY(0.5, 0.5);
+    return this.teleportPlayer(0.5, sy + 0.2, 0.5);
+  }
+
+  public healPlayer(): void {
+    this.health = 20;
+    this.air = MAX_AIR;
+    this.drownTimer = 0;
+    this.damagePulse = 0;
+    this.pushTelemetryNow();
+  }
+
+  public feedPlayer(): void {
+    this.hunger = 20;
+    this.hungerSaturation = 4.0;
+    this.pushTelemetryNow();
+  }
+
+  public killPlayer(): void {
+    this.health = 0;
+    this.playState = 'gameover';
+    this.keys.clear();
+    this.mouseLeftDown = false;
+    this.mouseRightDown = false;
+    this.exitPointerLock();
+    this.onStateSignal({ type: 'death', cause: 'generic' });
+    this.pushTelemetryNow();
+  }
+
+  public summonMobs(species: SummonableMobId, count: number): number {
+    const n = clamp(Math.floor(count), 1, 10);
+    const fwdX = -Math.sin(this.yaw);
+    const fwdZ = -Math.cos(this.yaw);
+    const rightX = Math.cos(this.yaw);
+    const rightZ = -Math.sin(this.yaw);
+    let spawned = 0;
+
+    for (let i = 0; i < n; i++) {
+      const spread = n === 1 ? 0 : (i - (n - 1) / 2) * 1.4;
+      const dist = 3.5 + (i % 3) * 1.1;
+      const sx = this.playerPos.x + fwdX * dist + rightX * spread;
+      const sz = this.playerPos.z + fwdZ * dist + rightZ * spread;
+      const surfY = this.world.getSurfaceY(sx, sz);
+
+      if (species === 'pig' || species === 'cow' || species === 'sheep' || species === 'chicken') {
+        this.aiManager.spawnAnimal(species, new THREE.Vector3(sx, surfY + 0.1, sz), false);
+        spawned++;
+      } else if (species === 'zombie') {
+        this.aiManager.spawnZombie(new THREE.Vector3(sx, surfY + 0.1, sz));
+        spawned++;
+      } else if (species === 'skeleton') {
+        this.aiManager.spawnSkeleton(new THREE.Vector3(sx, surfY + 0.1, sz));
+        spawned++;
+      } else if (species === 'fish' || species === 'cod' || species === 'salmon' || species === 'clownfish' || species === 'pufferfish') {
+        const fishType = species === 'fish' ? 'cod' : species;
+        const fy = this.world.isWater(sx, WATER_LEVEL, sz) ? WATER_LEVEL - 0.6 : Math.max(surfY + 0.3, this.playerPos.y + 0.4);
+        this.aiManager.spawnFish(fishType, new THREE.Vector3(sx, fy, sz));
+        spawned++;
+      } else if (species === 'dolphin') {
+        const dy = this.world.isWater(sx, WATER_LEVEL, sz) ? WATER_LEVEL - 0.5 : Math.max(surfY + 0.5, this.playerPos.y + 0.5);
+        this.aiManager.spawnDolphin(new THREE.Vector3(sx, dy, sz));
+        spawned++;
+      } else if (species === 'turtle') {
+        const pos = new THREE.Vector3(sx, surfY + 0.1, sz);
+        this.aiManager.spawnTurtle(pos, false, pos, false);
+        spawned++;
+      } else if (species === 'seagull' || species === 'songbird') {
+        const by = Math.max(surfY + 4.5, this.playerPos.y + 3.5);
+        this.aiManager.spawnBird(species, new THREE.Vector3(sx, by, sz));
+        spawned++;
+      }
+    }
+    this.pushTelemetryNow();
+    return spawned;
+  }
+
+  public killMobs(filter: MobKillFilter): number {
+    const removed = this.aiManager.clearAgents(filter);
+    this.pushTelemetryNow();
+    return removed;
   }
 
   public toggleCameraPerspective(): 0 | 1 | 2 {
@@ -1500,14 +1729,18 @@ export class TerraLithEngine {
     this.pushTelemetryNow();
   }
 
-  public setWeatherForTest(weatherId: WeatherId, intensity?: number): void {
+  public setWeather(weatherId: WeatherId, intensity?: number): void {
     this.weather.setState(
       weatherId,
-      weatherId === 'rain' || weatherId === 'thunderstorm' ? 0.85 : undefined,
-      weatherId === 'snow' ? 0.85 : undefined,
+      weatherId === 'rain' || weatherId === 'thunderstorm' ? 0.85 : 0,
+      weatherId === 'snow' ? 0.85 : 0,
       intensity
     );
     this.pushTelemetryNow();
+  }
+
+  public setWeatherForTest(weatherId: WeatherId, intensity?: number): void {
+    this.setWeather(weatherId, intensity);
   }
 
   public seedSnowLayers(layers: number): number {
@@ -1923,7 +2156,9 @@ export class TerraLithEngine {
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
-    if (this.playState !== 'playing') return;
+    if (this.playState !== 'playing' || this.inputSuspended) return;
+    const activeTag = document.activeElement?.tagName;
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
     const code = e.code;
 
     // Prevent browser shortcuts (e.g. Ctrl+S, Ctrl+D, Ctrl+A, Space scroll) when playing
@@ -1987,7 +2222,7 @@ export class TerraLithEngine {
   };
 
   private onMouseDown = (e: MouseEvent): void => {
-    if (this.playState !== 'playing') return;
+    if (this.playState !== 'playing' || this.inputSuspended) return;
     if (e.target !== this.renderer.domElement) return;
     this.audio.unlock();
     if (!this.pointerLocked) {
@@ -5236,6 +5471,7 @@ export class TerraLithEngine {
       slots: this.slots,
       armor: cloneArmorSlots(this.armor),
       mode: this.gameMode,
+      role: this.playerRole,
       cameraMode: this.cameraMode,
       isSoftwareGl: this.isSoftwareGl,
       aiDebug: this.aiManager.getDebugSnapshot(this.playerPos),

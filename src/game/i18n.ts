@@ -251,6 +251,23 @@ export interface UIStrings {
   keybindingsReservedEsc: string;
   openKeybindingsBtn: string;
   keyActionLabels: Record<KeyAction, string>;
+
+  // Chat & Permissions
+  roleLabel: string;
+  rolePlayer: string;
+  rolePlayerDesc: string;
+  roleAdmin: string;
+  roleAdminDesc: string;
+  roleAdminShort: string;
+  rolePlayerShort: string;
+  pauseRoleLabel: string;
+  chatPlaceholder: string;
+  chatSendBtn: string;
+  chatHint: string;
+  chatAdminTag: string;
+  chatPlayerTag: string;
+  chatAutocompleteHint: string;
+  ctrlChat: string;
 }
 
 const DE_STRINGS: UIStrings = {
@@ -505,6 +522,7 @@ const DE_STRINGS: UIStrings = {
     sneak: 'Schleichen (Kantenschutz) / Abtauchen',
     inventory: 'Inventar & Crafting',
     dropItem: 'Gegenstand fallen lassen',
+    openChat: 'Chat & Befehle öffnen',
     togglePerspective: 'Kamera-Perspektive wechseln',
     toggleMute: 'Audio stummschalten',
     toggleHud: 'HUD ein-/ausblenden',
@@ -513,6 +531,23 @@ const DE_STRINGS: UIStrings = {
     cycleQuality: 'Grafik-Voreinstellung wechseln',
     toggleAiDebug: 'KI-Inspektor & Blackboard',
   },
+
+  // Chat & Permissions
+  roleLabel: 'Berechtigungen',
+  rolePlayer: 'Spieler',
+  rolePlayerDesc: 'Standard-Spieler ohne Admin-Befehle (/help und /seed verfügbar).',
+  roleAdmin: 'Admin',
+  roleAdminDesc: 'Alle Befehle freigeschaltet (/give, /gamemode, /time, /weather, /tp …).',
+  roleAdminShort: 'Admin',
+  rolePlayerShort: 'Spieler',
+  pauseRoleLabel: 'Welt-Berechtigung',
+  chatPlaceholder: 'Nachricht oder /befehl eingeben… (Tab = Vorschlag)',
+  chatSendBtn: 'Senden',
+  chatHint: 'Enter Senden · Tab Vorschlag · ↑↓ Verlauf · Esc Schließen',
+  chatAdminTag: 'Admin',
+  chatPlayerTag: 'Spieler',
+  chatAutocompleteHint: 'Tab zum Übernehmen',
+  ctrlChat: 'Chat öffnen (/ für Befehle)',
 };
 
 const EN_STRINGS: UIStrings = {
@@ -767,6 +802,7 @@ const EN_STRINGS: UIStrings = {
     sneak: 'Sneak (Edge Guard) / Dive Down',
     inventory: 'Inventory & Crafting',
     dropItem: 'Drop Held Item',
+    openChat: 'Open Chat & Commands',
     togglePerspective: 'Toggle Camera Perspective',
     toggleMute: 'Toggle Audio Mute',
     toggleHud: 'Toggle HUD',
@@ -775,6 +811,23 @@ const EN_STRINGS: UIStrings = {
     cycleQuality: 'Cycle Graphics Preset',
     toggleAiDebug: 'AI Inspector & Blackboard',
   },
+
+  // Chat & Permissions
+  roleLabel: 'Permissions',
+  rolePlayer: 'Player',
+  rolePlayerDesc: 'Standard player without admin commands (/help and /seed available).',
+  roleAdmin: 'Admin',
+  roleAdminDesc: 'Full command access (/give, /gamemode, /time, /weather, /tp …).',
+  roleAdminShort: 'Admin',
+  rolePlayerShort: 'Player',
+  pauseRoleLabel: 'World Permission',
+  chatPlaceholder: 'Type a message or /command… (Tab = Complete)',
+  chatSendBtn: 'Send',
+  chatHint: 'Enter Send · Tab Complete · ↑↓ History · Esc Close',
+  chatAdminTag: 'Admin',
+  chatPlayerTag: 'Player',
+  chatAutocompleteHint: 'Tab to complete',
+  ctrlChat: 'Open Chat (/ for commands)',
 };
 
 export function getUI(lang: Language): UIStrings {

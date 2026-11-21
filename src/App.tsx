@@ -1,10 +1,13 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_SETTINGS,
+  getDefaultRoleForMode,
   type GameMode,
   type GameSettings,
   type Language,
+  type PlayerRole,
 } from './game/constants';
+import { executeCommand, type ChatMessage } from './game/commands';
 import type {
   EngineSignal,
   EngineTelemetry,
@@ -69,6 +72,9 @@ const PauseModal = lazy(() =>
 );
 const DeathModal = lazy(() =>
   import('./components/Modals').then((m) => ({ default: m.DeathModal }))
+);
+const ChatOverlay = lazy(() =>
+  import('./components/ChatOverlay').then((m) => ({ default: m.ChatOverlay }))
 );
 
 const LANG_PREF_KEY = 'terralith_lang_v1';
@@ -184,6 +190,44 @@ function TerraLithShell() {
   const [exportingHtml, setExportingHtml] = useState(false);
   const [deathCause, setDeathCause] = useState<'generic' | 'drowning' | 'cactus'>('generic');
 
+  // In-Game Chat & Command State
+  const [chatOpen, setChatOpen] = useState(false);
+  const chatOpenRef = useRef(false);
+  chatOpenRef.current = chatOpen;
+  const [chatInitialDraft, setChatInitialDraft] = useState('');
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatHistory, setChatHistory] = useState<string[]>([]);
+  const nextChatIdRef = useRef(1);
+
+  const appendChatMessages = useCallback(
+    (entries: Array<Omit<ChatMessage, 'id' | 'timestamp'>>) => {
+      if (entries.length === 0) return;
+      const now = Date.now();
+      setChatMessages((prev) => {
+        const added: ChatMessage[] = entries.map((e) => ({
+          ...e,
+          id: nextChatIdRef.current++,
+          timestamp: now,
+        }));
+        return [...prev, ...added].slice(-80);
+      });
+    },
+    []
+  );
+
+  const openChat = useCallback((initialDraft = '') => {
+    const engine = engineRef.current;
+    if (!engine || engine.playState !== 'playing') return;
+    engine.setInputSuspended(true);
+    setChatInitialDraft(initialDraft);
+    setChatOpen(true);
+  }, []);
+
+  const closeChat = useCallback(() => {
+    setChatOpen(false);
+    engineRef.current?.setInputSuspended(false);
+  }, []);
+
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
   }, []);
@@ -211,6 +255,7 @@ function TerraLithShell() {
         ? {
             ...existing,
             mode: data.mode,
+            role: data.role ?? existing.role ?? getDefaultRoleForMode(data.mode),
             updatedAt: data.savedAt,
             thumbnail: thumb,
             save: {
@@ -218,6 +263,7 @@ function TerraLithShell() {
               worldId: existing.id,
               worldName: existing.name,
               seedInput: existing.seedInput,
+              role: data.role ?? existing.role ?? getDefaultRoleForMode(data.mode),
             },
           }
         : createWorldRecord({
@@ -227,6 +273,7 @@ function TerraLithShell() {
               (settingsRef.current.language === 'en' ? 'TerraLith World' : 'TerraLith Welt'),
             seedInput: data.seedInput ?? String(data.seed),
             mode: data.mode,
+            role: data.role ?? getDefaultRoleForMode(data.mode),
             thumbnail: thumb,
             save: data,
           });
@@ -247,12 +294,14 @@ function TerraLithShell() {
   }, []);
 
   const handleCreateWorld = useCallback(
-    async (params: { name: string; seedInput: string; mode: GameMode }) => {
+    async (params: { name: string; seedInput: string; mode: GameMode; role: PlayerRole }) => {
       const engine = await ensureEngineReady();
       if (!engine) return;
       const record = createWorldRecord(params);
       activeWorldIdRef.current = record.id;
       setActiveWorldId(record.id);
+      setChatOpen(false);
+      setChatMessages([]);
       engine.updateSettings(settingsRef.current);
       setSubModal('none');
       engine.startNewGame(record.mode, {
@@ -260,6 +309,7 @@ function TerraLithShell() {
         worldId: record.id,
         worldName: record.name,
         seedInput: record.seedInput,
+        role: record.role,
       });
       const initialSave = engine.buildSaveData();
       const thumb = engine.captureThumbnailDataUrl() ?? undefined;
@@ -284,7 +334,10 @@ function TerraLithShell() {
       if (!engine) return;
       activeWorldIdRef.current = world.id;
       setActiveWorldId(world.id);
+      setChatOpen(false);
+      setChatMessages([]);
       setSubModal('none');
+      const worldRole = world.role ?? getDefaultRoleForMode(world.mode);
       if (world.save) {
         const mergedSettings: GameSettings = {
           ...world.save.settings,
@@ -300,6 +353,7 @@ function TerraLithShell() {
           worldName: world.name,
           seedInput: world.seedInput,
           mode: world.mode,
+          role: worldRole,
           settings: mergedSettings,
         });
       } else {
@@ -309,11 +363,13 @@ function TerraLithShell() {
           worldId: world.id,
           worldName: world.name,
           seedInput: world.seedInput,
+          role: worldRole,
         });
         const initialSave = engine.buildSaveData();
         const thumb = engine.captureThumbnailDataUrl() ?? world.thumbnail;
         const nextWorlds = upsertWorldInStorage({
           ...world,
+          role: worldRole,
           updatedAt: initialSave.savedAt,
           thumbnail: thumb,
           save: initialSave,
@@ -334,7 +390,7 @@ function TerraLithShell() {
   }, [handlePlayWorld]);
 
   const handleEditWorld = useCallback(
-    (worldId: string, patch: { name: string; mode: GameMode }) => {
+    (worldId: string, patch: { name: string; mode: GameMode; role: PlayerRole }) => {
       const nextWorlds = updateWorldMetadata(worldId, patch);
       setWorlds(nextWorlds);
       showToast(getUI(settingsRef.current.language).toastWorldUpdated);
@@ -565,17 +621,20 @@ function TerraLithShell() {
         const params = new URLSearchParams(window.location.search);
         if (params.get('autostart') === '1') {
           const modeParam = params.get('mode') === 'creative' ? 'creative' : 'survival';
+          const roleParam = params.get('role');
+          const resolvedRole: PlayerRole | undefined =
+            roleParam === 'admin' || roleParam === 'player' ? roleParam : undefined;
           const spawnParam = params.get('spawn');
-          engine.startNewGame(
-            modeParam,
-            spawnParam === 'ocean'
+          engine.startNewGame(modeParam, {
+            ...(resolvedRole ? { role: resolvedRole } : {}),
+            ...(spawnParam === 'ocean'
               ? { spawnNearOcean: true }
               : spawnParam === 'lake'
               ? { spawnNearLake: true }
               : spawnParam === 'desert'
               ? { spawnNearDesert: true }
-              : undefined
-          );
+              : {}),
+          });
           const timeParam = Number.parseFloat(params.get('time') ?? '');
           if (Number.isFinite(timeParam)) {
             engine.setTimeOfDay(timeParam);
@@ -672,6 +731,15 @@ function TerraLithShell() {
         return;
       }
 
+      // Ignore global game hotkeys while typing inside the in-game chat
+      if (chatOpenRef.current) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          closeChat();
+        }
+        return;
+      }
+
       if (e.code === 'Escape') {
         if (
           subModal === 'inventory' ||
@@ -698,6 +766,12 @@ function TerraLithShell() {
       if (playState !== 'playing') return;
 
       const kb = settingsRef.current.keyBindings;
+      if (subModal === 'none' && (matchesAction(e.code, 'openChat', kb) || e.key === '/')) {
+        e.preventDefault();
+        openChat(e.key === '/' ? '/' : '');
+        return;
+      }
+
       if (matchesInventoryToggleKey(e.code, kb)) {
         if (
           subModal === 'inventory' ||
@@ -760,11 +834,99 @@ function TerraLithShell() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [playState, subModal, handleContinueLatest, persistCurrentGame, showToast]);
+  }, [playState, subModal, handleContinueLatest, persistCurrentGame, showToast, openChat, closeChat]);
+
+  const handleChatSubmit = useCallback(
+    (rawText: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const trimmed = rawText.trim();
+      if (!trimmed) return;
+
+      setChatHistory((prev) => {
+        if (prev[prev.length - 1] === trimmed) return prev;
+        return [...prev, trimmed].slice(-50);
+      });
+
+      const lang = settingsRef.current.language;
+      const ui = getUI(lang);
+      const meta = engine.getCommandContextMeta();
+
+      if (trimmed.startsWith('/')) {
+        const result = executeCommand(
+          trimmed,
+          { ...meta, language: lang },
+          {
+            giveItem: (itemId, count) => engine.giveItem(itemId, count),
+            setGameMode: (nextMode) => {
+              engine.setGameMode(nextMode);
+              persistCurrentGame();
+            },
+            setTimeOfDay: (nextTime) => engine.setTimeOfDay(nextTime),
+            setWeather: (weatherId, intensity) => engine.setWeather(weatherId, intensity),
+            teleport: (x, y, z) => engine.teleportPlayer(x, y, z),
+            teleportToSpawn: () => engine.teleportToSpawn(),
+            setCustomSpawn: (x, y, z) => {
+              const saved = engine.setCustomSpawn(x, y, z);
+              persistCurrentGame();
+              return saved;
+            },
+            heal: () => engine.healPlayer(),
+            feed: () => engine.feedPlayer(),
+            clearInventory: (itemId) => engine.clearInventory(itemId),
+            killPlayer: () => {
+              engine.killPlayer();
+              setPlayState('gameover');
+            },
+            summonMob: (species, count) => engine.summonMobs(species, count),
+            killMobs: (filter) => engine.killMobs(filter),
+            setPlayerRole: (nextRole) => {
+              engine.setPlayerRole(nextRole);
+              persistCurrentGame();
+            },
+          }
+        );
+        appendChatMessages(result.messages);
+        if (result.ok) {
+          engine.audio.playUIClick(1.05);
+        }
+      } else {
+        const sender = meta.role === 'admin' ? ui.chatAdminTag : ui.chatPlayerTag;
+        appendChatMessages([{ kind: 'chat', sender, text: trimmed }]);
+      }
+    },
+    [appendChatMessages, persistCurrentGame]
+  );
+
+  const handleChangeActiveRole = useCallback(
+    (nextRole: PlayerRole) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.setPlayerRole(nextRole);
+      persistCurrentGame();
+      const lang = settingsRef.current.language;
+      appendChatMessages([
+        {
+          kind: 'system',
+          text:
+            nextRole === 'admin'
+              ? lang === 'en'
+                ? 'Admin permissions enabled for this world.'
+                : 'Admin-Rechte für diese Welt aktiviert.'
+              : lang === 'en'
+              ? 'Switched to standard Player permissions.'
+              : 'Auf normale Spieler-Berechtigungen umgestellt.',
+        },
+      ]);
+    },
+    [appendChatMessages, persistCurrentGame]
+  );
 
   const handleOpenPause = () => {
     const engine = engineRef.current;
     if (!engine) return;
+    setChatOpen(false);
+    engine.setInputSuspended(false);
     persistCurrentGame();
     engine.setPlayState('paused');
     setPlayState('paused');
@@ -774,6 +936,8 @@ function TerraLithShell() {
     const engine = engineRef.current;
     if (!engine) return;
     setSubModal('none');
+    setChatOpen(false);
+    engine.setInputSuspended(false);
     engine.setPlayState('playing');
     setPlayState('playing');
   };
@@ -781,6 +945,9 @@ function TerraLithShell() {
   const handleBackToTitle = () => {
     const engine = engineRef.current;
     if (!engine) return;
+    setChatOpen(false);
+    setChatMessages([]);
+    engine.setInputSuspended(false);
     persistCurrentGame();
     setSubModal('none');
     engine.setPlayState('title');
@@ -871,12 +1038,31 @@ function TerraLithShell() {
             showF3={showF3}
             showF6={showF6}
             onSelectHotbar={(idx) => engineRef.current?.setHotbarIndex(idx)}
-            onRequestLock={() => engineRef.current?.requestPointerLock()}
+            onRequestLock={() => {
+              if (!chatOpen) engineRef.current?.requestPointerLock();
+            }}
             onOpenPause={handleOpenPause}
             onOpenInventory={() => {
+              setChatOpen(false);
+              engineRef.current?.setInputSuspended(false);
               engineRef.current?.exitPointerLock();
               setSubModal('inventory');
             }}
+          />
+        )}
+
+        {/* In-Game Chat & Admin Command Console */}
+        {playState === 'playing' && subModal === 'none' && telemetry && (
+          <ChatOverlay
+            open={chatOpen}
+            initialDraft={chatInitialDraft}
+            messages={chatMessages}
+            history={chatHistory}
+            role={telemetry.role}
+            language={lang}
+            hudHidden={hudHidden}
+            onSubmit={handleChatSubmit}
+            onClose={closeChat}
           />
         )}
 
@@ -973,8 +1159,10 @@ function TerraLithShell() {
           <PauseModal
             worldName={activeWorld?.name}
             worldSeed={activeWorld?.seedInput}
+            role={telemetry?.role ?? activeWorld?.role ?? 'player'}
             exportingHtml={exportingHtml}
             language={lang}
+            onChangeRole={handleChangeActiveRole}
             onResume={handleResume}
             onOpenSettings={() => {
               setSettingsInitialTab('general');

@@ -39,6 +39,7 @@ export type KeyAction =
   | 'sneak'
   | 'inventory'
   | 'dropItem'
+  | 'openChat'
   | 'togglePerspective'
   | 'toggleMute'
   | 'toggleHud'
@@ -59,6 +60,7 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   sneak: 'ControlLeft',
   inventory: 'KeyE',
   dropItem: 'KeyQ',
+  openChat: 'KeyT',
   togglePerspective: 'F5',
   toggleMute: 'KeyM',
   toggleHud: 'F1',
@@ -69,6 +71,10 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
 };
 
 export type GameMode = 'survival' | 'creative';
+export type PlayerRole = 'player' | 'admin';
+export function getDefaultRoleForMode(mode: GameMode): PlayerRole {
+  return mode === 'creative' ? 'admin' : 'player';
+}
 export type Language = 'de' | 'en';
 export type QualityPresetName = 'Niedrig' | 'Mittel' | 'Hoch' | 'Ultra';
 export type MaterialClass = 'grass' | 'dirt' | 'sand' | 'stone' | 'wood' | 'leaf' | 'plant' | 'water' | 'snow';

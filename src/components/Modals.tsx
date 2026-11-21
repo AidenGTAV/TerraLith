@@ -6,6 +6,7 @@ import {
   type KeyAction,
   type KeyBindings,
   type Language,
+  type PlayerRole,
   type QualityPresetName,
 } from '../game/constants';
 import { getQualityLabel, getUI } from '../game/i18n';
@@ -363,6 +364,7 @@ export const ControlsModal: React.FC<{
       `${k('dropItem')} / ${language === 'en' ? 'Ctrl' : 'Strg'}+${k('dropItem')}`,
       language === 'en' ? 'Drop 1 item / whole stack' : '1 Item / ganzen Stapel fallen lassen',
     ],
+    [`${k('openChat')} / /`, ui.ctrlChat],
     [k('togglePerspective'), ui.ctrlPerspective],
     ['Esc', ui.ctrlPause],
     [k('toggleMute'), ui.keyActionLabels.toggleMute],
@@ -407,8 +409,10 @@ export const ControlsModal: React.FC<{
 interface PauseModalProps {
   worldName?: string;
   worldSeed?: string;
+  role?: PlayerRole;
   exportingHtml?: boolean;
   language: Language;
+  onChangeRole?: (role: PlayerRole) => void;
   onResume: () => void;
   onOpenSettings: () => void;
   onOpenControls: () => void;
@@ -419,8 +423,10 @@ interface PauseModalProps {
 export const PauseModal: React.FC<PauseModalProps> = ({
   worldName,
   worldSeed,
+  role = 'player',
   exportingHtml = false,
   language,
+  onChangeRole,
   onResume,
   onOpenSettings,
   onOpenControls,
@@ -440,7 +446,46 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             )}
           </div>
         )}
-        <p className="text-xs text-slate-400 mb-5">{ui.pauseSubtitle}</p>
+        <p className="text-xs text-slate-400 mb-4">{ui.pauseSubtitle}</p>
+
+        {onChangeRole && (
+          <div className="mb-4 text-left">
+            <div className="text-[11px] font-semibold text-slate-300 mb-1.5 text-center">
+              {ui.pauseRoleLabel}
+            </div>
+            <div
+              role="group"
+              aria-label={ui.pauseRoleLabel}
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#0b1017]/80 border border-white/10"
+            >
+              <button
+                type="button"
+                aria-pressed={role === 'player'}
+                onClick={() => onChangeRole('player')}
+                className={`py-1.5 px-2.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  role === 'player'
+                    ? 'bg-slate-700/90 text-slate-50'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {ui.rolePlayer}
+              </button>
+              <button
+                type="button"
+                aria-pressed={role === 'admin'}
+                onClick={() => onChangeRole('admin')}
+                className={`py-1.5 px-2.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  role === 'admin'
+                    ? 'bg-amber-600/90 text-amber-50'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {ui.roleAdmin}
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-col gap-2.5">
           <button type="button" onClick={onResume} className="game-btn game-btn-primary py-2.5 text-sm">
             {ui.resume}

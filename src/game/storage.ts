@@ -4,12 +4,14 @@
 
 import {
   DEFAULT_SETTINGS,
+  getDefaultRoleForMode,
   SAVE_STORAGE_KEY,
   SETTINGS_STORAGE_KEY,
   WORLDS_STORAGE_KEY,
   type GameMode,
   type GameSettings,
   type Language,
+  type PlayerRole,
   type WeatherId,
 } from './constants';
 import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './audioMix';
@@ -76,6 +78,8 @@ export interface SaveGameData {
   savedAt: string; // ISO timestamp
   seed: number;
   mode: GameMode;
+  role?: PlayerRole;
+  customSpawn?: { x: number; y: number; z: number };
   player: {
     x: number;
     y: number;
@@ -243,10 +247,16 @@ export interface WorldRecord {
   seedInput: string;
   seed: number;
   mode: GameMode;
+  role: PlayerRole;
   createdAt: string;
   updatedAt: string;
   thumbnail?: string;
   save: SaveGameData | null;
+}
+
+export function normalizePlayerRole(raw: unknown, mode: GameMode): PlayerRole {
+  if (raw === 'admin' || raw === 'player') return raw;
+  return getDefaultRoleForMode(mode);
 }
 
 export function generateRandomSeedString(): string {
@@ -289,6 +299,7 @@ export function createWorldRecord(params: {
   name: string;
   seedInput: string;
   mode: GameMode;
+  role?: PlayerRole;
   id?: string;
   thumbnail?: string;
   save?: SaveGameData | null;
@@ -297,16 +308,18 @@ export function createWorldRecord(params: {
   const parsed = parseWorldSeed(params.seedInput);
   const cleanName = params.name.trim() || 'TerraLith';
   const thumb = sanitizeThumbnail(params.thumbnail ?? params.save?.thumbnail);
+  const role = normalizePlayerRole(params.role ?? params.save?.role, params.mode);
   return {
     id: params.id ?? createWorldId(),
     name: cleanName,
     seedInput: parsed.seedInput,
     seed: parsed.seed,
     mode: params.mode,
+    role,
     createdAt: now,
     updatedAt: params.save?.savedAt ?? now,
     ...(thumb ? { thumbnail: thumb } : {}),
-    save: params.save ?? null,
+    save: params.save ? { ...params.save, role } : null,
   };
 }
 
@@ -396,13 +409,35 @@ function sanitizeSavedMobs(raw: unknown): SavedMob[] | undefined {
   return out;
 }
 
+function sanitizeCustomSpawn(raw: unknown): { x: number; y: number; z: number } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as { x?: unknown; y?: unknown; z?: unknown };
+  if (
+    typeof r.x === 'number' &&
+    Number.isFinite(r.x) &&
+    typeof r.y === 'number' &&
+    Number.isFinite(r.y) &&
+    typeof r.z === 'number' &&
+    Number.isFinite(r.z)
+  ) {
+    return { x: r.x, y: r.y, z: r.z };
+  }
+  return undefined;
+}
+
 function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData | null {
   if (!parsed || typeof parsed.seed !== 'number' || !parsed.player) return null;
   const thumb = sanitizeThumbnail(parsed.thumbnail);
   const boats = sanitizeSavedBoats(parsed.boats);
   const mobs = sanitizeSavedMobs(parsed.mobs);
+  const mode: GameMode = parsed.mode === 'creative' ? 'creative' : 'survival';
+  const role = normalizePlayerRole(parsed.role, mode);
+  const customSpawn = sanitizeCustomSpawn(parsed.customSpawn);
   return {
     ...parsed,
+    mode,
+    role,
+    ...(customSpawn ? { customSpawn } : {}),
     settings: {
       ...DEFAULT_SETTINGS,
       ...(parsed.settings || {}),
@@ -524,16 +559,19 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
           if (!item || typeof item.id !== 'string' || typeof item.seed !== 'number') continue;
           const hydratedSave = hydrateSaveData(item.save);
           const thumb = sanitizeThumbnail(item.thumbnail ?? hydratedSave?.thumbnail);
+          const worldMode: GameMode = item.mode === 'creative' ? 'creative' : 'survival';
+          const worldRole = normalizePlayerRole(item.role ?? hydratedSave?.role, worldMode);
           valid.push({
             id: item.id,
             name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'TerraLith',
             seedInput: typeof item.seedInput === 'string' && item.seedInput.trim() ? item.seedInput : String(item.seed),
             seed: item.seed,
-            mode: item.mode === 'creative' ? 'creative' : 'survival',
+            mode: worldMode,
+            role: worldRole,
             createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
             updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
             ...(thumb ? { thumbnail: thumb } : {}),
-            save: hydratedSave,
+            save: hydratedSave ? { ...hydratedSave, role: worldRole } : null,
           });
         }
         return sortWorldsByUpdatedDesc(valid);
@@ -545,6 +583,8 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
     if (legacy) {
       const hydrated = hydrateSaveData(legacy);
       const thumb = sanitizeThumbnail(hydrated?.thumbnail);
+      const legacyMode: GameMode = legacy.mode === 'creative' ? 'creative' : 'survival';
+      const legacyRole = normalizePlayerRole(legacy.role, legacyMode);
       const migrated: WorldRecord = {
         id: legacy.worldId || createWorldId(),
         name:
@@ -552,11 +592,12 @@ export function loadWorldsFromStorage(storage?: Storage | null, defaultLang: Lan
           (defaultLang === 'en' ? 'Saved World' : 'Gespeicherte Welt'),
         seedInput: legacy.seedInput?.trim() || String(legacy.seed),
         seed: legacy.seed,
-        mode: legacy.mode === 'creative' ? 'creative' : 'survival',
+        mode: legacyMode,
+        role: legacyRole,
         createdAt: legacy.savedAt || new Date().toISOString(),
         updatedAt: legacy.savedAt || new Date().toISOString(),
         ...(thumb ? { thumbnail: thumb } : {}),
-        save: hydrated,
+        save: hydrated ? { ...hydrated, role: legacyRole } : null,
       };
       saveWorldsToStorage([migrated], storage);
       return [migrated];
@@ -579,7 +620,7 @@ export function upsertWorldInStorage(world: WorldRecord, storage?: Storage | nul
 
 export function updateWorldMetadata(
   worldId: string,
-  patch: { name?: string; mode?: GameMode },
+  patch: { name?: string; mode?: GameMode; role?: PlayerRole },
   storage?: Storage | null
 ): WorldRecord[] {
   const existing = loadWorldsFromStorage(storage);
@@ -588,6 +629,7 @@ export function updateWorldMetadata(
     if (w.id !== worldId) return w;
     const nextName = patch.name !== undefined && patch.name.trim() ? patch.name.trim() : w.name;
     const nextMode = patch.mode ?? w.mode;
+    const nextRole = patch.role ?? w.role;
     const nextSave: SaveGameData | null = w.save
       ? {
           ...w.save,
@@ -595,6 +637,7 @@ export function updateWorldMetadata(
           worldName: nextName,
           seedInput: w.seedInput,
           mode: nextMode,
+          role: nextRole,
           savedAt: now,
           player: {
             ...w.save.player,
@@ -606,6 +649,7 @@ export function updateWorldMetadata(
       ...w,
       name: nextName,
       mode: nextMode,
+      role: nextRole,
       updatedAt: now,
       save: nextSave,
     };
@@ -732,6 +776,7 @@ export function parseImportedWorldJson(
     String(Math.trunc(Math.abs(seedNum)) || 1);
   const mode: GameMode =
     (candidateWorld?.mode ?? candidateSave?.mode) === 'creative' ? 'creative' : 'survival';
+  const role: PlayerRole = normalizePlayerRole(candidateWorld?.role ?? candidateSave?.role, mode);
   const normalizedSeed = Math.max(1, Math.trunc(Math.abs(seedNum)) % 2147483647 || 1);
   const thumb = sanitizeThumbnail(candidateWorld?.thumbnail ?? candidateSave?.thumbnail);
 
@@ -743,6 +788,7 @@ export function parseImportedWorldJson(
         seedInput: rawSeedInput,
         seed: normalizedSeed,
         mode,
+        role,
         savedAt: candidateSave.savedAt || now,
       }
     : null;
@@ -753,6 +799,7 @@ export function parseImportedWorldJson(
     seedInput: rawSeedInput.slice(0, 48),
     seed: normalizedSeed,
     mode,
+    role,
     createdAt:
       typeof candidateWorld?.createdAt === 'string' && candidateWorld.createdAt
         ? candidateWorld.createdAt
