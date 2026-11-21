@@ -43,6 +43,7 @@ import { RecipeBookPanel } from './inventory/RecipeBookPanel';
 interface InventoryModalProps {
   slots: SlotArray;
   armor: ArmorSlots;
+  unlockedRecipes: string[];
   icons: Record<string, string>;
   mode: GameMode;
   language: Language;
@@ -52,6 +53,7 @@ interface InventoryModalProps {
   onRenderCharacterPreview?: (canvas: HTMLCanvasElement, opts: PlayerPreviewRenderOpts) => void;
   onUpdateSlots: (next: SlotArray) => void;
   onUpdateArmor: (next: ArmorSlots) => void;
+  onDiscoverItems?: (itemIds: string[], craftedRecipeIds?: string[]) => void;
   onDropItem?: (slot: InventorySlot) => void;
   onPlayCraftSound?: () => void;
   onClose: () => void;
@@ -66,6 +68,7 @@ type HoveredTarget =
 export const InventoryModal: React.FC<InventoryModalProps> = ({
   slots,
   armor,
+  unlockedRecipes,
   icons,
   mode,
   language,
@@ -75,6 +78,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   onRenderCharacterPreview,
   onUpdateSlots,
   onUpdateArmor,
+  onDiscoverItems,
   onDropItem,
   onPlayCraftSound,
   onClose,
@@ -302,11 +306,15 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   };
 
   const handleCraftOutput = (e: React.MouseEvent) => {
+    const activeMatched = matchedRecipe;
     if (e.shiftKey) {
       let curGrid = craftGrid;
       let curSlots = slots;
       let craftedAny = false;
+      const craftedItemIds = new Set<string>();
+      const craftedRecipeIds = new Set<string>();
       for (let i = 0; i < 64; i++) {
+        const currentMatch = matchCraftingRecipe(curGrid, gridSize);
         const step = craftFromGrid(curGrid, gridSize);
         if (!step.output) break;
         const added = addItemToInventory(
@@ -318,11 +326,14 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
         if (added.remaining > 0) break;
         curGrid = step.grid;
         curSlots = added.slots;
+        craftedItemIds.add(step.output.itemId);
+        if (currentMatch) craftedRecipeIds.add(currentMatch.id);
         craftedAny = true;
       }
       if (craftedAny) {
         setCraftGrid(curGrid);
         onUpdateSlots(curSlots);
+        onDiscoverItems?.(Array.from(craftedItemIds), Array.from(craftedRecipeIds));
         onPlayCraftSound?.();
       }
       return;
@@ -333,12 +344,14 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
     if (!cursor) {
       setCraftGrid(res.grid);
       setCursor(res.output);
+      onDiscoverItems?.([res.output.itemId], activeMatched ? [activeMatched.id] : undefined);
       onPlayCraftSound?.();
     } else if (cursor.itemId === res.output.itemId) {
       const maxStack = ITEMS[cursor.itemId]?.maxStack ?? 64;
       if (cursor.count + res.output.count <= maxStack) {
         setCraftGrid(res.grid);
         setCursor({ itemId: cursor.itemId, count: cursor.count + res.output.count });
+        onDiscoverItems?.([res.output.itemId], activeMatched ? [activeMatched.id] : undefined);
         onPlayCraftSound?.();
       }
     } else {
@@ -351,6 +364,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
       if (added.remaining === 0) {
         setCraftGrid(res.grid);
         onUpdateSlots(added.slots);
+        onDiscoverItems?.([res.output.itemId], activeMatched ? [activeMatched.id] : undefined);
         onPlayCraftSound?.();
       }
     }
@@ -390,6 +404,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
 
   return (
     <div
+      data-ui-modal="inventory"
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#05070b]/78 p-2.5 sm:p-4"
       onMouseDown={handleBackdropMouseDown}
       onMouseMove={(e) => setMousePos({ x: e.clientX, y: e.clientY })}
@@ -669,6 +684,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
               language={language}
               gridSize={gridSize}
               slots={slots}
+              unlockedRecipes={unlockedRecipes}
               icons={icons}
               drawerTab={mode === 'creative' ? drawerTab : 'recipes'}
               onQuickCraft={handleQuickCraft}

@@ -18,6 +18,7 @@ import {
   isWaterLoggedPlant,
   type ArmorSlot,
   type BlockId,
+  type GameMode,
   type RecipeDef,
   type ToolTier,
   type WeatherId,
@@ -699,6 +700,137 @@ export function executeQuickCraft(slots: SlotArray, recipe: RecipeDef): { slots:
     return { slots, crafted: false };
   }
   return { slots: added.slots, crafted: true };
+}
+
+// ============================================================================
+// SURVIVAL RECIPE BOOK DISCOVERY & PERSISTENCE RULES
+// ============================================================================
+
+const VALID_RECIPE_ID_SET = new Set<string>(RECIPES.map((r) => r.id));
+
+/** Returns the deduplicated ingredient item IDs required by a recipe. */
+export function getRecipeIngredientIds(recipe: RecipeDef): string[] {
+  const seen = new Set<string>();
+  if (recipe.ingredients) {
+    for (const itemId of Object.keys(recipe.ingredients)) {
+      if (itemId) seen.add(itemId);
+    }
+  }
+  for (const cell of recipe.pattern) {
+    if (cell) seen.add(cell);
+  }
+  return Array.from(seen);
+}
+
+/** Sanitizes an arbitrary persisted unlocked-recipe list to valid, unique recipe IDs. */
+export function sanitizeUnlockedRecipes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string' && VALID_RECIPE_ID_SET.has(entry) && !seen.has(entry)) {
+      seen.add(entry);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+/** Extracts all distinct item IDs currently stored with count > 0 in a slot array. */
+export function collectItemIdsFromSlots(slots: readonly (InventorySlot | null)[]): string[] {
+  const seen = new Set<string>();
+  for (const s of slots) {
+    if (s && s.count > 0 && s.itemId) {
+      seen.add(s.itemId);
+    }
+  }
+  return Array.from(seen);
+}
+
+/** Extracts all distinct item IDs currently equipped in armor slots. */
+export function collectItemIdsFromArmor(armor?: ArmorSlots | null): string[] {
+  if (!armor) return [];
+  const seen = new Set<string>();
+  for (const key of ARMOR_SLOT_ORDER) {
+    const piece = armor[key];
+    if (piece && piece.count > 0 && piece.itemId) {
+      seen.add(piece.itemId);
+    }
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Computes which previously locked recipes become permanently unlocked
+ * when the player obtains at least one ingredient (or directly crafts the recipe).
+ */
+export function computeNewlyUnlockedRecipes(
+  currentUnlocked: Iterable<string>,
+  acquiredItemIds: Iterable<string>,
+  craftedRecipeIds?: Iterable<string>,
+  recipes: readonly RecipeDef[] = RECIPES
+): string[] {
+  const already = new Set<string>(currentUnlocked);
+  const items = new Set<string>();
+  for (const id of acquiredItemIds) {
+    if (id) items.add(id);
+  }
+  const crafted = new Set<string>();
+  if (craftedRecipeIds) {
+    for (const rid of craftedRecipeIds) {
+      if (rid) crafted.add(rid);
+    }
+  }
+  if (items.size === 0 && crafted.size === 0) return [];
+
+  const newlyUnlocked: string[] = [];
+  for (const recipe of recipes) {
+    if (already.has(recipe.id)) continue;
+    if (crafted.has(recipe.id)) {
+      newlyUnlocked.push(recipe.id);
+      continue;
+    }
+    const ingredients = getRecipeIngredientIds(recipe);
+    if (ingredients.some((ingId) => items.has(ingId))) {
+      newlyUnlocked.push(recipe.id);
+    }
+  }
+  return newlyUnlocked;
+}
+
+/** Pure helper returning the merged unlocked-recipe list alongside newly unlocked recipe IDs. */
+export function mergeUnlockedRecipes(
+  currentUnlocked: readonly string[],
+  acquiredItemIds: Iterable<string>,
+  craftedRecipeIds?: Iterable<string>,
+  recipes: readonly RecipeDef[] = RECIPES
+): { unlocked: string[]; newlyUnlocked: string[] } {
+  const newlyUnlocked = computeNewlyUnlockedRecipes(
+    currentUnlocked,
+    acquiredItemIds,
+    craftedRecipeIds,
+    recipes
+  );
+  if (newlyUnlocked.length === 0) {
+    return { unlocked: [...currentUnlocked], newlyUnlocked: [] };
+  }
+  return {
+    unlocked: [...currentUnlocked, ...newlyUnlocked],
+    newlyUnlocked,
+  };
+}
+
+/** Determines whether a recipe should be shown in the Recipe Book for the active game mode. */
+export function isRecipeVisibleInBook(
+  recipeId: string,
+  mode: GameMode,
+  unlockedRecipes: ReadonlySet<string> | readonly string[]
+): boolean {
+  if (mode === 'creative') return true;
+  if (Array.isArray(unlockedRecipes)) {
+    return unlockedRecipes.includes(recipeId);
+  }
+  return (unlockedRecipes as ReadonlySet<string>).has(recipeId);
 }
 
 // Mining time & drop rules (§2, §7, §11)

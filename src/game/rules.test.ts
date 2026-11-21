@@ -2554,6 +2554,170 @@ test('dynamic HUD, MainMenu, and boat keybinding hints adapt automatically to cu
   assert.equal(matchesInventoryCloseKey('KeyI', dropOnI), false);
 });
 
+test('Survival recipe book unlocks permanently on first ingredient, Creative shows all, and saves persist unlocks', async () => {
+  const {
+    collectItemIdsFromArmor,
+    collectItemIdsFromSlots,
+    computeNewlyUnlockedRecipes,
+    getRecipeIngredientIds,
+    isRecipeVisibleInBook,
+    mergeUnlockedRecipes,
+    sanitizeUnlockedRecipes,
+  } = await import('./rules');
+  const { formatRecipesUnlockedToast } = await import('./i18n');
+
+  // Every defined recipe has at least one extractable ingredient
+  assert.ok(RECIPES.length > 0);
+  for (const r of RECIPES) {
+    assert.ok(
+      getRecipeIngredientIds(r).length > 0,
+      `Recipe ${r.id} must have at least one ingredient`
+    );
+  }
+
+  // Creative always shows all recipes even with an empty unlocked list; Survival hides them
+  for (const r of RECIPES) {
+    assert.equal(isRecipeVisibleInBook(r.id, 'creative', []), true);
+    assert.equal(isRecipeVisibleInBook(r.id, 'survival', []), false);
+  }
+
+  // Picking up wood unlocks planks_from_wood (and nothing unrelated like furnace)
+  const step1 = mergeUnlockedRecipes([], ['wood']);
+  assert.ok(step1.newlyUnlocked.includes('planks_from_wood'));
+  assert.ok(!step1.newlyUnlocked.includes('craft_furnace'));
+  assert.equal(isRecipeVisibleInBook('planks_from_wood', 'survival', step1.unlocked), true);
+  assert.equal(isRecipeVisibleInBook('craft_furnace', 'survival', step1.unlocked), false);
+
+  // Acquiring wood again does not re-trigger already unlocked recipes
+  const repeatWood = mergeUnlockedRecipes(step1.unlocked, ['wood']);
+  assert.deepEqual(repeatWood.newlyUnlocked, []);
+  assert.deepEqual(repeatWood.unlocked, step1.unlocked);
+
+  // Crafting planks unlocks planks-based recipes (sticks, crafting_table, boat, wooden_pickaxe)
+  const step2 = mergeUnlockedRecipes(step1.unlocked, ['planks'], ['planks_from_wood']);
+  assert.ok(step2.newlyUnlocked.includes('sticks_from_planks'));
+  assert.ok(step2.newlyUnlocked.includes('craft_crafting_table'));
+  assert.ok(step2.newlyUnlocked.includes('craft_boat'));
+  assert.ok(step2.newlyUnlocked.includes('craft_wooden_pickaxe'));
+  assert.ok(!step2.newlyUnlocked.includes('planks_from_wood')); // already unlocked
+
+  // Even after all items are removed from inventory, unlocked recipes remain visible
+  const emptyInv = createInitialInventory();
+  assert.deepEqual(collectItemIdsFromSlots(emptyInv), []);
+  const afterClear = mergeUnlockedRecipes(step2.unlocked, collectItemIdsFromSlots(emptyInv));
+  assert.deepEqual(afterClear.unlocked, step2.unlocked);
+  assert.equal(isRecipeVisibleInBook('craft_crafting_table', 'survival', afterClear.unlocked), true);
+
+  // Armor item extraction works cleanly
+  const armor = createInitialArmorSlots();
+  armor.helmet = { itemId: 'iron_helmet', count: 1, durability: 165 };
+  assert.deepEqual(collectItemIdsFromArmor(armor), ['iron_helmet']);
+
+  // Sanitization strips unknown IDs and duplicates
+  assert.deepEqual(
+    sanitizeUnlockedRecipes(['planks_from_wood', 'invalid_recipe_xyz', 'planks_from_wood', 42, 'craft_furnace']),
+    ['planks_from_wood', 'craft_furnace']
+  );
+
+  // Direct manual crafting unlocks the recipe even if ingredients weren't passed
+  assert.deepEqual(computeNewlyUnlockedRecipes([], [], ['craft_furnace']), ['craft_furnace']);
+
+  // Localized toast formatting for 0, 1, 2, and 3+ recipes
+  assert.equal(formatRecipesUnlockedToast([], 'de'), null);
+  assert.equal(formatRecipesUnlockedToast(['craft_crafting_table'], 'de'), 'Neues Rezept freigeschaltet: Werkbank');
+  assert.equal(formatRecipesUnlockedToast(['craft_crafting_table'], 'en'), 'New recipe unlocked: Crafting Table');
+  const multiDe = formatRecipesUnlockedToast(['sticks_from_planks', 'craft_crafting_table', 'craft_boat'], 'de');
+  assert.ok(multiDe && multiDe.startsWith('+3 neue Rezepte freigeschaltet:') && multiDe.endsWith('…'));
+  const multiEn = formatRecipesUnlockedToast(['sticks_from_planks', 'craft_crafting_table'], 'en');
+  assert.ok(multiEn && multiEn.startsWith('+2 new recipes unlocked:') && !multiEn.endsWith('…'));
+
+  // World storage & JSON export/import persist unlockedRecipes cleanly while keeping legacy saves undefined
+  const mem = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return mem.size;
+    },
+    clear: () => mem.clear(),
+    getItem: (k: string) => mem.get(k) ?? null,
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    removeItem: (k: string) => {
+      mem.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+
+  const savedWorld = createWorldRecord({
+    id: 'w_recipe_test',
+    name: 'Survival Recipes',
+    seedInput: '777',
+    mode: 'survival',
+    save: {
+      version: 1,
+      worldId: 'w_recipe_test',
+      worldName: 'Survival Recipes',
+      seedInput: '777',
+      savedAt: '2026-11-21T12:00:00.000Z',
+      seed: 777,
+      mode: 'survival',
+      player: { x: 0, y: 30, z: 0, yaw: 0, pitch: 0, health: 20, hunger: 20, flying: false },
+      hotbarIndex: 0,
+      inventory: createInitialInventory(),
+      armor: createInitialArmorSlots(),
+      unlockedRecipes: ['planks_from_wood', 'craft_crafting_table', 'bogus_id'],
+      timeOfDay: 0.3,
+      weather: { current: 'sunny', next: 'sunny', transition: 0, wetness: 0, snowAmount: 0 },
+      settings: DEFAULT_SETTINGS,
+      chunkDiffs: [],
+      playerProfile: createDefaultProfile(),
+      directorStats: createDefaultDirectorStats(),
+    },
+  });
+
+  upsertWorldInStorage(savedWorld, mockStorage);
+  const reloaded = loadWorldsFromStorage(mockStorage, 'de');
+  assert.deepEqual(reloaded[0].save?.unlockedRecipes, ['planks_from_wood', 'craft_crafting_table']);
+
+  const exported = serializeWorldToJson(reloaded[0]);
+  const imported = parseImportedWorldJson(exported, 'de');
+  assert.equal(imported.ok, true);
+  if (imported.ok) {
+    assert.deepEqual(imported.world.save?.unlockedRecipes, ['planks_from_wood', 'craft_crafting_table']);
+  }
+
+  // Legacy save without unlockedRecipes preserves undefined so engine can backfill on load
+  const legacyWorld = createWorldRecord({
+    id: 'w_legacy_recipes',
+    name: 'Legacy Survival',
+    seedInput: '888',
+    mode: 'survival',
+    save: {
+      version: 1,
+      worldId: 'w_legacy_recipes',
+      worldName: 'Legacy Survival',
+      seedInput: '888',
+      savedAt: '2026-11-20T12:00:00.000Z',
+      seed: 888,
+      mode: 'survival',
+      player: { x: 0, y: 30, z: 0, yaw: 0, pitch: 0, health: 20, hunger: 20, flying: false },
+      hotbarIndex: 0,
+      inventory: createInitialInventory(),
+      armor: createInitialArmorSlots(),
+      timeOfDay: 0.3,
+      weather: { current: 'sunny', next: 'sunny', transition: 0, wetness: 0, snowAmount: 0 },
+      settings: DEFAULT_SETTINGS,
+      chunkDiffs: [],
+      playerProfile: createDefaultProfile(),
+      directorStats: createDefaultDirectorStats(),
+    },
+  });
+  upsertWorldInStorage(legacyWorld, mockStorage);
+  const reloadedLegacy = loadWorldsFromStorage(mockStorage, 'de').find((w) => w.id === 'w_legacy_recipes');
+  assert.equal(reloadedLegacy?.save?.unlockedRecipes, undefined);
+});
+
+
 
 
 

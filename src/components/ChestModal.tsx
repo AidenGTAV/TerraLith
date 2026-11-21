@@ -240,6 +240,7 @@ export const ChestModal: React.FC<ChestModalProps> = ({
 
   return (
     <div
+      data-ui-modal="chest"
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#05070b]/78 p-3 sm:p-4"
       onMouseDown={handleBackdropMouseDown}
       onMouseMove={(e) => setMousePos({ x: e.clientX, y: e.clientY })}

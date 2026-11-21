@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Lock, Search, Sparkles, X } from 'lucide-react';
+import { BookOpen, Check, Lock, Search, Sparkles, X } from 'lucide-react';
 import {
   ITEMS,
   RECIPES,
@@ -17,6 +17,7 @@ import {
 import {
   canCraftQuickRecipe,
   countInventoryItems,
+  isRecipeVisibleInBook,
   type SlotArray,
 } from '../../game/rules';
 
@@ -28,6 +29,7 @@ interface RecipeBookPanelProps {
   language: Language;
   gridSize: 2 | 3;
   slots: SlotArray;
+  unlockedRecipes: string[];
   icons: Record<string, string>;
   drawerTab: 'recipes' | 'catalog';
   onQuickCraft: (recipe: RecipeDef) => void;
@@ -70,6 +72,7 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
   language,
   gridSize,
   slots,
+  unlockedRecipes,
   icons,
   drawerTab,
   onQuickCraft,
@@ -86,10 +89,21 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
   const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>('all');
 
   const ownedCounts = useMemo(() => countInventoryItems(slots), [slots]);
+  const unlockedSet = useMemo(() => new Set(unlockedRecipes), [unlockedRecipes]);
+  const totalRecipeCount = RECIPES.length;
+  const discoveredCount = useMemo(() => {
+    if (mode === 'creative') return totalRecipeCount;
+    let count = 0;
+    for (const r of RECIPES) {
+      if (unlockedSet.has(r.id)) count++;
+    }
+    return count;
+  }, [mode, totalRecipeCount, unlockedSet]);
 
   const filteredRecipes = useMemo(() => {
     const q = recipeSearch.trim().toLowerCase();
     return RECIPES.filter((r) => {
+      if (!isRecipeVisibleInBook(r.id, mode, unlockedSet)) return false;
       const outDef = ITEMS[r.output.itemId];
       if (!outDef) return false;
       if (recipeFilter === 'armor' && outDef.category !== 'armor') return false;
@@ -112,7 +126,7 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
       }
       return true;
     });
-  }, [recipeFilter, craftableOnly, recipeSearch, mode, gridSize, slots, language]);
+  }, [recipeFilter, craftableOnly, recipeSearch, mode, gridSize, slots, language, unlockedSet]);
 
   const filteredCatalog = useMemo(() => {
     const q = catalogSearch.trim().toLowerCase();
@@ -123,7 +137,9 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
     });
   }, [catalogFilter, catalogSearch, language]);
 
-  const previewTarget = hoveredRecipe ?? filteredRecipes[0] ?? null;
+  const activeHoveredRecipe =
+    hoveredRecipe && filteredRecipes.some((r) => r.id === hoveredRecipe.id) ? hoveredRecipe : null;
+  const previewTarget = activeHoveredRecipe ?? filteredRecipes[0] ?? null;
   const previewGrid = useMemo(
     () => (previewTarget ? buildPreviewGrid(previewTarget) : null),
     [previewTarget]
@@ -243,10 +259,21 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
     <div className="voxel-card-inset rounded-xl p-3 flex flex-col h-[460px] lg:h-0 lg:min-h-full overflow-hidden">
       {/* Header */}
       <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-200/90">
-          {ui.recipesShortTitle}
-        </span>
-        <span className="text-[10px] text-slate-400">{ui.quickCraftHint}</span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-200/90">
+            {ui.recipesShortTitle}
+          </span>
+          {mode !== 'creative' && (
+            <span
+              data-testid="recipe-progress-counter"
+              aria-label={`${ui.recipesDiscoveredLabel}: ${discoveredCount} / ${totalRecipeCount}`}
+              className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/30 text-[10px] font-mono-tabular font-semibold text-amber-200 leading-none"
+            >
+              {discoveredCount} / {totalRecipeCount}
+            </span>
+          )}
+        </div>
+        <span className="text-[10px] text-slate-400 shrink-0">{ui.quickCraftHint}</span>
       </div>
 
       {/* Search + Craftable Toggle */}
@@ -307,9 +334,29 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
       </div>
 
       {/* Scrollable Recipe List */}
-      <div className="voxel-scroll flex-1 overflow-y-auto pr-1 space-y-1.5">
+      <div
+        data-testid="recipe-book-scroll"
+        className="voxel-scroll flex-1 overflow-y-auto pr-1 space-y-1.5"
+      >
         {filteredRecipes.length === 0 ? (
-          <div className="py-10 text-center text-xs text-slate-500">{ui.noRecipesFound}</div>
+          mode !== 'creative' && discoveredCount === 0 ? (
+            <div
+              data-testid="recipe-empty-survival"
+              className="h-full flex flex-col items-center justify-center text-center px-4 py-10"
+            >
+              <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-400/25 flex items-center justify-center mb-2.5 text-amber-300/80">
+                <BookOpen className="w-5 h-5" />
+              </div>
+              <div className="text-xs font-semibold text-slate-200">
+                {ui.noUnlockedRecipesTitle}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1 max-w-[240px] leading-relaxed">
+                {ui.noUnlockedRecipesHint}
+              </p>
+            </div>
+          ) : (
+            <div className="py-10 text-center text-xs text-slate-500">{ui.noRecipesFound}</div>
+          )
         ) : (
           filteredRecipes.map((r) => {
             const needsTableHere = mode !== 'creative' && Boolean(r.requiresTable) && gridSize < 3;

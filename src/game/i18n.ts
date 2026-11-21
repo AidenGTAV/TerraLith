@@ -162,6 +162,11 @@ export interface UIStrings {
   catalogSearchPlaceholder: string;
   craftableOnly: string;
   noRecipesFound: string;
+  recipesDiscoveredLabel: string;
+  noUnlockedRecipesTitle: string;
+  noUnlockedRecipesHint: string;
+  toastRecipeUnlockedSingle: string;
+  toastRecipesUnlockedMulti: string;
   noCatalogItemsFound: string;
   patternPreviewTitle: string;
   shapelessRecipeLabel: string;
@@ -410,6 +415,11 @@ const DE_STRINGS: UIStrings = {
   catalogSearchPlaceholder: 'Item oder Block suchen…',
   craftableOnly: 'Herstellbar',
   noRecipesFound: 'Keine passenden Rezepte gefunden.',
+  recipesDiscoveredLabel: 'Entdeckt',
+  noUnlockedRecipesTitle: 'Noch keine Rezepte entdeckt',
+  noUnlockedRecipesHint: 'Sammle Holz, Stein oder andere Materialien, um neue Rezepte dauerhaft freizuschalten.',
+  toastRecipeUnlockedSingle: 'Neues Rezept freigeschaltet',
+  toastRecipesUnlockedMulti: 'neue Rezepte freigeschaltet',
   noCatalogItemsFound: 'Keine passenden Items gefunden.',
   patternPreviewTitle: 'Muster im Feld',
   shapelessRecipeLabel: 'Beliebige Anordnung',
@@ -690,6 +700,11 @@ const EN_STRINGS: UIStrings = {
   catalogSearchPlaceholder: 'Search items or blocks…',
   craftableOnly: 'Craftable',
   noRecipesFound: 'No matching recipes found.',
+  recipesDiscoveredLabel: 'Discovered',
+  noUnlockedRecipesTitle: 'No recipes discovered yet',
+  noUnlockedRecipesHint: 'Gather wood, stone, or other materials to permanently unlock new recipes.',
+  toastRecipeUnlockedSingle: 'New recipe unlocked',
+  toastRecipesUnlockedMulti: 'new recipes unlocked',
   noCatalogItemsFound: 'No matching items found.',
   patternPreviewTitle: 'Grid Pattern',
   shapelessRecipeLabel: 'Shapeless recipe',
@@ -1085,4 +1100,16 @@ export function getRecipeName(recipeId: string, lang: Language): string {
   if (!recipe) return recipeId;
   const outName = getItemName(recipe.output.itemId, lang);
   return recipe.output.count > 1 ? `${recipe.output.count}× ${outName}` : outName;
+}
+
+export function formatRecipesUnlockedToast(recipeIds: readonly string[], lang: Language): string | null {
+  if (!recipeIds || recipeIds.length === 0) return null;
+  const ui = getUI(lang);
+  if (recipeIds.length === 1) {
+    return `${ui.toastRecipeUnlockedSingle}: ${getRecipeName(recipeIds[0], lang)}`;
+  }
+  const first = getRecipeName(recipeIds[0], lang);
+  const second = getRecipeName(recipeIds[1], lang);
+  const preview = recipeIds.length > 2 ? `${first}, ${second} …` : `${first}, ${second}`;
+  return `+${recipeIds.length} ${ui.toastRecipesUnlockedMulti}: ${preview}`;
 }

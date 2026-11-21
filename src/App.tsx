@@ -14,7 +14,7 @@ import type {
   PlayState,
   TerraLithEngine,
 } from './game/engine';
-import { getQualityLabel, getUI } from './game/i18n';
+import { formatRecipesUnlockedToast, getQualityLabel, getUI } from './game/i18n';
 import {
   createInitialArmorSlots,
   createInitialInventory,
@@ -241,6 +241,13 @@ function TerraLithShell() {
   useEffect(() => {
     document.body.dataset.state = playState;
   }, [playState]);
+
+  // Keep gameplay inputs (including mouse-wheel hotbar scrolling) suspended while any UI overlay/modal or chat is open
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setInputSuspended(playState === 'playing' && (subModal !== 'none' || chatOpen));
+  }, [playState, subModal, chatOpen]);
 
   const persistCurrentGame = useCallback(() => {
     const engine = engineRef.current;
@@ -556,6 +563,12 @@ function TerraLithShell() {
                 setTelemetry((prev) =>
                   prev ? { ...prev, armor: sig.armor, armorDefense: sig.defense } : prev
                 );
+              } else if (sig.type === 'recipesUnlocked') {
+                setTelemetry((prev) =>
+                  prev ? { ...prev, unlockedRecipes: sig.unlockedRecipes } : prev
+                );
+                const toastText = formatRecipesUnlockedToast(sig.recipeIds, settingsRef.current.language);
+                if (toastText) showToast(toastText);
               } else if (sig.type === 'pointerLockChanged') {
                 setTelemetry((prev) => (prev ? { ...prev, pointerLocked: sig.locked } : prev));
               } else if (sig.type === 'toolBroken') {
@@ -1071,6 +1084,7 @@ function TerraLithShell() {
           <InventoryModal
             slots={currentSlots}
             armor={currentArmor}
+            unlockedRecipes={telemetry.unlockedRecipes}
             icons={icons}
             mode={telemetry.mode}
             language={lang}
@@ -1080,6 +1094,9 @@ function TerraLithShell() {
             onRenderCharacterPreview={(canvas, opts) => engineRef.current?.renderPlayerPreview(canvas, opts)}
             onUpdateSlots={handleUpdateSlots}
             onUpdateArmor={handleUpdateArmor}
+            onDiscoverItems={(itemIds, recipeIds) =>
+              engineRef.current?.unlockRecipesFromItems(itemIds, recipeIds)
+            }
             onDropItem={(slot) => engineRef.current?.dropItemStack(slot)}
             onPlayCraftSound={() => engineRef.current?.audio.playCraftSuccess()}
             onClose={() => {

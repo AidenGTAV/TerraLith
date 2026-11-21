@@ -18,6 +18,7 @@ import { clampVolume, DEFAULT_MASTER_VOLUME, normalizeAudioVolumes } from './aud
 import { normalizeKeyBindings } from './keybindings';
 import {
   createInitialArmorSlots,
+  sanitizeUnlockedRecipes,
   type ArmorSlots,
   type BlockMeta,
   type FurnaceState,
@@ -93,6 +94,7 @@ export interface SaveGameData {
   hotbarIndex: number;
   inventory: SlotArray;
   armor?: ArmorSlots;
+  unlockedRecipes?: string[];
   timeOfDay: number; // 0..1
   weather: {
     current: WeatherId;
@@ -204,6 +206,11 @@ export function loadGameFromStorage(storage?: Storage | null): SaveGameData | nu
       keyBindings: normalizeKeyBindings(parsed.settings?.keyBindings),
     };
     parsed.armor = { ...createInitialArmorSlots(), ...(parsed.armor || {}) };
+    if (Array.isArray(parsed.unlockedRecipes)) {
+      parsed.unlockedRecipes = sanitizeUnlockedRecipes(parsed.unlockedRecipes);
+    } else {
+      delete parsed.unlockedRecipes;
+    }
     parsed.playerProfile = { ...createDefaultProfile(), ...(parsed.playerProfile || {}) };
     parsed.directorStats = { ...createDefaultDirectorStats(), ...(parsed.directorStats || {}) };
     return parsed;
@@ -433,6 +440,10 @@ function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData 
   const mode: GameMode = parsed.mode === 'creative' ? 'creative' : 'survival';
   const role = normalizePlayerRole(parsed.role, mode);
   const customSpawn = sanitizeCustomSpawn(parsed.customSpawn);
+  const hasExplicitUnlocked = Array.isArray(parsed.unlockedRecipes);
+  const unlockedRecipes = hasExplicitUnlocked
+    ? sanitizeUnlockedRecipes(parsed.unlockedRecipes)
+    : undefined;
   return {
     ...parsed,
     mode,
@@ -446,6 +457,7 @@ function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData 
       keyBindings: normalizeKeyBindings(parsed.settings?.keyBindings),
     },
     armor: { ...createInitialArmorSlots(), ...(parsed.armor || {}) },
+    ...(unlockedRecipes !== undefined ? { unlockedRecipes } : {}),
     playerProfile: { ...createDefaultProfile(), ...(parsed.playerProfile || {}) },
     directorStats: { ...createDefaultDirectorStats(), ...(parsed.directorStats || {}) },
     ...(boats !== undefined ? { boats } : {}),

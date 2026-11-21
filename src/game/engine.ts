@@ -52,9 +52,12 @@ import {
   clampWeatherIntensity,
   cloneArmorSlots,
   cloneSlots,
+  collectItemIdsFromArmor,
+  collectItemIdsFromSlots,
   computeArmorDefense,
   computeBowShotParams,
   computeDayNightAtmosphere,
+  computeNewlyUnlockedRecipes,
   computeSunDirection,
   consumeItemById,
   consumeItemFromSlot,
@@ -88,6 +91,7 @@ import {
   normalizeCardinalFacing,
   pickWeatherIntensity,
   resolveSneakAxisMove,
+  sanitizeUnlockedRecipes,
   stepBoatPhysics,
   stepBowDraw,
   stepDrowningVitals,
@@ -263,6 +267,7 @@ export interface EngineTelemetry {
   hotbarIndex: number;
   slots: SlotArray;
   armor: ArmorSlots;
+  unlockedRecipes: string[];
   mode: GameMode;
   role: PlayerRole;
   cameraMode: 0 | 1 | 2;
@@ -282,6 +287,7 @@ export type EngineSignal =
   | { type: 'pointerLockChanged'; locked: boolean }
   | { type: 'inventoryChanged'; slots: SlotArray; hotbarIndex: number }
   | { type: 'armorChanged'; armor: ArmorSlots; defense: number }
+  | { type: 'recipesUnlocked'; recipeIds: string[]; unlockedRecipes: string[] }
   | { type: 'toolBroken'; itemName: string }
   | { type: 'armorBroken'; itemName: string }
   | { type: 'noArrows' }
@@ -457,6 +463,7 @@ export class TerraLithEngine {
   private hotbarIndex = 0;
   private slots: SlotArray = createInitialInventory();
   private armor: ArmorSlots = createInitialArmorSlots();
+  private unlockedRecipes: Set<string> = new Set();
 
   // Mining & Fall tracking
   private activeMineKey = '';
@@ -1120,6 +1127,7 @@ export class TerraLithEngine {
 
     this.slots = createInitialInventory();
     this.armor = createInitialArmorSlots();
+    this.unlockedRecipes = new Set();
     this.furnaces.clear();
     this.activeFurnaceKey = null;
     this.chests.clear();
@@ -1276,6 +1284,24 @@ export class TerraLithEngine {
     this.hotbarIndex = clamp(save.hotbarIndex, 0, 8);
     this.slots = save.inventory && save.inventory.length === 36 ? save.inventory : createInitialInventory();
     this.armor = save.armor ? cloneArmorSlots(save.armor) : createInitialArmorSlots();
+    if (Array.isArray(save.unlockedRecipes)) {
+      this.unlockedRecipes = new Set(sanitizeUnlockedRecipes(save.unlockedRecipes));
+    } else {
+      // Backfill legacy saves silently from existing player items, armor, chests, and furnaces
+      const legacyItems = new Set<string>([
+        ...collectItemIdsFromSlots(this.slots),
+        ...collectItemIdsFromArmor(this.armor),
+      ]);
+      for (const cSlots of this.chests.values()) {
+        for (const id of collectItemIdsFromSlots(cSlots)) legacyItems.add(id);
+      }
+      for (const fState of this.furnaces.values()) {
+        if (fState.input && fState.input.count > 0) legacyItems.add(fState.input.itemId);
+        if (fState.fuel && fState.fuel.count > 0) legacyItems.add(fState.fuel.itemId);
+        if (fState.output && fState.output.count > 0) legacyItems.add(fState.output.itemId);
+      }
+      this.unlockedRecipes = new Set(computeNewlyUnlockedRecipes([], legacyItems));
+    }
     this.timeOfDay = save.timeOfDay ?? 0.28;
     this.resetEatingState();
     this.resetBowState();
@@ -1351,6 +1377,7 @@ export class TerraLithEngine {
       hotbarIndex: this.hotbarIndex,
       inventory: this.slots,
       armor: cloneArmorSlots(this.armor),
+      unlockedRecipes: Array.from(this.unlockedRecipes),
       timeOfDay: this.timeOfDay,
       weather: {
         current: this.weather.currentId,
@@ -1532,6 +1559,10 @@ export class TerraLithEngine {
     this.gameMode = mode;
     if (mode !== 'creative') {
       this.flying = false;
+      this.unlockRecipesForItems(
+        [...collectItemIdsFromSlots(this.slots), ...collectItemIdsFromArmor(this.armor)],
+        { silent: true }
+      );
     } else {
       this.health = 20;
       this.hunger = 20;
@@ -1581,6 +1612,7 @@ export class TerraLithEngine {
       this.audio.playUIClick(1);
       this.syncHeldItemModel();
       this.emitInventorySignal();
+      this.unlockRecipesForItems([itemId]);
       this.pushTelemetryNow();
     }
     return { added, overflow: result.remaining };
@@ -1758,6 +1790,7 @@ export class TerraLithEngine {
     this.armor = cloneArmorSlots(nextArmor);
     updatePlayerArmorVisuals(this.playerRig, this.armor);
     this.emitArmorSignal();
+    this.unlockRecipesForItems(collectItemIdsFromArmor(this.armor));
     this.pushTelemetryNow();
   }
 
@@ -1883,6 +1916,33 @@ export class TerraLithEngine {
     this.slots = slots;
     this.syncHeldItemModel();
     this.emitInventorySignal();
+    this.unlockRecipesForItems(collectItemIdsFromSlots(this.slots));
+  }
+
+  public unlockRecipesFromItems(itemIds: string[], craftedRecipeIds?: string[]): string[] {
+    return this.unlockRecipesForItems(itemIds, { craftedRecipeIds });
+  }
+
+  private unlockRecipesForItems(
+    itemIds: Iterable<string>,
+    opts?: { craftedRecipeIds?: Iterable<string>; silent?: boolean }
+  ): string[] {
+    if (this.gameMode !== 'survival') return [];
+    const newlyUnlocked = computeNewlyUnlockedRecipes(
+      this.unlockedRecipes,
+      itemIds,
+      opts?.craftedRecipeIds
+    );
+    if (newlyUnlocked.length === 0) return [];
+    for (const rid of newlyUnlocked) {
+      this.unlockedRecipes.add(rid);
+    }
+    this.onStateSignal({
+      type: 'recipesUnlocked',
+      recipeIds: opts?.silent ? [] : newlyUnlocked,
+      unlockedRecipes: Array.from(this.unlockedRecipes),
+    });
+    return newlyUnlocked;
   }
 
   /**
@@ -2257,7 +2317,9 @@ export class TerraLithEngine {
   };
 
   private onWheel = (e: WheelEvent): void => {
-    if (this.playState !== 'playing') return;
+    if (this.playState !== 'playing' || this.inputSuspended) return;
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('[data-ui-modal], .voxel-scroll')) return;
     const dir = e.deltaY > 0 ? 1 : -1;
     this.setHotbarIndex((this.hotbarIndex + dir + 9) % 9);
   };
@@ -2596,6 +2658,7 @@ export class TerraLithEngine {
           this.slots = added.slots;
           this.syncHeldItemModel();
           this.emitInventorySignal();
+          this.unlockRecipesForItems(['arrow']);
           return true;
         }
         return false;
@@ -3615,6 +3678,7 @@ export class TerraLithEngine {
           this.audio.playUIClick(1);
           this.syncHeldItemModel();
           this.emitInventorySignal();
+          this.unlockRecipesForItems([d.itemId]);
         }
         if (remaining <= 0) {
           this.scene.remove(d.mesh);
@@ -4186,6 +4250,7 @@ export class TerraLithEngine {
             }
             this.syncHeldItemModel();
             this.emitInventorySignal();
+            this.unlockRecipesForItems(['water_bucket']);
           }
         }
       }
@@ -4214,6 +4279,7 @@ export class TerraLithEngine {
               this.slots = next;
               this.syncHeldItemModel();
               this.emitInventorySignal();
+              this.unlockRecipesForItems(['bucket']);
             }
           }
         }
@@ -5470,6 +5536,7 @@ export class TerraLithEngine {
       hotbarIndex: this.hotbarIndex,
       slots: this.slots,
       armor: cloneArmorSlots(this.armor),
+      unlockedRecipes: Array.from(this.unlockedRecipes),
       mode: this.gameMode,
       role: this.playerRole,
       cameraMode: this.cameraMode,
