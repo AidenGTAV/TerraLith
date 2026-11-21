@@ -1553,25 +1553,25 @@ test('flint drops from gravel, bow and arrows craft in 3x3 Werkbank, and bow bal
   assert.equal(craftedArrow.output?.itemId, 'arrow');
   assert.equal(craftedArrow.output?.count, 4);
 
-  // Bow recipe: 3x Sticks + 3x Wool (normal and mirrored) -> 1x Bow
+  // Bow recipe: 3x Sticks + 3x String (normal and mirrored) -> 1x Bow
   const bowGrid = [
-    null, { itemId: 'sticks', count: 1 }, { itemId: 'wool', count: 1 },
-    { itemId: 'sticks', count: 1 }, null, { itemId: 'wool', count: 1 },
-    null, { itemId: 'sticks', count: 1 }, { itemId: 'wool', count: 1 },
+    null, { itemId: 'sticks', count: 1 }, { itemId: 'string', count: 1 },
+    { itemId: 'sticks', count: 1 }, null, { itemId: 'string', count: 1 },
+    null, { itemId: 'sticks', count: 1 }, { itemId: 'string', count: 1 },
   ];
   assert.equal(matchCraftingRecipe(bowGrid, 3)?.id, 'craft_bow');
 
   const bowGridMirrored = [
-    { itemId: 'wool', count: 1 }, { itemId: 'sticks', count: 1 }, null,
-    { itemId: 'wool', count: 1 }, null, { itemId: 'sticks', count: 1 },
-    { itemId: 'wool', count: 1 }, { itemId: 'sticks', count: 1 }, null,
+    { itemId: 'string', count: 1 }, { itemId: 'sticks', count: 1 }, null,
+    { itemId: 'string', count: 1 }, null, { itemId: 'sticks', count: 1 },
+    { itemId: 'string', count: 1 }, { itemId: 'sticks', count: 1 }, null,
   ];
   assert.equal(matchCraftingRecipe(bowGridMirrored, 3)?.id, 'craft_bow');
 
   // Quick-craft bow & arrows, then consume arrows cleanly
   let slots = createInitialInventory();
   slots = addItemToInventory(slots, 'sticks', 4).slots;
-  slots = addItemToInventory(slots, 'wool', 3).slots;
+  slots = addItemToInventory(slots, 'string', 3).slots;
   slots = addItemToInventory(slots, 'flint', 1).slots;
   slots = addItemToInventory(slots, 'feather', 1).slots;
 

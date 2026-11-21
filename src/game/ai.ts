@@ -11,21 +11,25 @@ import {
   DROPPED_ITEM_DESPAWN_SEC,
   WATER_LEVEL,
 } from './constants';
-import { clamp, getBiomeBlend, getOceanBlend, hash2D } from './noise';
+import { clamp, getBiomeBlend, getBiomeIdAt, getOceanBlend, hash2D } from './noise';
 import {
   createAnimalRig,
   createBirdRig,
+  createCreeperRig,
   createDolphinRig,
   createFishRig,
   createSkeletonRig,
+  createSpiderRig,
   createTurtleEggClutchMesh,
   createTurtleRig,
+  createWolfRig,
   createZombieRig,
   type AnimalSpecies,
   type BirdSpecies,
   type CreatureRig,
   type FishSpecies,
   type SkeletonWeapon,
+  type WolfRigVisuals,
 } from './models';
 import {
   createBirdFlightState,
@@ -46,10 +50,14 @@ import {
 } from './turtle';
 import {
   CAVE_SPAWN_MAX_BLOCK_LIGHT,
+  canFeedAnimalItem,
+  canTameWolfItem,
   computeAnimalWaterMotion,
   computeHostileNightCap,
   findDarkCaveSpawnY,
   getSnowLayerHeight,
+  getWolfMeatHealAmount,
+  isSpiderHostileAt,
   resolveCreatureHorizontalStep,
 } from './rules';
 import { chunkKey, type VoxelWorld } from './world';
@@ -66,12 +74,26 @@ const _turtleSandCol = new THREE.Color(0xe5cd92);
 const _turtleShellCol = new THREE.Color(0xf4ecd6);
 const _turtleSplashCol = new THREE.Color(0xdbf0ff);
 
-export type AgentKind = 'animal' | 'zombie' | 'skeleton' | 'fish' | 'dolphin' | 'turtle' | 'bird';
+export type AgentKind =
+  | 'animal'
+  | 'zombie'
+  | 'skeleton'
+  | 'spider'
+  | 'creeper'
+  | 'wolf'
+  | 'fish'
+  | 'dolphin'
+  | 'turtle'
+  | 'bird';
 export type ZombieState = 'Dormant' | 'Wander' | 'Suspicious' | 'Investigate' | 'Hunt' | 'Siege' | 'Attack' | 'Retreat' | 'Burn';
 export type PackRole = 'none' | 'binder' | 'flanker' | 'rear';
 export type { SkeletonWeapon };
 
 function isHostileKind(kind: AgentKind): boolean {
+  return kind === 'zombie' || kind === 'skeleton' || kind === 'spider' || kind === 'creeper';
+}
+
+function isUndeadKind(kind: AgentKind): boolean {
   return kind === 'zombie' || kind === 'skeleton';
 }
 
@@ -124,10 +146,24 @@ export interface PersonalityTraits {
 export interface AIAgent {
   id: number;
   kind: AgentKind;
-  species: AnimalSpecies | FishSpecies | BirdSpecies | 'dolphin' | 'turtle' | 'zombie' | 'skeleton';
+  species: AnimalSpecies | FishSpecies | BirdSpecies | 'dolphin' | 'turtle' | 'zombie' | 'skeleton' | 'spider' | 'creeper' | 'wolf';
   skeletonWeapon?: SkeletonWeapon;
   bowDrawTimer: number;
   isBaby: boolean;
+  climbing?: boolean;
+  provokedUntil?: number;
+  fuseTimer?: number;
+  ignited?: boolean;
+  fuseSoundPlayed?: boolean;
+  tamed?: boolean;
+  sitting?: boolean;
+  collarColor?: string;
+  loveTimer?: number;
+  breedCooldown?: number;
+  growthTimer?: number;
+  combatTargetId?: number | null;
+  lastHeartEmit?: number;
+  detonated?: boolean;
   turtle?: TurtleLifecycleState;
   bird?: BirdFlightState;
   pos: THREE.Vector3;
@@ -674,10 +710,16 @@ export class AIManager {
   private auctionTimer = 0;
   private playerEstVel = new THREE.Vector3();
   private populatedWildlifeChunks = new Set<string>();
+  private populatedWolfChunks = new Set<string>();
   private populatedFishChunks = new Set<string>();
   private populatedDolphinChunks = new Set<string>();
   private populatedTurtleChunks = new Set<string>();
   private populatedBirdChunks = new Set<string>();
+
+  private currentSunElevation = 0.5;
+  private currentHeldItemId: string | null = null;
+  public onCreeperExplode?: (pos: THREE.Vector3, radius: number, agentId: number) => void;
+  public onBabyBorn?: (species: string) => void;
 
   // Performance telemetry for F3/F6
   public lastPerceptionMs = 0;
@@ -814,6 +856,11 @@ export class AIManager {
       if (a.playerFamiliarity > 0) {
         entry.playerFamiliarity = Math.round(a.playerFamiliarity * 100) / 100;
       }
+      if (a.tamed) entry.tamed = true;
+      if (a.sitting) entry.sitting = true;
+      if (a.collarColor) entry.collarColor = a.collarColor;
+      if (a.breedCooldown && a.breedCooldown > 0) entry.breedCooldown = Math.round(a.breedCooldown * 10) / 10;
+      if (a.growthTimer && a.growthTimer > 0) entry.growthTimer = Math.round(a.growthTimer * 10) / 10;
       if (a.kind === 'turtle' && a.turtle) {
         if (a.turtle.homeBeachPos) {
           entry.homeBeach = [
@@ -852,6 +899,12 @@ export class AIManager {
       } else if (m.kind === 'skeleton') {
         const weapon: SkeletonWeapon = m.skeletonWeapon === 'bow' || m.skeletonWeapon === 'sword' ? m.skeletonWeapon : 'bow';
         agent = this.spawnSkeleton(pos, weapon);
+      } else if (m.kind === 'spider') {
+        agent = this.spawnSpider(pos);
+      } else if (m.kind === 'creeper') {
+        agent = this.spawnCreeper(pos);
+      } else if (m.kind === 'wolf') {
+        agent = this.spawnWolf(pos, Boolean(m.isBaby), Boolean(m.tamed), Boolean(m.sitting));
       } else if (m.kind === 'fish') {
         const sp = validFish.has(m.species as FishSpecies) ? (m.species as FishSpecies) : 'cod';
         agent = this.spawnFish(sp, pos);
@@ -878,11 +931,19 @@ export class AIManager {
       if (typeof m.playerFamiliarity === 'number' && Number.isFinite(m.playerFamiliarity)) {
         agent.playerFamiliarity = clamp(m.playerFamiliarity, 0, 1);
       }
+      if (typeof m.collarColor === 'string') agent.collarColor = m.collarColor;
+      if (typeof m.breedCooldown === 'number' && Number.isFinite(m.breedCooldown) && m.breedCooldown > 0) {
+        agent.breedCooldown = m.breedCooldown;
+      }
+      if (typeof m.growthTimer === 'number' && Number.isFinite(m.growthTimer) && m.growthTimer > 0) {
+        agent.growthTimer = m.growthTimer;
+      }
 
       const cx = Math.floor(pos.x / CHUNK_SIZE);
       const cz = Math.floor(pos.z / CHUNK_SIZE);
       const ck = `${cx},${cz}`;
       if (agent.kind === 'animal') this.populatedWildlifeChunks.add(ck);
+      else if (agent.kind === 'wolf') this.populatedWolfChunks.add(ck);
       else if (agent.kind === 'fish') this.populatedFishChunks.add(ck);
       else if (agent.kind === 'dolphin') this.populatedDolphinChunks.add(ck);
       else if (agent.kind === 'turtle') this.populatedTurtleChunks.add(ck);
@@ -1376,6 +1437,7 @@ export class AIManager {
       species,
       bowDrawTimer: 0,
       isBaby,
+      growthTimer: isBaby ? AI_CONFIG.babyGrowthDurationSec : 0,
       pos: pos.clone(),
       vel: new THREE.Vector3(),
       yaw: Math.random() * Math.PI * 2,
@@ -1609,6 +1671,387 @@ export class AIManager {
     return agent;
   }
 
+  public spawnSpider(pos: THREE.Vector3): AIAgent {
+    const id = this.nextEntityId++;
+    const rig = createSpiderRig();
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const agent: AIAgent = {
+      id,
+      kind: 'spider',
+      species: 'spider',
+      bowDrawTimer: 0,
+      isBaby: false,
+      climbing: false,
+      provokedUntil: 0,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: 16,
+      maxHp: 16,
+      hunger: 1,
+      age: 0,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.65,
+        timidity: 0.1,
+        sociability: 0.25,
+        metabolism: 0.4,
+        stamina: 0.95,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0,
+      currentGoal: 'explore',
+      candidateGoal: 'explore',
+      candidateGoalTime: 0,
+      currentAction: 'wander',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Wander',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: Math.random() < 0.5 ? -1 : 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6,
+      blinkTimer: 99,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 8 + Math.random() * 14,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 0,
+      nextUtilityTick: 0,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnCreeper(pos: THREE.Vector3): AIAgent {
+    const id = this.nextEntityId++;
+    const rig = createCreeperRig();
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const agent: AIAgent = {
+      id,
+      kind: 'creeper',
+      species: 'creeper',
+      bowDrawTimer: 0,
+      isBaby: false,
+      fuseTimer: 0,
+      ignited: false,
+      fuseSoundPlayed: false,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: 20,
+      maxHp: 20,
+      hunger: 1,
+      age: 0,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.7,
+        timidity: 0.05,
+        sociability: 0.1,
+        metabolism: 0.3,
+        stamina: 0.85,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: 0,
+      currentGoal: 'explore',
+      candidateGoal: 'explore',
+      candidateGoalTime: 0,
+      currentAction: 'wander',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Wander',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: Math.random() < 0.5 ? -1 : 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6,
+      blinkTimer: 99,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 9999,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 0,
+      nextUtilityTick: 0,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  public spawnWolf(pos: THREE.Vector3, isBaby = false, tamed = false, sitting = false): AIAgent {
+    const id = this.nextEntityId++;
+    const rig = createWolfRig(isBaby, tamed);
+    rig.root.position.copy(pos);
+    this.scene.add(rig.root);
+
+    const maxHp = tamed ? 20 : 12;
+    const agent: AIAgent = {
+      id,
+      kind: 'wolf',
+      species: 'wolf',
+      bowDrawTimer: 0,
+      isBaby,
+      tamed,
+      sitting: tamed && sitting,
+      collarColor: '#dc2626',
+      provokedUntil: 0,
+      growthTimer: isBaby ? AI_CONFIG.babyGrowthDurationSec : 0,
+      combatTargetId: null,
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      yaw: Math.random() * Math.PI * 2,
+      hp: maxHp,
+      maxHp,
+      hunger: 0.3,
+      age: isBaby ? 0 : 40 + Math.random() * 140,
+      onGround: true,
+      burning: false,
+      rig,
+      traits: {
+        curiosity: 0.72,
+        timidity: 0.15,
+        sociability: 0.85,
+        metabolism: 0.45,
+        stamina: 0.95,
+      },
+      blackboard: {},
+      detection: 0,
+      lastKnownPlayerPos: null,
+      lastKnownPlayerTime: -999,
+      memoryRing: [],
+      dangerMap: [],
+      pathCache: new Map(),
+      playerFamiliarity: tamed ? 1 : 0.2,
+      currentGoal: tamed ? (sitting ? 'sit' : 'wolf_follow') : 'wander',
+      candidateGoal: tamed ? (sitting ? 'sit' : 'wolf_follow') : 'wander',
+      candidateGoalTime: 0,
+      currentAction: tamed ? (sitting ? 'sit' : 'wolf_follow') : 'wander',
+      actionCommitUntil: 0,
+      htnQueue: [],
+      zombieState: 'Wander',
+      packRole: 'none',
+      tacticPenalty: {},
+      path: [],
+      pathIndex: 0,
+      lastPathGoal: null,
+      lastPathWorldVer: 0,
+      stuckTimer: 0,
+      lastProgressPos: pos.clone(),
+      attackCooldown: 0,
+      attackWindup: 0,
+      lungeCooldown: 0,
+      lastRallyTime: -999,
+      strafeTimer: 0,
+      strafeDir: 1,
+      digProgress: 0,
+      digTarget: null,
+      pillarBlocks: 0,
+      enclosedTimer: 0,
+      panicUntil: 0,
+      sleepPhase: false,
+      eggTimer: 0,
+      walkPhase: Math.random() * 6,
+      blinkTimer: 2 + Math.random() * 4,
+      blinking: 0,
+      eatAnimTimer: 0,
+      hitFlashTimer: 0,
+      callAnimTimer: 0,
+      nextCallTime: this.simTime + 8 + Math.random() * 14,
+      dead: false,
+      deathTimer: 0,
+      nextPerceptionTick: 0,
+      nextUtilityTick: 0,
+    };
+    this.agents.push(agent);
+    return agent;
+  }
+
+  private spawnRandomHostile(pos: THREE.Vector3): AIAgent {
+    const r = Math.random();
+    if (r < AI_CONFIG.spiderSpawnWeight) {
+      return this.spawnSpider(pos);
+    }
+    if (r < AI_CONFIG.spiderSpawnWeight + AI_CONFIG.creeperSpawnWeight) {
+      return this.spawnCreeper(pos);
+    }
+    if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
+      return this.spawnSkeleton(pos);
+    }
+    return this.spawnZombie(pos);
+  }
+
+  public hasHostilesNear(pos: THREE.Vector3, radius = 8): boolean {
+    const rSq = radius * radius;
+    for (const a of this.agents) {
+      if (a.dead) continue;
+      if (a.pos.distanceToSquared(pos) > rSq) continue;
+      if (a.kind === 'zombie' || a.kind === 'skeleton' || a.kind === 'creeper') {
+        return true;
+      }
+      if (a.kind === 'spider') {
+        const sheltered = !this.world.isSkyExposed(a.pos.x, a.pos.y + 0.5, a.pos.z);
+        if (isSpiderHostileAt(this.currentSunElevation, a.provokedUntil ?? 0, this.simTime, sheltered)) {
+          return true;
+        }
+      }
+      if (a.kind === 'wolf' && !a.tamed && (a.provokedUntil ?? 0) > this.simTime) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public notifyPlayerCombat(targetAgentId: number | null): void {
+    if (targetAgentId === null) return;
+    const target = this.agents.find((x) => x.id === targetAgentId && !x.dead);
+    if (!target || target.kind === 'creeper') return; // Wolves avoid triggering Creeper explosions
+    if (target.kind === 'wolf' && target.tamed) return;
+    for (const w of this.agents) {
+      if (w.dead || w.kind !== 'wolf' || !w.tamed || w.sitting) continue;
+      if (w.pos.distanceTo(target.pos) <= 24) {
+        w.combatTargetId = target.id;
+        w.htnQueue = [];
+      }
+    }
+  }
+
+  public interactWithAgent(
+    agent: AIAgent,
+    heldItemId: string | null
+  ): {
+    handled: boolean;
+    consumeItem: boolean;
+    toastKey?: 'toastWolfTamed' | 'toastWolfSit' | 'toastWolfFollow' | 'toastWolfHealed' | 'toastAnimalLove';
+  } {
+    if (agent.dead) return { handled: false, consumeItem: false };
+
+    if (agent.kind === 'wolf') {
+      if (!agent.tamed) {
+        if (!canTameWolfItem(heldItemId)) return { handled: false, consumeItem: false };
+        if (Math.random() < AI_CONFIG.wolfTameChance) {
+          agent.tamed = true;
+          agent.sitting = false;
+          agent.provokedUntil = 0;
+          agent.maxHp = 20;
+          agent.hp = 20;
+          agent.collarColor = '#dc2626';
+          agent.playerFamiliarity = 1;
+          agent.htnQueue = [];
+          this.particles.spawnHearts(agent.pos.x, agent.pos.y + 0.9, agent.pos.z, 7);
+          this.audio.playHeartChime(agent.pos);
+          this.audio.playWolfBark(agent.pos, false);
+          return { handled: true, consumeItem: true, toastKey: 'toastWolfTamed' };
+        }
+        this.particles.spawnSmokePuffs(agent.pos.x, agent.pos.y + 0.85, agent.pos.z, 5);
+        this.audio.playWolfWhine(agent.pos);
+        return { handled: true, consumeItem: true };
+      }
+
+      // Tamed wolf: meat heals or enters love mode
+      const healAmt = getWolfMeatHealAmount(heldItemId);
+      if (healAmt > 0) {
+        if (agent.hp < agent.maxHp - 0.1) {
+          agent.hp = Math.min(agent.maxHp, agent.hp + healAmt);
+          this.particles.spawnHearts(agent.pos.x, agent.pos.y + 0.9, agent.pos.z, 5);
+          this.audio.playHeartChime(agent.pos);
+          return { handled: true, consumeItem: true, toastKey: 'toastWolfHealed' };
+        }
+        if (!agent.isBaby && !(agent.breedCooldown && agent.breedCooldown > 0) && !(agent.loveTimer && agent.loveTimer > 0)) {
+          agent.loveTimer = AI_CONFIG.animalLoveDurationSec;
+          agent.lastHeartEmit = 0;
+          this.particles.spawnHearts(agent.pos.x, agent.pos.y + 0.9, agent.pos.z, 6);
+          this.audio.playHeartChime(agent.pos);
+          return { handled: true, consumeItem: true, toastKey: 'toastAnimalLove' };
+        }
+      }
+
+      // Toggle sit / follow
+      agent.sitting = !agent.sitting;
+      agent.combatTargetId = null;
+      agent.path = [];
+      agent.htnQueue = [];
+      this.audio.playWolfBark(agent.pos, false);
+      return { handled: true, consumeItem: false, toastKey: agent.sitting ? 'toastWolfSit' : 'toastWolfFollow' };
+    }
+
+    if (agent.kind === 'animal' && canFeedAnimalItem(agent.species, heldItemId)) {
+      if (agent.isBaby || (agent.breedCooldown && agent.breedCooldown > 0) || (agent.loveTimer && agent.loveTimer > 0)) {
+        return { handled: false, consumeItem: false };
+      }
+      agent.loveTimer = AI_CONFIG.animalLoveDurationSec;
+      agent.lastHeartEmit = 0;
+      agent.panicUntil = 0;
+      agent.playerFamiliarity = clamp(agent.playerFamiliarity + 0.35, 0, 1);
+      agent.htnQueue = [];
+      this.particles.spawnHearts(agent.pos.x, agent.pos.y + 0.95, agent.pos.z, 6);
+      this.audio.playHeartChime(agent.pos);
+      this.audio.playAnimalSound(agent.species as AnimalSpecies, agent.pos, false);
+      return { handled: true, consumeItem: true, toastKey: 'toastAnimalLove' };
+    }
+
+    return { handled: false, consumeItem: false };
+  }
+
   public spawnDroppedItem(
     itemId: string,
     count: number,
@@ -1704,9 +2147,28 @@ export class AIManager {
           }
         }
       }
+    } else if (agent.kind === 'wolf') {
+      if (agent.tamed) {
+        this.audio.playWolfWhine(agent.pos);
+      } else if (isPlayer) {
+        agent.provokedUntil = this.simTime + 38;
+        agent.detection = 1.0;
+        agent.lastKnownPlayerPos = attackerPos.clone();
+        agent.lastKnownPlayerTime = this.simTime;
+        this.audio.playWolfBark(agent.pos, true);
+        // Rally nearby wild packmates
+        for (const other of this.agents) {
+          if (other.id !== agent.id && other.kind === 'wolf' && !other.tamed && !other.dead && other.pos.distanceTo(agent.pos) < 15) {
+            other.provokedUntil = this.simTime + 38;
+            other.detection = 1.0;
+            other.lastKnownPlayerPos = attackerPos.clone();
+            other.lastKnownPlayerTime = this.simTime;
+          }
+        }
+      }
     } else {
-      // Zombie / Skeleton post-hit strafe dodge + alert
-      agent.strafeTimer = 0.55;
+      // Hostiles: Zombie / Skeleton / Spider / Creeper
+      agent.strafeTimer = agent.kind === 'creeper' ? 0.25 : 0.55;
       agent.strafeDir = Math.random() < 0.5 ? -1 : 1;
       agent.detection = 1.0;
       agent.lastKnownPlayerPos = attackerPos.clone();
@@ -1714,11 +2176,15 @@ export class AIManager {
       if (agent.kind === 'skeleton') {
         agent.bowDrawTimer = Math.max(0, agent.bowDrawTimer - 0.35);
         this.audio.playSkeletonRattle(agent.pos);
-      } else {
+      } else if (agent.kind === 'spider') {
+        agent.provokedUntil = this.simTime + 45;
+        this.audio.playSpiderHiss(agent.pos);
+      } else if (agent.kind === 'zombie') {
         this.rallyNearbyZombies(agent, attackerPos);
       }
       if (isPlayer) {
         this.directorStats.lastFightAgoSec = 0;
+        this.notifyPlayerCombat(agent.id);
       }
     }
 
@@ -1726,8 +2192,9 @@ export class AIManager {
       agent.dead = true;
       agent.deathTimer = 0.45;
       if (isPlayer) {
-        if (agent.kind === 'zombie') this.playerProfile.zombiesKilled++;
-        else if (agent.kind === 'skeleton') {
+        if (agent.kind === 'zombie' || agent.kind === 'spider' || agent.kind === 'creeper') {
+          this.playerProfile.zombiesKilled++;
+        } else if (agent.kind === 'skeleton') {
           this.playerProfile.skeletonsKilled = (this.playerProfile.skeletonsKilled ?? 0) + 1;
         } else {
           this.playerProfile.animalsKilled++;
@@ -1759,9 +2226,12 @@ export class AIManager {
     createItemMeshFn: (itemId: string) => THREE.Group,
     onDamagePlayer: (dmg: number, sourcePos: THREE.Vector3) => void,
     playerInBoat = false,
-    onShootArrow?: (origin: THREE.Vector3, dir: THREE.Vector3, speed: number, damage: number, agentId: number) => void
+    onShootArrow?: (origin: THREE.Vector3, dir: THREE.Vector3, speed: number, damage: number, agentId: number) => void,
+    heldItemId: string | null = null
   ): void {
     this.simTime += dt;
+    this.currentSunElevation = sunElevation;
+    this.currentHeldItemId = heldItemId;
     this.directorStats.lastFightAgoSec += dt;
 
     // 1. Update player scent trail & smoothed velocity estimate every 0.2s
@@ -1880,6 +2350,11 @@ export class AIManager {
         this.agents.splice(i, 1);
         continue;
       }
+      if (a.kind === 'wolf' && !a.tamed && distP > 96) {
+        this.removeAgentScene(a);
+        this.agents.splice(i, 1);
+        continue;
+      }
       if (a.kind === 'fish') {
         if (distP > 72) {
           this.removeAgentScene(a);
@@ -1920,7 +2395,11 @@ export class AIManager {
         continue;
       }
 
-      this.updateLocomotionAndAnim(a, dt, playerPos, isDawnOrDay, createItemMeshFn);
+      this.updateLocomotionAndAnim(a, dt, playerPos, isDawnOrDay, isCreative, createItemMeshFn);
+      if (a.detonated) {
+        this.removeAgentScene(a);
+        this.agents.splice(i, 1);
+      }
     }
 
     // 10. Dropped Item Physics, Despawn Timer (~3 min) & Magnetic Pickup (handled in GameEngine)
@@ -2087,11 +2566,17 @@ export class AIManager {
     const turtleCap = Math.round(AI_CONFIG.maxTurtles * (renderScale < 0.8 ? 0.75 : 1.0));
     const birdAgents = this.agents.filter((a) => a.kind === 'bird' && !a.dead);
     const birdCap = Math.round(AI_CONFIG.maxBirds * (renderScale < 0.8 ? 0.75 : 1.0));
+    const wolfAgents = this.agents.filter((a) => a.kind === 'wolf' && !a.dead);
 
-    // Prune unloaded chunks from wildlife/fish/dolphin/turtle/bird memory so revisiting areas later repopulates cleanly
+    // Prune unloaded chunks from wildlife/wolf/fish/dolphin/turtle/bird memory so revisiting areas later repopulates cleanly
     for (const cKey of this.populatedWildlifeChunks) {
       if (!this.world.chunks.has(cKey)) {
         this.populatedWildlifeChunks.delete(cKey);
+      }
+    }
+    for (const cKey of this.populatedWolfChunks) {
+      if (!this.world.chunks.has(cKey)) {
+        this.populatedWolfChunks.delete(cKey);
       }
     }
     for (const cKey of this.populatedFishChunks) {
@@ -2223,6 +2708,27 @@ export class AIManager {
       }
     }
 
+    // Populate Taiga & Birch Forest chunks with wild Wolf packs (2-3 wolves)
+    for (const chunk of this.world.chunks.values()) {
+      if (!chunk.generated || this.populatedWolfChunks.has(chunk.key)) continue;
+      this.populatedWolfChunks.add(chunk.key);
+      if (wolfAgents.length >= AI_CONFIG.maxWolves) continue;
+      const cxMid = chunk.cx * CHUNK_SIZE + 8;
+      const czMid = chunk.cz * CHUNK_SIZE + 8;
+      const biome = getBiomeIdAt(cxMid, czMid, this.world.seed);
+      if (biome !== 'taiga' && biome !== 'birch_forest') continue;
+      if (hash2D(chunk.cx, chunk.cz, this.world.seed + 9377) >= (biome === 'taiga' ? 0.34 : 0.2)) continue;
+      const packCount = 2 + (hash2D(chunk.cx + 3, chunk.cz - 2, this.world.seed + 9391) < 0.45 ? 1 : 0);
+      for (let k = 0; k < packCount && wolfAgents.length < AI_CONFIG.maxWolves; k++) {
+        const wx = cxMid + (k === 0 ? 0.5 : (Math.random() - 0.5) * 6);
+        const wz = czMid + (k === 0 ? 0.5 : (Math.random() - 0.5) * 6);
+        const sy = this.world.getSurfaceY(wx, wz);
+        if (sy <= WATER_LEVEL + 1 || this.world.isWater(wx, sy, wz)) continue;
+        const w = this.spawnWolf(new THREE.Vector3(wx, sy, wz), false, false, false);
+        wolfAgents.push(w);
+      }
+    }
+
     this.spawnCheckTimer -= dt;
     if (this.spawnCheckTimer <= 0) {
       this.spawnCheckTimer =
@@ -2269,11 +2775,7 @@ export class AIManager {
             const dist3D = spawnPt.distanceTo(playerPos);
             if (dist3D < 11 || dist3D > 42) continue;
 
-            if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
-              this.spawnSkeleton(spawnPt);
-            } else {
-              this.spawnZombie(spawnPt);
-            }
+            this.spawnRandomHostile(spawnPt);
             const sec = ((Math.round((ang / (Math.PI * 2)) * 8) % 8) + 8) % 8;
             this.directorStats.sectorHeat[sec] += 1.0;
             this.directorStats.totalSpawns++;
@@ -2316,11 +2818,7 @@ export class AIManager {
             darkEnough &&
             (isNight || !this.world.isSkyExposed(sx, sy, sz))
           ) {
-            if (Math.random() < AI_CONFIG.skeletonSpawnChance) {
-              this.spawnSkeleton(new THREE.Vector3(sx, sy, sz));
-            } else {
-              this.spawnZombie(new THREE.Vector3(sx, sy, sz));
-            }
+            this.spawnRandomHostile(new THREE.Vector3(sx, sy, sz));
             this.directorStats.sectorHeat[bestSector] += 1.0;
             this.directorStats.totalSpawns++;
           }
@@ -2512,8 +3010,8 @@ export class AIManager {
       }
     }
 
-    // Sun exposure check for Zombies
-    const sunExposed = isDawnOrDay && this.world.isSkyExposed(a.pos.x, a.pos.y + 1.5, a.pos.z);
+    // Sun exposure check for Undead only (Zombies & Skeletons; Spiders & Creepers do not burn)
+    const sunExposed = isUndeadKind(a.kind) && isDawnOrDay && this.world.isSkyExposed(a.pos.x, a.pos.y + 1.5, a.pos.z);
     a.blackboard.sun_exposed = { value: sunExposed, confidence: 1, timestamp: now, source: 'self' };
     a.blackboard.self_hp = { value: a.hp / a.maxHp, confidence: 1, timestamp: now, source: 'self' };
     a.blackboard.has_los = { value: hasLos, confidence: 1, timestamp: now, source: 'vision' };
@@ -2534,7 +3032,16 @@ export class AIManager {
 
     if (a.kind === 'animal') {
       a.hunger = clamp(a.hunger + a.traits.metabolism * 0.015, 0, 1);
-      const fleeThreat = a.panicUntil > now ? 1.0 : (!isCreative && dist < (8.5 * (1 - a.playerFamiliarity * 0.55) * a.traits.timidity + 3.0) ? 0.65 : 0);
+      const holdingFood = !isCreative && dist < 10.5 && canFeedAnimalItem(a.species, this.currentHeldItemId);
+      const inLove = Boolean(a.loveTimer && a.loveTimer > 0);
+      const fleeThreat =
+        a.panicUntil > now
+          ? 1.0
+          : holdingFood || inLove
+            ? 0
+            : !isCreative && dist < 8.5 * (1 - a.playerFamiliarity * 0.55) * a.traits.timidity + 3.0
+              ? 0.65
+              : 0;
 
       // Find herd centroid
       let herdCount = 0;
@@ -2552,6 +3059,8 @@ export class AIManager {
 
       const scores: Record<string, number> = {
         flee: fleeThreat * a.traits.timidity * 1.45,
+        breed: inLove && a.panicUntil <= now ? 1.85 : 0,
+        follow_food: holdingFood && a.panicUntil <= now ? 1.55 : 0,
         graze: a.hunger * (isDawnOrDay ? 1.0 : 0.25) * (1 - fleeThreat) * 0.9,
         sleep: (isNight ? 0.95 : 0.05) * (1 - fleeThreat) * 0.88,
         regroup: clamp(herdDist / AI_CONFIG.herdCohesionRadius, 0, 1.2) * a.traits.sociability * (1 - fleeThreat * 0.3),
@@ -2567,11 +3076,12 @@ export class AIManager {
         }
       }
 
-      if (now >= a.actionCommitUntil || bestAct === 'flee') {
+      const immediateAnimal = bestAct === 'flee' || bestAct === 'breed' || bestAct === 'follow_food';
+      if (now >= a.actionCommitUntil || immediateAnimal) {
         if (bestAct !== a.candidateGoal) {
           a.candidateGoal = bestAct;
           a.candidateGoalTime = now;
-        } else if (now - a.candidateGoalTime >= AI_CONFIG.goalSwitchHysteresisSec || bestAct === 'flee') {
+        } else if (now - a.candidateGoalTime >= AI_CONFIG.goalSwitchHysteresisSec || immediateAnimal) {
           if (a.currentAction !== bestAct) {
             a.currentAction = bestAct;
             a.currentGoal = bestAct;
@@ -2584,13 +3094,65 @@ export class AIManager {
       return;
     }
 
-    // HOSTILE UTILITY (ZOMBIE & SKELETON) (§10.4)
+    if (a.kind === 'wolf') {
+      let nextAct = 'wander';
+      if (a.tamed) {
+        if (a.sitting) {
+          nextAct = 'sit';
+        } else if (a.loveTimer && a.loveTimer > 0) {
+          nextAct = 'breed';
+        } else {
+          const target = a.combatTargetId ? this.agents.find((x) => x.id === a.combatTargetId && !x.dead && x.kind !== 'creeper') : null;
+          if (target && target.pos.distanceTo(a.pos) <= 24) {
+            nextAct = 'wolf_attack';
+          } else {
+            a.combatTargetId = null;
+            nextAct = dist > 4.2 ? 'wolf_follow' : 'wander';
+          }
+        }
+      } else {
+        const provoked = (a.provokedUntil ?? 0) > now && !isCreative;
+        if (provoked) {
+          nextAct = dist <= AI_CONFIG.zombieAttackRange + 0.35 ? 'attack' : 'chase';
+          a.zombieState = nextAct === 'attack' ? 'Attack' : 'Hunt';
+        } else if (!isCreative && dist < 10.5 && canTameWolfItem(this.currentHeldItemId)) {
+          nextAct = 'follow_food';
+          a.zombieState = 'Wander';
+        } else {
+          nextAct = 'wander';
+          a.zombieState = 'Wander';
+        }
+      }
+      if (a.currentAction !== nextAct) {
+        a.currentAction = nextAct;
+        a.currentGoal = nextAct;
+        a.htnQueue = [];
+      }
+      return;
+    }
+
+    // HOSTILE UTILITY (ZOMBIE, SKELETON, SPIDER, CREEPER) (§10.4)
     const sunExposed = Boolean(a.blackboard.sun_exposed?.value);
     const hasLos = Boolean(a.blackboard.has_los?.value);
     const soundConf = a.blackboard.sound_node?.confidence ?? 0;
     const scentConf = a.blackboard.scent_trail?.confidence ?? 0;
     const memAge = now - a.lastKnownPlayerTime;
     const hasRecentMem = a.lastKnownPlayerPos !== null && memAge < AI_CONFIG.zombieSearchDurationSec;
+
+    if (a.kind === 'spider') {
+      const sheltered = !this.world.isSkyExposed(a.pos.x, a.pos.y + 0.5, a.pos.z);
+      const spiderHostile = isSpiderHostileAt(this.currentSunElevation, a.provokedUntil ?? 0, now, sheltered);
+      if (!spiderHostile) {
+        a.detection = 0;
+        if (a.currentAction !== 'wander') {
+          a.currentAction = 'wander';
+          a.currentGoal = 'wander';
+          a.zombieState = 'Wander';
+          a.htnQueue = [];
+        }
+        return;
+      }
+    }
 
     if (sunExposed) {
       a.enclosedTimer = 0;
@@ -2602,6 +3164,7 @@ export class AIManager {
     }
 
     const isBowSkeleton = a.kind === 'skeleton' && a.skeletonWeapon === 'bow';
+    const isCreeper = a.kind === 'creeper';
     const scores: Record<string, number> = isBowSkeleton
       ? {
           seek_shade: sunExposed ? 1.85 : 0,
@@ -2620,9 +3183,9 @@ export class AIManager {
       : {
           seek_shade: sunExposed ? 1.85 : 0,
           siege: !isCreative && a.kind === 'zombie' && a.enclosedTimer >= AI_CONFIG.zombieSiegeDelaySec ? 1.35 : 0,
-          attack: !isCreative && dist <= AI_CONFIG.zombieAttackRange + 0.3 && hasLos ? 1.55 : 0,
-          flank: !isCreative && a.packRole === 'flanker' && dist > 6 && (hasLos || hasRecentMem) ? 1.28 : 0,
-          chase: !isCreative && (a.detection > 0.35 || hasLos || soundConf > 0.6) ? 1.15 * Math.max(a.detection, soundConf) : 0,
+          attack: !isCreative && !isCreeper && dist <= AI_CONFIG.zombieAttackRange + 0.3 && hasLos ? 1.55 : 0,
+          flank: !isCreative && a.kind === 'zombie' && a.packRole === 'flanker' && dist > 6 && (hasLos || hasRecentMem) ? 1.28 : 0,
+          chase: !isCreative && (a.detection > 0.35 || hasLos || soundConf > 0.6) ? 1.2 * Math.max(a.detection, soundConf, hasLos ? 0.85 : 0) : 0,
           investigate: !isCreative && (hasRecentMem || soundConf > 0.25 || scentConf > 0.2) ? 0.78 : 0,
           wander: 0.22,
         };
@@ -2686,6 +3249,28 @@ export class AIManager {
     }
 
     // Execute current HTN task
+    if (task.name === 'SitStay') {
+      return;
+    }
+
+    if (task.name === 'WolfAttackTarget') {
+      const target = a.combatTargetId ? this.agents.find((x) => x.id === a.combatTargetId && !x.dead) : null;
+      if (!target || target.kind === 'creeper') {
+        a.combatTargetId = null;
+        a.htnQueue.shift();
+        return;
+      }
+      const distT = a.pos.distanceTo(target.pos);
+      if (distT <= 2.15 && a.attackCooldown <= 0) {
+        a.attackCooldown = 0.85;
+        a.callAnimTimer = 0.25;
+        this.audio.playWolfBark(a.pos, true);
+        this.damageAgent(target, 4.5, a.pos, false);
+        return;
+      }
+      task.targetPos = target.pos.clone();
+    }
+
     if (task.name === 'AttackPlayer') {
       const dist = a.pos.distanceTo(playerPos);
       const isSwordSkeleton = a.kind === 'skeleton' && a.skeletonWeapon === 'sword';
@@ -2693,9 +3278,17 @@ export class AIManager {
         a.attackWindup -= dt;
         if (a.attackWindup <= 0) {
           if (dist <= AI_CONFIG.zombieAttackRange + 0.85) {
-            a.attackCooldown = isSwordSkeleton ? 0.9 : AI_CONFIG.zombieAttackCooldownSec;
+            a.attackCooldown = isSwordSkeleton ? 0.9 : a.kind === 'spider' ? 0.85 : AI_CONFIG.zombieAttackCooldownSec;
             a.callAnimTimer = 0.24;
-            onDamagePlayer(isSwordSkeleton ? AI_CONFIG.skeletonSwordDamage : 3.5, a.pos);
+            const dmg = isSwordSkeleton
+              ? AI_CONFIG.skeletonSwordDamage
+              : a.kind === 'spider'
+                ? 2.5
+                : 3.5;
+            onDamagePlayer(dmg, a.pos);
+            if (isHostileKind(a.kind)) {
+              this.notifyPlayerCombat(a.id);
+            }
             a.tacticPenalty.attack = this.simTime + 2.0;
           } else {
             a.htnQueue.shift();
@@ -2705,10 +3298,14 @@ export class AIManager {
       }
       if (dist <= AI_CONFIG.zombieAttackRange + 0.35 && a.attackCooldown <= 0) {
         // Begin visible overhead strike windup telegraph
-        a.attackWindup = isSwordSkeleton ? 0.24 : 0.28;
+        a.attackWindup = isSwordSkeleton ? 0.24 : a.kind === 'spider' ? 0.18 : 0.28;
         a.callAnimTimer = 0.32;
         if (a.kind === 'skeleton') {
           this.audio.playSkeletonRattle(a.pos);
+        } else if (a.kind === 'spider') {
+          this.audio.playSpiderHiss(a.pos);
+        } else if (a.kind === 'wolf') {
+          this.audio.playWolfBark(a.pos, true);
         } else {
           this.audio.playZombieGrowl(a.pos);
         }
@@ -2819,6 +3416,29 @@ export class AIManager {
   private buildHTNPlan(a: AIAgent, playerPos: THREE.Vector3, playerLookDir: THREE.Vector3, _isDawnOrDay: boolean): HTNTask[] {
     const now = this.simTime;
     if (a.kind === 'animal') {
+      if (a.currentAction === 'breed') {
+        let mate: AIAgent | null = null;
+        let bestD = 16;
+        for (const other of this.agents) {
+          if (other.id !== a.id && other.kind === 'animal' && other.species === a.species && !other.dead && !other.isBaby && (other.loveTimer ?? 0) > 0) {
+            const d = other.pos.distanceTo(a.pos);
+            if (d < bestD) {
+              bestD = d;
+              mate = other;
+            }
+          }
+        }
+        if (mate) {
+          return [{ name: 'SeekMate', targetPos: mate.pos.clone(), precondition: () => (a.loveTimer ?? 0) > 0, startedAt: now }];
+        }
+      }
+      if (a.currentAction === 'follow_food') {
+        const toP = new THREE.Vector3().subVectors(playerPos, a.pos).setY(0);
+        const d = toP.length();
+        const stopPt = d > 2.4 ? playerPos.clone().addScaledVector(toP.normalize(), -2.0) : a.pos.clone();
+        stopPt.y = this.world.getSurfaceY(stopPt.x, stopPt.z);
+        return [{ name: 'FollowFood', targetPos: stopPt, precondition: () => canFeedAnimalItem(a.species, this.currentHeldItemId), startedAt: now }];
+      }
       if (a.currentAction === 'flee') {
         const away = new THREE.Vector3().subVectors(a.pos, playerPos).setY(0);
         if (away.lengthSq() < 0.01) away.set(1, 0, 0);
@@ -2880,6 +3500,55 @@ export class AIManager {
         if (target) {
           return [{ name: 'FollowKin', targetPos: target.pos.clone(), precondition: () => true, startedAt: now }];
         }
+      }
+      const wx = Math.floor(a.pos.x + (Math.random() - 0.5) * 14);
+      const wz = Math.floor(a.pos.z + (Math.random() - 0.5) * 14);
+      return [{ name: 'WanderMove', targetPos: new THREE.Vector3(wx + 0.5, this.world.getSurfaceY(wx, wz), wz + 0.5), precondition: () => true, startedAt: now }];
+    }
+
+    if (a.kind === 'wolf') {
+      if (a.currentAction === 'sit') {
+        return [{ name: 'SitStay', precondition: () => Boolean(a.tamed && a.sitting), startedAt: now }];
+      }
+      if (a.currentAction === 'breed') {
+        let mate: AIAgent | null = null;
+        let bestD = 16;
+        for (const other of this.agents) {
+          if (other.id !== a.id && other.kind === 'wolf' && other.tamed && !other.dead && !other.isBaby && (other.loveTimer ?? 0) > 0) {
+            const d = other.pos.distanceTo(a.pos);
+            if (d < bestD) {
+              bestD = d;
+              mate = other;
+            }
+          }
+        }
+        if (mate) {
+          return [{ name: 'SeekMate', targetPos: mate.pos.clone(), precondition: () => (a.loveTimer ?? 0) > 0, startedAt: now }];
+        }
+      }
+      if (a.currentAction === 'wolf_attack') {
+        const target = a.combatTargetId ? this.agents.find((x) => x.id === a.combatTargetId && !x.dead) : null;
+        if (target) {
+          return [{ name: 'WolfAttackTarget', targetPos: target.pos.clone(), precondition: () => !target.dead, startedAt: now }];
+        }
+      }
+      if (a.currentAction === 'wolf_follow') {
+        const offAng = (a.id % 5) * 1.1;
+        const followPt = new THREE.Vector3(playerPos.x + Math.cos(offAng) * 2.4, playerPos.y, playerPos.z + Math.sin(offAng) * 2.4);
+        followPt.y = this.world.getSurfaceY(followPt.x, followPt.z);
+        return [{ name: 'FollowOwner', targetPos: followPt, precondition: () => Boolean(a.tamed && !a.sitting), startedAt: now }];
+      }
+      if (a.currentAction === 'follow_food') {
+        const toP = new THREE.Vector3().subVectors(playerPos, a.pos).setY(0);
+        const stopPt = toP.length() > 2.5 ? playerPos.clone().addScaledVector(toP.normalize(), -2.2) : a.pos.clone();
+        stopPt.y = this.world.getSurfaceY(stopPt.x, stopPt.z);
+        return [{ name: 'FollowFood', targetPos: stopPt, precondition: () => canTameWolfItem(this.currentHeldItemId), startedAt: now }];
+      }
+      if (a.currentAction === 'attack') {
+        return [{ name: 'AttackPlayer', precondition: () => a.pos.distanceTo(playerPos) <= AI_CONFIG.zombieAttackRange + 0.6, startedAt: now }];
+      }
+      if (a.currentAction === 'chase') {
+        return [{ name: 'CloseToPlayer', targetPos: playerPos.clone(), precondition: () => (a.provokedUntil ?? 0) > this.simTime, startedAt: now }];
       }
       const wx = Math.floor(a.pos.x + (Math.random() - 0.5) * 14);
       const wz = Math.floor(a.pos.z + (Math.random() - 0.5) * 14);
@@ -2989,11 +3658,76 @@ export class AIManager {
     return null;
   }
 
+  private stepBreedingAndGrowth(a: AIAgent, dt: number): void {
+    if (a.breedCooldown && a.breedCooldown > 0) {
+      a.breedCooldown = Math.max(0, a.breedCooldown - dt);
+    }
+
+    // Baby-to-adult growth for animals & tamed wolves
+    if (a.isBaby && (a.kind === 'animal' || a.kind === 'wolf')) {
+      a.growthTimer = (a.growthTimer ?? AI_CONFIG.babyGrowthDurationSec) - dt;
+      if (a.growthTimer <= 0) {
+        a.isBaby = false;
+        a.growthTimer = 0;
+        const oldRoot = a.rig.root;
+        this.scene.remove(oldRoot);
+        oldRoot.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) (obj as THREE.Mesh).geometry.dispose();
+        });
+        if (oldRoot.userData?.ownsMaterials) {
+          for (const m of a.rig.materials) m.dispose();
+        }
+        a.rig =
+          a.kind === 'wolf'
+            ? createWolfRig(false, Boolean(a.tamed))
+            : createAnimalRig(a.species as AnimalSpecies, false);
+        a.rig.root.position.copy(a.pos);
+        a.rig.root.rotation.y = a.yaw;
+        this.scene.add(a.rig.root);
+        this.particles.spawnHearts(a.pos.x, a.pos.y + 0.9, a.pos.z, 4);
+      }
+    }
+
+    // Love mode heart emission & baby spawning
+    if (a.loveTimer && a.loveTimer > 0) {
+      a.loveTimer = Math.max(0, a.loveTimer - dt);
+      if (this.simTime - (a.lastHeartEmit ?? 0) > 0.75) {
+        a.lastHeartEmit = this.simTime;
+        this.particles.spawnHearts(a.pos.x, a.pos.y + 0.95, a.pos.z, 2);
+      }
+      // Look for compatible partner within 2.3m
+      for (const other of this.agents) {
+        if (other.id <= a.id || other.dead || other.isBaby) continue;
+        if (other.kind !== a.kind || other.species !== a.species) continue;
+        if (a.kind === 'wolf' && (!a.tamed || !other.tamed)) continue;
+        if (!(other.loveTimer && other.loveTimer > 0)) continue;
+        if (a.pos.distanceTo(other.pos) <= 2.35) {
+          const mid = a.pos.clone().add(other.pos).multiplyScalar(0.5);
+          mid.y = this.world.getSurfaceY(mid.x, mid.z);
+          if (a.kind === 'wolf') {
+            this.spawnWolf(mid, true, true, false);
+          } else {
+            this.spawnAnimal(a.species as AnimalSpecies, mid, true);
+          }
+          a.loveTimer = 0;
+          other.loveTimer = 0;
+          a.breedCooldown = AI_CONFIG.animalBreedCooldownSec;
+          other.breedCooldown = AI_CONFIG.animalBreedCooldownSec;
+          this.particles.spawnHearts(mid.x, mid.y + 0.85, mid.z, 8);
+          this.audio.playHeartChime(mid);
+          this.onBabyBorn?.(a.species);
+          break;
+        }
+      }
+    }
+  }
+
   private updateLocomotionAndAnim(
     a: AIAgent,
     dt: number,
     playerPos: THREE.Vector3,
     isDawnOrDay: boolean,
+    isCreative: boolean,
     _createItemMeshFn: (itemId: string) => THREE.Group
   ): void {
     a.age += dt;
@@ -3003,12 +3737,18 @@ export class AIManager {
     a.callAnimTimer = Math.max(0, a.callAnimTimer - dt);
     a.eatAnimTimer = Math.max(0, a.eatAnimTimer - dt);
 
-    // Periodic ambient animal/zombie/skeleton vocalization
-    if (this.simTime >= a.nextCallTime && !a.sleepPhase) {
-      a.nextCallTime = this.simTime + (a.kind === 'animal' ? 7 + Math.random() * 14 : 6 + Math.random() * 11);
+    if (a.kind === 'animal' || a.kind === 'wolf') {
+      this.stepBreedingAndGrowth(a, dt);
+    }
+
+    // Periodic ambient vocalization (Creepers are completely silent until fuse!)
+    if (a.kind !== 'creeper' && this.simTime >= a.nextCallTime && !a.sleepPhase) {
+      a.nextCallTime = this.simTime + (a.kind === 'animal' || a.kind === 'wolf' ? 8 + Math.random() * 14 : 6 + Math.random() * 11);
       a.callAnimTimer = 0.4;
       if (a.pos.distanceTo(playerPos) < 30) {
         if (a.kind === 'animal') this.audio.playAnimalSound(a.species as AnimalSpecies, a.pos, a.panicUntil > this.simTime);
+        else if (a.kind === 'wolf') this.audio.playWolfBark(a.pos, !a.tamed && (a.provokedUntil ?? 0) > this.simTime);
+        else if (a.kind === 'spider') this.audio.playSpiderHiss(a.pos);
         else if (a.kind === 'skeleton') this.audio.playSkeletonRattle(a.pos);
         else this.audio.playZombieGrowl(a.pos);
       }
@@ -3025,8 +3765,8 @@ export class AIManager {
       }
     }
 
-    // Undead (Zombie & Skeleton) Sunlight Burning (§9)
-    if (isHostileKind(a.kind)) {
+    // Undead (Zombie & Skeleton only) Sunlight Burning (§9)
+    if (isUndeadKind(a.kind)) {
       const sunExposed = isDawnOrDay && this.world.isSkyExposed(a.pos.x, a.pos.y + 1.5, a.pos.z);
       a.burning = sunExposed;
       if (sunExposed) {
@@ -3055,32 +3795,90 @@ export class AIManager {
           return;
         }
       }
+    } else {
+      a.burning = false;
+    }
+
+    const distToPlayer = a.pos.distanceTo(playerPos);
+
+    // Tamed wolf companion teleport when owner gets far away
+    if (a.kind === 'wolf' && a.tamed && !a.sitting && distToPlayer > AI_CONFIG.wolfTeleportDist) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const ang = (attempt / 8) * Math.PI * 2;
+        const tx = Math.floor(playerPos.x + Math.cos(ang) * 2.5) + 0.5;
+        const tz = Math.floor(playerPos.z + Math.sin(ang) * 2.5) + 0.5;
+        const ty = this.world.getSurfaceY(tx, tz);
+        if (ty > WATER_LEVEL && !this.world.isWater(tx, ty, tz) && !this.world.isSolid(tx, ty, tz)) {
+          a.pos.set(tx, ty, tz);
+          a.vel.set(0, 0, 0);
+          a.path = [];
+          break;
+        }
+      }
+    }
+
+    // Creeper Fuse State Machine (hiss -> swell & white strobe -> explode)
+    if (a.kind === 'creeper') {
+      const hasLos = Boolean(a.blackboard.has_los?.value);
+      if (!isCreative && distToPlayer <= AI_CONFIG.creeperTriggerDist && (hasLos || distToPlayer <= 2.4)) {
+        a.ignited = true;
+      } else if (a.ignited && (isCreative || distToPlayer > AI_CONFIG.creeperCancelDist)) {
+        a.ignited = false;
+        a.fuseTimer = 0;
+        a.fuseSoundPlayed = false;
+      }
+      if (a.ignited) {
+        if (!a.fuseSoundPlayed) {
+          a.fuseSoundPlayed = true;
+          this.audio.playCreeperFuse(a.pos);
+        }
+        a.fuseTimer = (a.fuseTimer ?? 0) + dt;
+        if (a.fuseTimer >= AI_CONFIG.creeperFuseSec) {
+          a.detonated = true;
+          a.dead = true;
+          this.onCreeperExplode?.(a.pos.clone().add(new THREE.Vector3(0, 0.6, 0)), AI_CONFIG.creeperExplosionRadius, a.id);
+          return;
+        }
+      } else {
+        a.fuseTimer = Math.max(0, (a.fuseTimer ?? 0) - dt * 2.0);
+      }
     }
 
     // Follow path waypoints
     let desiredVx = 0;
     let desiredVz = 0;
     let moveSpeed = 0;
-    const distToPlayer = a.pos.distanceTo(playerPos);
     const zombieHasLos = Boolean(a.blackboard.has_los?.value);
     const isLunging =
-      a.kind === 'zombie' &&
+      (a.kind === 'zombie' || a.kind === 'spider') &&
       (a.zombieState === 'Hunt' || a.zombieState === 'Attack') &&
       zombieHasLos &&
-      distToPlayer > 2.4 &&
-      distToPlayer < 8.8;
+      distToPlayer > 2.2 &&
+      distToPlayer < (a.kind === 'spider' ? 6.2 : 8.8);
 
-    // Agile lunge hop across short gaps toward player
-    if (isLunging && a.onGround && a.lungeCooldown <= 0 && distToPlayer < 6.2) {
-      a.lungeCooldown = 2.6 + Math.random() * 1.4;
-      a.vel.y = 4.6;
+    // Agile lunge hop toward player (Zombies & Spiders)
+    if (isLunging && a.onGround && a.lungeCooldown <= 0 && distToPlayer < 6.0) {
+      a.lungeCooldown = a.kind === 'spider' ? 2.0 + Math.random() * 1.1 : 2.6 + Math.random() * 1.4;
+      a.vel.y = a.kind === 'spider' ? 5.2 : 4.6;
       a.onGround = false;
       a.callAnimTimer = 0.25;
-      this.audio.playZombieGrowl(a.pos);
+      if (a.kind === 'spider') this.audio.playSpiderHiss(a.pos);
+      else this.audio.playZombieGrowl(a.pos);
     }
 
     const isShootingBow = a.kind === 'skeleton' && a.htnQueue[0]?.name === 'ShootArrowAtPlayer';
-    if (!a.sleepPhase && !isShootingBow && a.htnQueue[0]?.name !== 'GrazeGrass' && a.path.length > 0 && a.pathIndex < a.path.length) {
+    const isSittingWolf = a.kind === 'wolf' && Boolean(a.tamed && a.sitting);
+    const isIgnitedCreeper = a.kind === 'creeper' && Boolean(a.ignited);
+
+    if (
+      !a.sleepPhase &&
+      !isShootingBow &&
+      !isSittingWolf &&
+      !isIgnitedCreeper &&
+      a.htnQueue[0]?.name !== 'GrazeGrass' &&
+      a.path.length > 0 &&
+      a.pathIndex < a.path.length
+    ) {
       const wp = a.path[a.pathIndex];
       const dx = wp.x - a.pos.x;
       const dz = wp.z - a.pos.z;
@@ -3101,8 +3899,26 @@ export class AIManager {
             : a.zombieState === 'Hunt' || a.zombieState === 'Siege' || a.zombieState === 'Burn'
             ? 3.45
             : 1.75;
+        } else if (a.kind === 'spider') {
+          moveSpeed = isLunging ? 4.8 : a.zombieState === 'Hunt' || a.zombieState === 'Attack' ? 4.1 : 2.1;
+        } else if (a.kind === 'creeper') {
+          moveSpeed = a.zombieState === 'Hunt' ? 3.1 : 1.55;
+        } else if (a.kind === 'wolf') {
+          moveSpeed =
+            a.currentAction === 'wolf_attack' || a.currentAction === 'chase'
+              ? 4.55
+              : a.currentAction === 'wolf_follow'
+                ? 4.15
+                : a.currentAction === 'breed' || a.currentAction === 'follow_food'
+                  ? 2.6
+                  : 1.85;
         } else {
-          moveSpeed = a.currentAction === 'flee' ? 4.6 : 1.65;
+          moveSpeed =
+            a.currentAction === 'flee'
+              ? 4.6
+              : a.currentAction === 'breed' || a.currentAction === 'follow_food'
+                ? 2.35
+                : 1.65;
         }
         desiredVx = (dx / distWp) * moveSpeed;
         desiredVz = (dz / distWp) * moveSpeed;
@@ -3311,8 +4127,20 @@ export class AIManager {
       return false;
     };
 
-    tryMoveAxis(a.pos.x + a.vel.x * dt, a.pos.z);
-    tryMoveAxis(a.pos.x, a.pos.z + a.vel.z * dt);
+    const movedX = tryMoveAxis(a.pos.x + a.vel.x * dt, a.pos.z);
+    const movedZ = tryMoveAxis(a.pos.x, a.pos.z + a.vel.z * dt);
+
+    // Spider vertical wall climbing when blocked by a solid wall while moving
+    if (a.kind === 'spider') {
+      const blockedHoriz = (!movedX && Math.abs(desiredVx) > 0.35) || (!movedZ && Math.abs(desiredVz) > 0.35);
+      if (blockedHoriz && !inWater) {
+        a.climbing = true;
+        a.vel.y = 4.3;
+        a.onGround = false;
+      } else {
+        a.climbing = false;
+      }
+    }
 
     const ny = a.pos.y + a.vel.y * dt;
     const groundProbeY = ny - 0.05;
@@ -3392,12 +4220,47 @@ export class AIManager {
       lid.scale.y = lidScale;
     }
 
-    // Hit / burn emissive tint
+    // Hit / burn / Creeper fuse white-flash emissive tint
+    const creeperFuseFrac = a.kind === 'creeper' ? clamp((a.fuseTimer ?? 0) / AI_CONFIG.creeperFuseSec, 0, 1) : 0;
+    const creeperFlash = a.kind === 'creeper' && Boolean(a.ignited) && Math.sin(t * (20 + creeperFuseFrac * 24)) > 0;
     for (const mat of a.rig.materials) {
-      if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
+      if (creeperFlash) mat.emissive.setHex(0xffffff);
+      else if (a.hitFlashTimer > 0) mat.emissive.setHex(0xaa1818);
       else if (a.burning) mat.emissive.setHex(0x9a3412);
       else if (mat.color.getHex() === 0xb91c1c) mat.emissive.setHex(0x7f1d1d);
       else mat.emissive.setHex(0x000000);
+    }
+
+    // Creeper fuse swelling
+    if (a.kind === 'creeper') {
+      const swell = 1 + creeperFuseFrac * 0.28 + (a.ignited ? Math.sin(t * 28) * 0.04 : 0);
+      a.rig.bodyPivot.scale.set(swell, 1 + creeperFuseFrac * 0.14, swell);
+    }
+
+    // Wolf visual state sync (collar visibility, angry eyes, health-based tail height, sitting pose)
+    if (a.kind === 'wolf') {
+      const visuals = a.rig.root.userData?.wolfVisuals as WolfRigVisuals | undefined;
+      if (visuals) {
+        visuals.collarGroup.visible = Boolean(a.tamed);
+        const isAngry = !a.tamed && (a.provokedUntil ?? 0) > t;
+        visuals.calmEyesGroup.visible = !isAngry;
+        visuals.angryEyesGroup.visible = isAngry;
+      }
+      if (a.rig.tailPivot) {
+        const hpRatio = clamp(a.hp / Math.max(1, a.maxHp), 0, 1);
+        const targetTailPitch = -0.35 + (1 - hpRatio) * 0.9;
+        a.rig.tailPivot.rotation.x = THREE.MathUtils.lerp(a.rig.tailPivot.rotation.x, targetTailPitch, Math.min(1, dt * 6));
+        a.rig.tailPivot.rotation.y = Math.sin(t * (a.tamed ? 6.5 : 3.2) + a.id) * (a.tamed ? 0.32 : 0.16);
+      }
+      if (a.tamed && a.sitting) {
+        a.rig.bodyPivot.position.y = THREE.MathUtils.lerp(a.rig.bodyPivot.position.y, -0.22, Math.min(1, dt * 8));
+        a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, -0.42, Math.min(1, dt * 8));
+        a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, 0.28, Math.min(1, dt * 7));
+        a.rig.legs.forEach((leg, idx) => {
+          leg.hip.rotation.x = THREE.MathUtils.lerp(leg.hip.rotation.x, idx >= 2 ? -1.05 : 0.15, Math.min(1, dt * 8));
+        });
+        return;
+      }
     }
 
     // Sleeping fold pose
@@ -3413,7 +4276,7 @@ export class AIManager {
       a.rig.bodyPivot.position.y = THREE.MathUtils.lerp(a.rig.bodyPivot.position.y, 0, Math.min(1, dt * 8));
     }
 
-    // Gait / Swimming Paddle Animation (opposite-phase hip + knee articulation)
+    // Gait / Swimming / Spider Climbing Animation (opposite-phase hip + knee articulation)
     if (inWater) {
       a.walkPhase += Math.max(1.6, horizSpeed) * dt * 4.2;
       const amp = isPanic ? 0.85 : 0.58;
@@ -3426,6 +4289,17 @@ export class AIManager {
       });
       a.rig.bodyPivot.position.y = Math.sin(t * 3.2 + a.id) * 0.03;
       a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, -0.08, Math.min(1, dt * 6));
+    } else if (a.kind === 'spider' && (isMoving || a.climbing)) {
+      a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, a.climbing ? -0.58 : 0, Math.min(1, dt * 9));
+      a.walkPhase += Math.max(2.6, horizSpeed) * dt * 4.2;
+      a.rig.legs.forEach((leg, idx) => {
+        const phase = idx % 2 === 0 ? a.walkPhase : a.walkPhase + Math.PI;
+        leg.hip.rotation.y = Math.sin(phase) * 0.34;
+        if (leg.knee) {
+          leg.knee.rotation.z = Math.max(0, Math.cos(phase)) * 0.26 * (idx < 4 ? 1 : -1);
+        }
+      });
+      a.rig.bodyPivot.position.y = Math.abs(Math.sin(a.walkPhase)) * 0.03;
     } else if (isMoving) {
       a.rig.bodyPivot.rotation.x = THREE.MathUtils.lerp(a.rig.bodyPivot.rotation.x, 0, Math.min(1, dt * 6));
       a.walkPhase += horizSpeed * dt * (a.species === 'chicken' ? 3.8 : 2.4);
@@ -3447,8 +4321,8 @@ export class AIManager {
       }
     }
 
-    // Animal eating / head-bob / tail / ear / wing animation
-    if (a.kind === 'animal') {
+    // Animal / Wolf eating / head-bob / tail / ear / wing animation
+    if (a.kind === 'animal' || a.kind === 'wolf') {
       if (inWater) {
         // Keep snout tilted slightly above waterline while swimming
         a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, -0.18, Math.min(1, dt * 7));
@@ -3461,7 +4335,7 @@ export class AIManager {
         a.rig.headPivot.rotation.x = THREE.MathUtils.lerp(a.rig.headPivot.rotation.x, idleDip + (a.callAnimTimer > 0 ? -0.25 : 0), Math.min(1, dt * 7));
         if (a.rig.jawPivot) a.rig.jawPivot.rotation.x = a.callAnimTimer > 0 ? 0.35 : 0;
       }
-      if (a.rig.tailPivot) {
+      if (a.kind === 'animal' && a.rig.tailPivot) {
         a.rig.tailPivot.rotation.y = Math.sin(t * (isPanic || inWater ? 12 : 4) + a.id) * 0.25;
       }
       for (const w of a.rig.wingPivots) {
@@ -4398,6 +5272,8 @@ export class AIManager {
       this.spawnDroppedItem('feather', count, dropPos, createItemMeshFn('feather'));
     } else if (a.kind === 'skeleton') {
       const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.45, 0));
+      const boneCount = 1 + (Math.random() < 0.55 ? 1 : 0);
+      this.spawnDroppedItem('bone', boneCount, dropPos.clone().add(new THREE.Vector3(0, 0, 0.18)), createItemMeshFn('bone'));
       if (a.skeletonWeapon === 'bow') {
         const arrowCount = 1 + (Math.random() < 0.55 ? 1 : 0);
         this.spawnDroppedItem('arrow', arrowCount, dropPos, createItemMeshFn('arrow'));
@@ -4411,6 +5287,14 @@ export class AIManager {
           this.spawnDroppedItem('flint', 1, dropPos.clone().add(new THREE.Vector3(-0.2, 0, 0)), createItemMeshFn('flint'));
         }
       }
+    } else if (a.kind === 'spider') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.35, 0));
+      const strCount = 1 + (Math.random() < 0.65 ? 1 : 0);
+      this.spawnDroppedItem('string', strCount, dropPos, createItemMeshFn('string'));
+    } else if (a.kind === 'creeper') {
+      const dropPos = a.pos.clone().add(new THREE.Vector3(0, 0.45, 0));
+      const gpCount = 1 + (Math.random() < 0.6 ? 1 : 0);
+      this.spawnDroppedItem('gunpowder', gpCount, dropPos, createItemMeshFn('gunpowder'));
     }
     this.particles.spawnBurst(a.pos.x, a.pos.y + 0.6, a.pos.z, new THREE.Color(0.85, 0.85, 0.85), 10, 2.2, 0.16);
     this.removeAgentScene(a);
@@ -4423,6 +5307,11 @@ export class AIManager {
         (obj as THREE.Mesh).geometry.dispose();
       }
     });
+    if (a.rig.root.userData?.ownsMaterials) {
+      for (const mat of a.rig.materials) {
+        mat.dispose();
+      }
+    }
   }
 
   public clearAgents(filter: 'all' | 'hostile' | 'passive' = 'all'): number {

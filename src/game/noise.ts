@@ -265,19 +265,26 @@ export function gradientRamp(t: number, stops: Array<[number, [number, number, n
 // WORLDGEN: BIOMES & TERRAIN HEIGHT
 // ============================================================================
 
-/**
- * Returns continuous desert blend factor in [0, 1].
- * 0 = lush Plains, 1 = arid Desert, 0.25..0.75 = multi-stage transition zone.
- */
-export function getBiomeBlend(wx: number, wz: number, seed: number): number {
-  const warpX = fbm2D(wx * 0.008, wz * 0.008, 2, 2.0, 0.5, seed + 301) * 18;
-  const warpZ = fbm2D(wx * 0.008 + 41, wz * 0.008 + 17, 2, 2.0, 0.5, seed + 409) * 18;
-  const raw = fbm2D((wx + warpX) * 0.0055, (wz + warpZ) * 0.0055, 3, 2.0, 0.5, seed + 503);
-  const baseBlend = smoothstep(0.44, 0.64, raw);
-  // Keep spawn vista (radius ~38 blocks) in lush Plains, transitioning organically outward
-  const spawnDist = Math.hypot(wx, wz);
-  const desertAllowance = smoothstep(32, 72, spawnDist);
-  return baseBlend * desertAllowance;
+export type BiomeId =
+  | 'plains'
+  | 'desert'
+  | 'ocean'
+  | 'coast'
+  | 'taiga'
+  | 'mountains'
+  | 'birch_forest'
+  | 'swamp';
+
+export interface BiomeProfile {
+  id: BiomeId;
+  desertBlend: number;
+  oceanBlend: number;
+  taigaWeight: number;
+  mountainWeight: number;
+  birchWeight: number;
+  swampWeight: number;
+  temperature: number;
+  moisture: number;
 }
 
 /**
@@ -297,20 +304,214 @@ export function getOceanBlend(wx: number, wz: number, seed: number): number {
   return clamp(Math.max(procOcean, westBay) * spawnSafe, 0, 1);
 }
 
+/**
+ * Samples full deterministic climate & biome blend weights for all 8 biomes
+ * (Plains, Desert, Ocean, Coast, Taiga, Mountains, Birch Forest, Swamp).
+ * Spawn plateau (0,0), Spawn Lake (21,15) and Western Ocean bay remain preserved.
+ */
+export function sampleBiomeProfile(wx: number, wz: number, seed: number): BiomeProfile {
+  const oceanBlend = getOceanBlend(wx, wz, seed);
+  const spawnDist = Math.hypot(wx, wz);
+  const biomeAllowance = smoothstep(34, 74, spawnDist);
+  const inlandMask = 1.0 - smoothstep(0.18, 0.44, oceanBlend);
+
+  const warpX = fbm2D(wx * 0.0075, wz * 0.0075, 2, 2.0, 0.5, seed + 301) * 20;
+  const warpZ = fbm2D(wx * 0.0075 + 41, wz * 0.0075 + 17, 2, 2.0, 0.5, seed + 409) * 20;
+  const swx = wx + warpX;
+  const swz = wz + warpZ;
+
+  // Gentle mid-range compass climate diversity (65..260m from spawn) so every seed
+  // offers Taiga, Mountains, Birch Forest, Swamp & Desert within exploring distance
+  const ringBias = smoothstep(48, 92, spawnDist) * (1.0 - smoothstep(230, 340, spawnDist));
+  const seedPhase = hash2D(seed & 1023, (seed >> 10) & 1023, 991) * Math.PI * 2;
+  const angle = Math.atan2(wz, wx) + seedPhase;
+  const tempBias = Math.cos(angle) * 0.16 * ringBias;
+  const moistBias = Math.sin(angle) * 0.16 * ringBias;
+  const ridgeBias = Math.cos(angle * 2.0 + 0.85) * 0.14 * ringBias;
+
+  const rawTemp = clamp(fbm2D(swx * 0.0052, swz * 0.0052, 3, 2.0, 0.5, seed + 503) + tempBias, 0, 1);
+  const rawMoist = clamp(fbm2D(swx * 0.0050 + 67, swz * 0.0050 - 29, 3, 2.0, 0.5, seed + 719) + moistBias, 0, 1);
+  const rawRidge = clamp(ridgedNoise2D(swx * 0.0044, swz * 0.0044, 3, seed + 863) + ridgeBias, 0, 1);
+  const birchNoise = fbm2D(swx * 0.0062 - 19, swz * 0.0062 + 53, 3, 2.0, 0.5, seed + 977);
+
+  // Hot arid Desert (high temp, lower moisture)
+  const desertRaw = smoothstep(0.56, 0.72, rawTemp) * (1.0 - smoothstep(0.56, 0.76, rawMoist) * 0.65);
+  const desertBlend = clamp(desertRaw * biomeAllowance * inlandMask, 0, 1);
+
+  // Cold snowy Taiga / Pine forest (low temp)
+  const taigaRaw = smoothstep(0.41, 0.25, rawTemp);
+  const taigaWeight = clamp(taigaRaw * biomeAllowance * inlandMask * (1.0 - desertBlend), 0, 1);
+
+  // Steep rocky Mountains / Cliffs (strong ridge field, excluded from wet swamps and arid deserts)
+  const swampRawPre = smoothstep(0.57, 0.72, rawMoist) * smoothstep(0.30, 0.44, rawTemp) * (1.0 - desertRaw * 0.85);
+  const mountainRaw = smoothstep(0.61, 0.77, rawRidge) * (1.0 - swampRawPre * 0.75) * (1.0 - desertRaw * 0.85);
+  const mountainWeight = clamp(mountainRaw * biomeAllowance * inlandMask, 0, 1);
+
+  // Humid mossy Swamp lowlands (high moisture, temperate, away from mountains & desert)
+  const swampWeight = clamp(
+    swampRawPre * (1.0 - mountainWeight * 0.85) * (1.0 - taigaWeight * 0.75) * biomeAllowance * inlandMask,
+    0,
+    1
+  );
+
+  // Sunlit Birch Forest (temperate woodland groves)
+  const birchRaw =
+    smoothstep(0.50, 0.66, birchNoise) *
+    smoothstep(0.32, 0.46, rawTemp) *
+    (1.0 - desertRaw) *
+    (1.0 - taigaRaw * 0.85) *
+    (1.0 - swampRawPre * 0.85) *
+    (1.0 - mountainRaw * 0.85);
+  const birchWeight = clamp(birchRaw * biomeAllowance * inlandMask, 0, 1);
+
+  let id: BiomeId = 'plains';
+  if (oceanBlend > 0.62) {
+    id = 'ocean';
+  } else if (oceanBlend > 0.24) {
+    id = 'coast';
+  } else {
+    let bestW = 0.40;
+    if (mountainWeight > bestW) {
+      bestW = mountainWeight;
+      id = 'mountains';
+    }
+    if (taigaWeight > bestW) {
+      bestW = taigaWeight;
+      id = 'taiga';
+    }
+    if (swampWeight > bestW) {
+      bestW = swampWeight;
+      id = 'swamp';
+    }
+    if (desertBlend > Math.max(bestW, 0.46)) {
+      bestW = desertBlend;
+      id = 'desert';
+    }
+    if (birchWeight > bestW) {
+      id = 'birch_forest';
+    }
+  }
+
+  return {
+    id,
+    desertBlend,
+    oceanBlend,
+    taigaWeight,
+    mountainWeight,
+    birchWeight,
+    swampWeight,
+    temperature: rawTemp,
+    moisture: rawMoist,
+  };
+}
+
+/**
+ * Returns continuous desert blend factor in [0, 1].
+ * 0 = non-desert, 1 = arid Desert, 0.25..0.75 = multi-stage transition zone.
+ */
+export function getBiomeBlend(wx: number, wz: number, seed: number): number {
+  return sampleBiomeProfile(wx, wz, seed).desertBlend;
+}
+
+export function getBiomeIdAt(wx: number, wz: number, seed: number): BiomeId {
+  return sampleBiomeProfile(wx, wz, seed).id;
+}
+
+/**
+ * Returns true when snow at (wx, wy, wz) is permanent (Taiga ground & high Mountain peaks)
+ * and should not melt during sunny weather.
+ */
+export function isPermanentSnowColumn(wx: number, wz: number, wy: number, seed: number): boolean {
+  const prof = sampleBiomeProfile(wx, wz, seed);
+  if (prof.id === 'taiga' && wy >= WATER_LEVEL + 1) return true;
+  if (prof.mountainWeight > 0.34 && wy >= WATER_LEVEL + 26) return true;
+  return false;
+}
+
+/**
+ * Returns true when precipitation at (wx, wy, wz) should fall as snow rather than rain
+ * (Taiga forests, snowy taiga fringes, and high alpine mountain peaks).
+ */
+export function isColdSnowyZoneAt(wx: number, wy: number, wz: number, seed: number): boolean {
+  const prof = sampleBiomeProfile(wx, wz, seed);
+  if (prof.id === 'taiga' || prof.taigaWeight > 0.42) return true;
+  if (prof.mountainWeight > 0.34 && wy >= WATER_LEVEL + 24) return true;
+  return false;
+}
+
+export type LocalPrecipType = 'none' | 'rain' | 'snow' | 'hail';
+
+/**
+ * Converts global rainfall into snowfall whenever the column/player is in a snowy cold zone.
+ */
+export function resolveLocalPrecipitationType(
+  globalPrecipType: LocalPrecipType,
+  isSnowyZone: boolean
+): LocalPrecipType {
+  if (globalPrecipType === 'rain' && isSnowyZone) return 'snow';
+  return globalPrecipType;
+}
+
 export function getBiomeName(
   blend: number,
-  oceanBlend = 0
-): 'Plains' | 'Übergangszone' | 'Wüste' | 'Küste' | 'Ozean' {
-  if (oceanBlend > 0.62) return 'Ozean';
-  if (oceanBlend > 0.24) return 'Küste';
+  oceanBlend = 0,
+  biomeId?: BiomeId
+):
+  | 'Plains'
+  | 'Übergangszone'
+  | 'Wüste'
+  | 'Küste'
+  | 'Ozean'
+  | 'Taiga'
+  | 'Gebirge'
+  | 'Birkenwald'
+  | 'Sumpf' {
+  if (biomeId === 'ocean' || oceanBlend > 0.62) return 'Ozean';
+  if (biomeId === 'coast' || oceanBlend > 0.24) return 'Küste';
+  if (biomeId === 'taiga') return 'Taiga';
+  if (biomeId === 'mountains') return 'Gebirge';
+  if (biomeId === 'birch_forest') return 'Birkenwald';
+  if (biomeId === 'swamp') return 'Sumpf';
+  if (biomeId === 'desert' || blend > 0.7) return 'Wüste';
   if (blend < 0.3) return 'Plains';
-  if (blend > 0.7) return 'Wüste';
   return 'Übergangszone';
 }
 
+/**
+ * Searches expanding rings around (originX, originZ) for the nearest column belonging
+ * to `targetId`. Used by `/locatebiome` and biome verification tests.
+ */
+export function findNearestBiomeCoord(
+  originX: number,
+  originZ: number,
+  targetId: BiomeId,
+  seed: number,
+  maxRadius = 420,
+  step = 12
+): { x: number; z: number; dist: number } | null {
+  const ox = Math.round(originX);
+  const oz = Math.round(originZ);
+  if (sampleBiomeProfile(ox, oz, seed).id === targetId) {
+    return { x: ox, z: oz, dist: 0 };
+  }
+  for (let r = step; r <= maxRadius; r += step) {
+    const samples = Math.max(16, Math.round((2 * Math.PI * r) / step));
+    for (let i = 0; i < samples; i++) {
+      const a = (i / samples) * Math.PI * 2;
+      const sx = Math.round(ox + Math.cos(a) * r);
+      const sz = Math.round(oz + Math.sin(a) * r);
+      if (sampleBiomeProfile(sx, sz, seed).id === targetId) {
+        return { x: sx, z: sz, dist: Math.round(Math.hypot(sx - ox, sz - oz)) };
+      }
+    }
+  }
+  return null;
+}
+
 export function getTerrainHeight(wx: number, wz: number, seed: number): number {
-  const biome = getBiomeBlend(wx, wz, seed);
-  const ocean = getOceanBlend(wx, wz, seed);
+  const profile = sampleBiomeProfile(wx, wz, seed);
+  const biome = profile.desertBlend;
+  const ocean = profile.oceanBlend;
 
   // Rolling Plains with hills, valleys & occasional ridges
   const cont = fbm2D(wx * 0.006, wz * 0.006, 4, 2.05, 0.5, seed + 11);
@@ -325,13 +526,39 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
 
   let rawH = lerp(plainsH, desertH, biome);
 
+  // Taiga: crisp upland pine hills
+  if (profile.taigaWeight > 0.001) {
+    const taigaH =
+      WATER_LEVEL + 6.5 + (cont - 0.42) * 18 + (detail - 0.5) * 4.8 + Math.max(0, hills - 0.52) * 16;
+    rawH = lerp(rawH, taigaH, smoothstep(0.05, 0.72, profile.taigaWeight));
+  }
+
+  // Birch Forest: gentle sunlit woodland terraces
+  if (profile.birchWeight > 0.001) {
+    const birchH = WATER_LEVEL + 4.8 + (cont - 0.45) * 13 + (detail - 0.5) * 3.8;
+    rawH = lerp(rawH, birchH, smoothstep(0.05, 0.72, profile.birchWeight));
+  }
+
+  // Dramatic Mountains & Cliffs: steep faceted crags reaching high snowy peaks
+  if (profile.mountainWeight > 0.001) {
+    const crag = ridgedNoise2D(wx * 0.018, wz * 0.018, 4, seed + 907);
+    const cliffStep = smoothstep(0.28, 0.82, crag);
+    const peakLift =
+      14 +
+      Math.pow(profile.mountainWeight, 1.18) * 32 +
+      cliffStep * 20 +
+      (detail - 0.5) * 6.5;
+    const mountainH = Math.max(rawH, WATER_LEVEL + 10) + peakLift * smoothstep(0.08, 0.85, profile.mountainWeight);
+    rawH = lerp(rawH, mountainH, smoothstep(0.06, 0.72, profile.mountainWeight));
+  }
+
   // Organic lake basins & meandering river channels dipping reliably below WATER_LEVEL
   const lakeNoise = fbm2D(wx * 0.009, wz * 0.009, 3, 2.0, 0.5, seed + 613);
-  const lakeCarve = (1.0 - smoothstep(0.24, 0.42, lakeNoise)) * (1.0 - biome * 0.65);
+  const lakeCarve = (1.0 - smoothstep(0.24, 0.42, lakeNoise)) * (1.0 - biome * 0.65) * (1.0 - profile.mountainWeight * 0.85);
 
   const riverWarp = fbm2D(wx * 0.012, wz * 0.012, 2, 2.0, 0.5, seed + 733) * 0.14;
   const riverVal = Math.abs(fbm2D(wx * 0.0065, wz * 0.0065, 3, 2.0, 0.5, seed + 827) + riverWarp - 0.52);
-  const riverCarve = (1.0 - smoothstep(0.02, 0.085, riverVal)) * (1.0 - biome * 0.72);
+  const riverCarve = (1.0 - smoothstep(0.02, 0.085, riverVal)) * (1.0 - biome * 0.72) * (1.0 - profile.mountainWeight * 0.75);
 
   // Guaranteed scenic lake cove ~14..30 blocks from spawn so water is immediately discoverable on every seed
   const lakeDist = Math.hypot(wx - 21, wz - 15);
@@ -343,6 +570,16 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
     const lowered = rawH - waterStrength * 8.5;
     const carved = lerp(lowered, bedDepth, smoothstep(0.32, 0.92, waterStrength));
     rawH = Math.min(rawH, carved);
+  }
+
+  // Swamp: boggy low flats with interconnected shallow pools (WATER_LEVEL - 2 .. WATER_LEVEL + 2)
+  if (profile.swampWeight > 0.001) {
+    const marshNoise = fbm2D(wx * 0.042, wz * 0.042, 3, 2.0, 0.5, seed + 1231);
+    const swampTarget =
+      marshNoise < 0.46
+        ? WATER_LEVEL - 1.4 - (0.46 - marshNoise) * 2.4
+        : WATER_LEVEL + 0.6 + (marshNoise - 0.46) * 3.8;
+    rawH = lerp(rawH, swampTarget, smoothstep(0.10, 0.68, profile.swampWeight));
   }
 
   // Deep Ocean Biome carving & gentle sandy coastal shelf
@@ -358,7 +595,7 @@ export function getTerrainHeight(wx: number, wz: number, seed: number): number {
   const spawnDist = Math.hypot(wx, wz);
   const spawnFlat = smoothstep(5, 14, spawnDist);
   const finalH = lerp(WATER_LEVEL + 5, rawH, spawnFlat);
-  return Math.max(6, Math.min(CHUNK_HEIGHT - 28, Math.round(finalH)));
+  return Math.max(6, Math.min(CHUNK_HEIGHT - 14, Math.round(finalH)));
 }
 
 // ============================================================================

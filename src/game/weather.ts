@@ -5,9 +5,10 @@
 
 import * as THREE from 'three';
 import { WATER_LEVEL, WEATHER_DEFS, type WeatherId, type WeatherParams } from './constants';
-import { fbm2D, hash2D } from './noise';
+import { fbm2D, hash2D, isColdSnowyZoneAt, resolveLocalPrecipitationType, type LocalPrecipType } from './noise';
 import { type ParticleSystem } from './particles';
 import {
+  SNOW_NATURAL_MAX_LAYERS,
   clampWeatherIntensity,
   getWeatherIntensityFactor,
   pickWeatherIntensity,
@@ -189,6 +190,8 @@ export class WeatherSystem {
   public lightningFlash = 0;
 
   public blended: WeatherParams;
+  public effectivePrecipType: LocalPrecipType = 'none';
+  public inSnowyZone = false;
 
   private rainStreakTex: THREE.CanvasTexture;
   private snowflakeTex: THREE.CanvasTexture;
@@ -224,6 +227,7 @@ export class WeatherSystem {
   private simTime = 0;
   private ambienceTimer = 0;
   private snowAccumTimer = 0;
+  private coldRainSnowAccumTimer = 0;
   private snowMeltTimer = 0;
 
   constructor(scene: THREE.Scene) {
@@ -542,6 +546,7 @@ export class WeatherSystem {
     this.intensityLevel = resolvedIntensity;
     this.transitionProgress = 0;
     this.blended = scaleWeatherParamsByIntensity(WEATHER_DEFS[id], resolvedIntensity);
+    this.effectivePrecipType = resolveLocalPrecipitationType(this.blended.precipType, this.inSnowyZone);
     if (wetness !== undefined) this.wetness = wetness;
     if (snowAmount !== undefined) this.snowAmount = snowAmount;
   }
@@ -643,11 +648,22 @@ export class WeatherSystem {
     this.blended.id = t > 0.5 ? b.id : a.id;
     this.blended.label = t > 0.5 ? b.label : a.label;
 
-    // 2. Smooth Wetness & Snow Shader Frost
-    const wetRate = (this.blended.wetnessTarget > this.wetness ? 0.12 : 0.05) * (0.65 + 0.65 * intFactor);
-    this.wetness = THREE.MathUtils.lerp(this.wetness, this.blended.wetnessTarget, Math.min(1, dt * wetRate));
-    const snowRate = (this.blended.snowTarget > this.snowAmount ? 0.04 : 0.035) * (0.65 + 0.65 * intFactor);
-    this.snowAmount = THREE.MathUtils.lerp(this.snowAmount, this.blended.snowTarget, Math.min(1, dt * snowRate));
+    // 1b. Local Cold/Snowy Zone Check: in Taiga and snowy alpine peaks, rain falls as snow
+    const surfaceY = world.getSurfaceY(playerPos.x, playerPos.z);
+    this.inSnowyZone = isColdSnowyZoneAt(playerPos.x, Math.max(playerPos.y, surfaceY), playerPos.z, world.seed);
+    const globalPType = this.blended.precipType;
+    const pType = resolveLocalPrecipitationType(globalPType, this.inSnowyZone);
+    this.effectivePrecipType = pType;
+
+    // 2. Smooth Wetness & Snow Shader Frost (keep snowy zones dry/frosty without bleeding global shader frost onto nearby temperate plains)
+    const rainTurnedSnow = globalPType === 'rain' && this.inSnowyZone;
+    const effWetTarget = rainTurnedSnow ? 0.04 : this.blended.wetnessTarget;
+    const effSnowTarget = this.blended.snowTarget;
+
+    const wetRate = (effWetTarget > this.wetness ? 0.12 : 0.05) * (0.65 + 0.65 * intFactor);
+    this.wetness = THREE.MathUtils.lerp(this.wetness, effWetTarget, Math.min(1, dt * wetRate));
+    const snowRate = (effSnowTarget > this.snowAmount ? 0.04 : 0.035) * (0.65 + 0.65 * intFactor);
+    this.snowAmount = THREE.MathUtils.lerp(this.snowAmount, effSnowTarget, Math.min(1, dt * snowRate));
 
     // 3. Perlin-modulated Wind Vector with Sweeping Gusts
     const gust = fbm2D(this.simTime * 0.16, 3.7, 2, 2, 0.5, 42);
@@ -655,7 +671,6 @@ export class WeatherSystem {
     const speed = this.blended.windSpeed * (0.62 + gust * 0.85);
     this.windVec.set(Math.cos(angle) * speed, Math.sin(angle) * speed);
 
-    const pType = this.blended.precipType;
     const pInt = this.blended.precipIntensity;
     const isThunder = this.blended.id === 'thunderstorm';
 
@@ -690,7 +705,11 @@ export class WeatherSystem {
         const onWater = groundY <= WATER_LEVEL;
         const splashSurfaceY = onWater ? WATER_LEVEL + 0.88 : groundY;
         if (p.y < splashSurfaceY || p.y < playerPos.y - 16 || p.y > playerPos.y + 30) {
-          if (p.y < splashSurfaceY && Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 38) {
+          if (
+            p.y < splashSurfaceY &&
+            Math.hypot(p.x - playerPos.x, p.z - playerPos.z) < 38 &&
+            !isColdSnowyZoneAt(p.x, groundY, p.z, world.seed)
+          ) {
             if (onWater) {
               if (Math.random() < 0.45 + 0.45 * intFactor) {
                 this.spawnRipple(p.x, splashSurfaceY + 0.04, p.z, 1.1 + Math.random() * 0.65, 0.48 + Math.random() * 0.22);
@@ -822,12 +841,16 @@ export class WeatherSystem {
       this.snowMesh.instanceMatrix.needsUpdate = true;
       this.snowFadeAttr.needsUpdate = true;
 
-      // Organic randomized world-wide snow accumulation across all loaded chunks (gentle pace)
-      this.snowAccumTimer += dt * pInt * (0.42 + 0.72 * intFactor);
-      if (this.snowAccumTimer >= 1.2) {
+      // Global snowfall accumulation across all loaded chunks (organic pace)
+      if (globalPType === 'snow') {
+        this.snowAccumTimer += dt * pInt * (0.42 + 0.72 * intFactor);
+        if (this.snowAccumTimer >= 1.2) {
+          this.snowAccumTimer = 0;
+          const colsPerChunk = Math.max(2, Math.round(2 + 5 * intFactor));
+          world.stepSnowAccumulation(playerPos.x, playerPos.z, colsPerChunk, SNOW_NATURAL_MAX_LAYERS, false);
+        }
+      } else {
         this.snowAccumTimer = 0;
-        const colsPerChunk = Math.max(2, Math.round(2 + 5 * intFactor));
-        world.stepSnowAccumulation(playerPos.x, playerPos.z, colsPerChunk);
       }
     } else {
       this.snowMesh.visible = false;
@@ -835,12 +858,25 @@ export class WeatherSystem {
       this.snowAccumTimer = 0;
     }
 
-    // Gentle uniform world-wide snow melting during sunny/warm clear skies
-    if (this.blended.snowTarget === 0 && this.snowAmount < 0.2) {
+    // 4B-1. Physical Snow Accumulation in Cold/Snowy Regions during Global Rain/Thunderstorm
+    // Runs both while standing inside Taiga/alpine peaks AND when nearby snowy zones are loaded during rain
+    if (globalPType === 'rain' && pInt >= 0.02) {
+      this.coldRainSnowAccumTimer += dt * pInt * (0.65 + 0.95 * intFactor);
+      if (this.coldRainSnowAccumTimer >= 0.75) {
+        this.coldRainSnowAccumTimer = 0;
+        const colsPerChunk = Math.max(4, Math.round(4 + 8 * intFactor));
+        world.stepSnowAccumulation(playerPos.x, playerPos.z, colsPerChunk, SNOW_NATURAL_MAX_LAYERS, true);
+      }
+    } else {
+      this.coldRainSnowAccumTimer = 0;
+    }
+
+    // Gentle uniform world-wide snow melting during sunny/warm clear skies (preserve cold snowy zones during rain)
+    if (effSnowTarget === 0 && !rainTurnedSnow && this.snowAmount < 0.2) {
       this.snowMeltTimer += dt;
       if (this.snowMeltTimer >= 0.7) {
         this.snowMeltTimer = 0;
-        world.stepSnowMelting(playerPos.x, playerPos.z, 6);
+        world.stepSnowMelting(playerPos.x, playerPos.z, 6, globalPType === 'rain');
       }
     } else {
       this.snowMeltTimer = 0;

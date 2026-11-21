@@ -577,6 +577,8 @@ function TerraLithShell() {
                 showToast(`${sig.itemName}: ${ui.toastArmorBroken}!`);
               } else if (sig.type === 'noArrows') {
                 showToast(ui.toastNoArrows);
+              } else if (sig.type === 'toast') {
+                showToast(sig.message);
               } else if (sig.type === 'openCraftingTable') {
                 activeFurnaceKeyRef.current = null;
                 setActiveFurnaceKey(null);

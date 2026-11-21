@@ -1818,6 +1818,412 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
       }
       break;
     }
+
+    case TILE_INDEX.SPRUCE_WOOD_SIDE: {
+      // Deep dark reddish-brown coniferous bark with vertical fissures & resin flecks
+      const furrow = ridgedNoise2D(u * 10, v * 3.5, 3, 6101, 10);
+      const streak = directionalStreaks(u, v, 0.04, 14, 28, 6113, 14);
+      const scale = worley2D(u * 9, v * 5, 9, 6131);
+      const t = clamp(furrow * 0.55 + streak * 0.3 + (1 - scale.f1) * 0.25, 0, 1);
+      const col = gradientRamp(t, [
+        [0.0, [34, 22, 14]],
+        [0.45, [62, 41, 25]],
+        [0.8, [84, 56, 35]],
+        [1.0, [98, 68, 44]],
+      ]);
+      r = col[0]; g = col[1]; b = col[2];
+      h = 0.22 + t * 0.7;
+      ao = bevAO * (0.65 + 0.35 * t);
+      rough = 0.88 - streak * 0.1;
+      break;
+    }
+
+    case TILE_INDEX.SPRUCE_WOOD_TOP: {
+      // Dark spruce growth rings with deep bark rim
+      const dx = u - 0.5;
+      const dy = v - 0.5;
+      const dist = Math.hypot(dx, dy);
+      const warp = fbm2D(u * 8, v * 8, 2, 2.0, 0.5, 6203) * 0.04;
+      const rd = dist + warp;
+      if (rd > 0.43) {
+        r = 52 + meso * 18;
+        g = 35 + meso * 12;
+        b = 22 + meso * 8;
+        h = 0.65 + micro * 0.25;
+        rough = 0.9;
+      } else {
+        const ring = Math.sin(rd * 58) * 0.5 + 0.5;
+        const col = gradientRamp(ring * 0.65 + macro * 0.35, [
+          [0.0, [110, 78, 48]],
+          [0.5, [146, 108, 68]],
+          [1.0, [172, 132, 86]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = 0.45 + ring * 0.28;
+        rough = 0.74;
+      }
+      break;
+    }
+
+    case TILE_INDEX.SPRUCE_LEAVES: {
+      // Dense alpine pine needles (cutout alpha with dark evergreen depth)
+      const cluster = worley2D(u * 8, v * 8, 8, 6301);
+      const needle = directionalStreaks(u, v, 0.55, 16, 36, 6317, 16);
+      const needle2 = directionalStreaks(u, v, -0.55, 16, 36, 6329, 16);
+      const density = (1 - cluster.f1) * 0.6 + Math.max(needle, needle2) * 0.55 + macro * 0.25;
+      if (density < 0.38) {
+        a = 0;
+        r = 26; g = 54; b = 36;
+      } else {
+        const shade = clamp((density - 0.35) * 1.45, 0, 1);
+        const col = gradientRamp(shade, [
+          [0.0, [28, 56, 38]],
+          [0.45, [42, 78, 52]],
+          [0.82, [58, 102, 68]],
+          [1.0, [84, 124, 92]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = 0.3 + shade * 0.6;
+        ao = 0.65 + shade * 0.35;
+        rough = 0.78;
+      }
+      break;
+    }
+
+    case TILE_INDEX.SPRUCE_PLANKS: {
+      // Rich dark chocolate-walnut planks with crisp horizontal board seams
+      const row = Math.floor(v * 4);
+      const rv = (v * 4) % 1;
+      const offset = (row % 2) * 0.5;
+      const ru = (u + offset) % 1;
+      const seamH = rv < 0.06 || rv > 0.94 ? 1 : 0;
+      const seamV = ru < 0.035 || ru > 0.965 ? 1 : 0;
+      const seam = Math.max(seamH, seamV);
+      const woodGrain = directionalStreaks(ru, rv, 0.02, 4, 26, 6401 + row * 19, 8);
+      const boardVar = hash2D(row, Math.floor((u + offset) * 2), 6421) * 0.16;
+      const col = gradientRamp(clamp(woodGrain * 0.65 + macro * 0.2 + boardVar, 0, 1), [
+        [0.0, [86, 56, 34]],
+        [0.5, [112, 76, 46]],
+        [1.0, [134, 94, 58]],
+      ]);
+      const mult = seam ? 0.52 : 1.0;
+      r = col[0] * mult; g = col[1] * mult; b = col[2] * mult;
+      h = seam ? 0.15 : 0.55 + woodGrain * 0.25;
+      ao = bevAO * (seam ? 0.55 : 0.96);
+      rough = 0.72 - woodGrain * 0.12;
+      break;
+    }
+
+    case TILE_INDEX.BIRCH_WOOD_SIDE: {
+      // Authentic peeling silver-ivory birch bark with naturally scattered horizontal dark lenticels & bark knots
+      const paperBand = fbm2D(u * 4, v * 20, 3, 2.0, 0.52, 6503, 4);
+      const finePeel = directionalStreaks(u, v, Math.PI * 0.5, 4, 34, 6521, 8);
+      const warmTint = fbm2D(u * 3, v * 6, 2, 2.0, 0.5, 6547, 3);
+
+      // Base papery white-silver bark with subtle cream/grey strata so no face looks flat
+      const baseLum = 216 + paperBand * 24 + (finePeel - 0.5) * 14 - micro * 7;
+      let br = baseLum + warmTint * 6;
+      let bg = baseLum - 1 + warmTint * 3;
+      let bb = baseLum - 7 - warmTint * 4;
+
+      // Subtle horizontal peeling paper seam lines
+      const peelEdge = smoothstep(0.76, 0.90, ridgedNoise2D(u * 4, v * 16, 2, 6563, 4));
+      br -= peelEdge * 18;
+      bg -= peelEdge * 19;
+      bb -= peelEdge * 20;
+
+      // Seamlessly tiling scattered horizontal dark charcoal-brown lenticels across 14 organic rows
+      let slitMask = 0;
+      let haloMask = 0;
+      const rows = 14;
+      const rowPos = v * rows;
+      const baseRow = Math.floor(rowPos);
+
+      for (let dr = -1; dr <= 1; dr++) {
+        const rr = ((baseRow + dr) % rows + rows) % rows;
+        const dashesInRow = 3;
+        for (let k = 0; k < dashesInRow; k++) {
+          const seedCell = rr * 31 + k * 97;
+          const uCenter = hash2D(seedCell, 13, 6601);
+          const vJitter = (hash2D(seedCell, 29, 6619) - 0.5) * 0.55;
+          const vCenter = (baseRow + dr + 0.5 + vJitter) / rows;
+          const isKnot = hash2D(seedCell, 47, 6637) > 0.86;
+          const halfLen = isKnot
+            ? 0.08 + hash2D(seedCell, 61, 6653) * 0.08
+            : 0.045 + hash2D(seedCell, 73, 6673) * 0.105;
+          const halfThick = isKnot
+            ? 0.020 + hash2D(seedCell, 83, 6689) * 0.016
+            : 0.008 + hash2D(seedCell, 97, 6703) * 0.009;
+
+          // Shortest wrap-around horizontal distance in [0, 0.5]
+          let du = u - uCenter;
+          if (du > 0.5) du -= 1.0;
+          if (du < -0.5) du += 1.0;
+          const dv = v - vCenter + (meso - 0.5) * 0.008;
+
+          const nx = du / halfLen;
+          const ny = dv / halfThick;
+          // Tapered diamond-oval lenticel silhouette
+          const dist = Math.sqrt(nx * nx + ny * ny * 1.15);
+          const roughnessEdge = (micro - 0.5) * 0.24;
+          const core = 1.0 - smoothstep(0.55 + roughnessEdge, 1.02 + roughnessEdge, dist);
+          const halo = 1.0 - smoothstep(0.85, 1.45, dist);
+          const strength = isKnot ? 1.0 : 0.72 + hash2D(seedCell, 113, 6719) * 0.28;
+          if (core * strength > slitMask) slitMask = core * strength;
+          if (halo * (isKnot ? 0.65 : 0.35) > haloMask) haloMask = halo * (isKnot ? 0.65 : 0.35);
+        }
+      }
+
+      // Apply soft warm-grey peeling halo around dark bark lenticels
+      br = br * (1 - haloMask * 0.24) + haloMask * 0.24 * 145;
+      bg = bg * (1 - haloMask * 0.26) + haloMask * 0.26 * 136;
+      bb = bb * (1 - haloMask * 0.28) + haloMask * 0.28 * 122;
+
+      // Apply crisp dark charcoal-espresso lenticels & knots
+      const barkDark = clamp(slitMask, 0, 1);
+      r = br * (1 - barkDark * 0.84) + barkDark * 0.84 * 46;
+      g = bg * (1 - barkDark * 0.85) + barkDark * 0.85 * 40;
+      b = bb * (1 - barkDark * 0.86) + barkDark * 0.86 * 35;
+
+      h = 0.68 - barkDark * 0.42 - peelEdge * 0.10 + (finePeel - 0.5) * 0.08;
+      ao = bevAO * (1 - barkDark * 0.36 - haloMask * 0.08);
+      rough = clamp(0.72 + barkDark * 0.20 + peelEdge * 0.06, 0.5, 0.98);
+      break;
+    }
+
+    case TILE_INDEX.BIRCH_WOOD_TOP: {
+      const dx = u - 0.5;
+      const dy = v - 0.5;
+      const dist = Math.hypot(dx, dy);
+      const warp = fbm2D(u * 8, v * 8, 2, 2.0, 0.5, 6551) * 0.035;
+      const rd = dist + warp;
+      if (rd > 0.43) {
+        const bark = 216 + meso * 24;
+        r = bark; g = bark - 4; b = bark - 12;
+        h = 0.64;
+        rough = 0.72;
+      } else {
+        const ring = Math.sin(rd * 54) * 0.5 + 0.5;
+        const col = gradientRamp(ring * 0.65 + macro * 0.35, [
+          [0.0, [196, 174, 134]],
+          [0.5, [218, 198, 158]],
+          [1.0, [234, 218, 180]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = 0.48 + ring * 0.22;
+        rough = 0.68;
+      }
+      break;
+    }
+
+    case TILE_INDEX.BIRCH_LEAVES: {
+      // Airy bright spring-green birch foliage with sunlit highlights
+      const cluster = worley2D(u * 7, v * 7, 7, 6607);
+      const leafTex = fbm2D(u * 14, v * 14, 3, 2.0, 0.5, 6619, 14);
+      const density = (1 - cluster.f1) * 0.65 + leafTex * 0.52;
+      if (density < 0.44) {
+        a = 0;
+        r = 90; g = 152; b = 62;
+      } else {
+        const shade = clamp((density - 0.4) * 1.65, 0, 1);
+        const col = gradientRamp(shade, [
+          [0.0, [84, 138, 56]],
+          [0.5, [118, 178, 76]],
+          [0.85, [154, 206, 98]],
+          [1.0, [182, 224, 122]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = 0.35 + shade * 0.55;
+        ao = 0.72 + shade * 0.28;
+        rough = 0.68;
+      }
+      break;
+    }
+
+    case TILE_INDEX.BIRCH_PLANKS: {
+      // Bright Scandinavian pale honey-cream planks
+      const row = Math.floor(v * 4);
+      const rv = (v * 4) % 1;
+      const offset = (row % 2) * 0.5;
+      const ru = (u + offset) % 1;
+      const seamH = rv < 0.055 || rv > 0.945 ? 1 : 0;
+      const seamV = ru < 0.032 || ru > 0.968 ? 1 : 0;
+      const seam = Math.max(seamH, seamV);
+      const woodGrain = directionalStreaks(ru, rv, 0.015, 4, 24, 6701 + row * 17, 8);
+      const boardVar = hash2D(row, Math.floor((u + offset) * 2), 6719) * 0.14;
+      const col = gradientRamp(clamp(woodGrain * 0.6 + macro * 0.22 + boardVar, 0, 1), [
+        [0.0, [186, 166, 126]],
+        [0.5, [212, 194, 152]],
+        [1.0, [230, 214, 174]],
+      ]);
+      const mult = seam ? 0.62 : 1.0;
+      r = col[0] * mult; g = col[1] * mult; b = col[2] * mult;
+      h = seam ? 0.18 : 0.56 + woodGrain * 0.22;
+      ao = bevAO * (seam ? 0.62 : 0.98);
+      rough = 0.64 - woodGrain * 0.1;
+      break;
+    }
+
+    case TILE_INDEX.SWAMP_MUD: {
+      // Moist dark peat-mud with subtle wet sheen puddles and organic roots
+      const puddle = smoothstep(0.62, 0.78, macro);
+      const clod = worley2D(u * 8, v * 8, 8, 6803);
+      const peat = clamp(meso * 0.6 + (1 - clod.f1) * 0.4, 0, 1);
+      const col = gradientRamp(peat, [
+        [0.0, [48, 43, 35]],
+        [0.5, [68, 61, 49]],
+        [1.0, [86, 78, 62]],
+      ]);
+      r = col[0] * (1 - puddle * 0.18);
+      g = col[1] * (1 - puddle * 0.15) + puddle * 6;
+      b = col[2] * (1 - puddle * 0.12);
+      h = 0.28 + peat * 0.48 - puddle * 0.2;
+      ao = bevAO * (0.75 + 0.25 * peat);
+      rough = 0.88 - puddle * 0.52;
+      break;
+    }
+
+    case TILE_INDEX.LILY_PAD: {
+      // Circular floating lily pad with classic V-notch & radial leaf veins
+      const dx = u - 0.5;
+      const dy = v - 0.5;
+      const dist = Math.hypot(dx, dy);
+      const ang = Math.atan2(dy, dx);
+      const edgeRipple = Math.sin(ang * 7) * 0.022 + Math.cos(ang * 11) * 0.014;
+      const inNotch = dx > 0 && Math.abs(dy) < dx * 0.42;
+      if (dist > 0.44 + edgeRipple || inNotch) {
+        a = 0;
+        r = 52; g = 112; b = 46;
+      } else {
+        const vein = Math.pow(Math.abs(Math.sin(ang * 9)), 8);
+        const rim = smoothstep(0.36, 0.44, dist);
+        const col = gradientRamp(clamp(0.45 + vein * 0.35 + macro * 0.25 - rim * 0.22, 0, 1), [
+          [0.0, [44, 96, 40]],
+          [0.5, [62, 128, 52]],
+          [1.0, [94, 162, 72]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = 0.55 + vein * 0.25 - rim * 0.12;
+        ao = 0.85 + 0.15 * (1 - rim);
+        rough = 0.48;
+      }
+      break;
+    }
+
+    case TILE_INDEX.VINE: {
+      // Trailing swamp vines with hanging stem strands and small mossy leaves
+      const strand1 = Math.abs(u - (0.22 + Math.sin(v * 9.5) * 0.05)) < 0.042;
+      const strand2 = Math.abs(u - (0.55 + Math.cos(v * 8.0 + 1.2) * 0.06)) < 0.045;
+      const strand3 = Math.abs(u - (0.82 + Math.sin(v * 11.0 + 2.4) * 0.045)) < 0.038;
+      const leafBlob = worley2D(u * 9, v * 9, 9, 6911);
+      const nearStrand =
+        Math.abs(u - (0.22 + Math.sin(v * 9.5) * 0.05)) < 0.13 ||
+        Math.abs(u - (0.55 + Math.cos(v * 8.0 + 1.2) * 0.06)) < 0.14 ||
+        Math.abs(u - (0.82 + Math.sin(v * 11.0 + 2.4) * 0.045)) < 0.12;
+      const isLeaf = nearStrand && leafBlob.f1 < 0.36 && v < 0.94;
+      if (!strand1 && !strand2 && !strand3 && !isLeaf) {
+        a = 0;
+        r = 56; g = 88; b = 42;
+      } else {
+        const shade = clamp(meso * 0.65 + (isLeaf ? 0.35 : 0.1), 0, 1);
+        const col = gradientRamp(shade, [
+          [0.0, [48, 76, 36]],
+          [0.5, [68, 104, 48]],
+          [1.0, [94, 134, 62]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = isLeaf ? 0.68 : 0.46;
+        ao = 0.82;
+        rough = 0.72;
+      }
+      break;
+    }
+
+    case TILE_INDEX.BED_TOP_HEAD: {
+      // Crisp quilted ivory-white cotton linen for mattress, folded sheet cuff, and 3D pillow
+      const weave = (Math.sin(u * 130) * Math.sin(v * 130)) * 0.5 + 0.5;
+      const softFold = fbm2D(u * 5, v * 5, 2, 2.0, 0.5, 6947, 5);
+      const edgeShade = bevelMask(u, v, 0.09);
+      const lum = 228 + softFold * 16 + weave * 7 - grain * 4 - (1 - edgeShade) * 14;
+      r = lum;
+      g = lum - 3;
+      b = lum - 9;
+      h = 0.56 + softFold * 0.24 + weave * 0.08;
+      ao = 0.84 + edgeShade * 0.16;
+      rough = 0.88;
+      break;
+    }
+
+    case TILE_INDEX.BED_TOP_FOOT: {
+      // Plush quilted crimson wool duvet with subtle diamond stitching & woven textile grain
+      const weave = (Math.sin(u * 124) * Math.sin(v * 124)) * 0.5 + 0.5;
+      const du = (u + v) * 3.0;
+      const dv = (u - v + 2.0) * 3.0;
+      const stitchA = Math.abs((du % 1) - 0.5);
+      const stitchB = Math.abs((dv % 1) - 0.5);
+      const stitch = stitchA > 0.455 || stitchB > 0.455 ? 0.16 : 0;
+      const puff = clamp(1.0 - (stitchA * stitchA + stitchB * stitchB) * 1.4, 0, 1);
+      const col = gradientRamp(clamp(weave * 0.32 + macro * 0.34 + puff * 0.34 - stitch, 0, 1), [
+        [0.0, [132, 24, 28]],
+        [0.45, [172, 34, 38]],
+        [0.85, [198, 48, 48]],
+        [1.0, [214, 62, 58]],
+      ]);
+      r = col[0];
+      g = col[1];
+      b = col[2];
+      h = 0.48 + puff * 0.34 + weave * 0.08 - stitch * 0.4;
+      ao = bevAO * (0.86 + puff * 0.14 - stitch * 0.65);
+      rough = 0.9;
+      break;
+    }
+
+    case TILE_INDEX.BED_SIDE: {
+      // Upright bed profile (v = 1 is TOP, v = 0 is BOTTOM): crimson blanket top, white sheet trim, oak rail bottom
+      const weave = (Math.sin(u * 110) * Math.sin(v * 110)) * 0.5 + 0.5;
+      if (v > 0.52) {
+        const col = gradientRamp(clamp(weave * 0.4 + macro * 0.45, 0, 1), [
+          [0.0, [142, 26, 30]],
+          [0.5, [178, 36, 40]],
+          [1.0, [202, 50, 50]],
+        ]);
+        r = col[0]; g = col[1]; b = col[2];
+        h = 0.60 + weave * 0.12;
+        rough = 0.9;
+      } else if (v > 0.34) {
+        const lum = 226 + weave * 8;
+        r = lum; g = lum - 3; b = lum - 9;
+        h = 0.55;
+        rough = 0.86;
+      } else {
+        const woodGrain = directionalStreaks(u, v, 0.02, 4, 24, 6971, 8);
+        r = 128 + woodGrain * 34;
+        g = 86 + woodGrain * 24;
+        b = 48 + woodGrain * 14;
+        h = 0.48 + woodGrain * 0.24;
+        rough = 0.72;
+      }
+      break;
+    }
+
+    case TILE_INDEX.BED_END: {
+      // Warm crafted oak bed frame / headboard carpentry with rich wood grain & soft beveled panel
+      const isFrame = u < 0.11 || u > 0.89 || v < 0.12 || v > 0.88;
+      const woodGrain = directionalStreaks(u, v, 0.02, 4, 26, 6997, 8);
+      const col = gradientRamp(clamp(woodGrain * 0.65 + macro * 0.25 + meso * 0.1, 0, 1), [
+        [0.0, [106, 68, 36]],
+        [0.5, [138, 92, 50]],
+        [1.0, [164, 114, 64]],
+      ]);
+      const mult = isFrame ? 0.86 : 1.0;
+      r = col[0] * mult;
+      g = col[1] * mult;
+      b = col[2] * mult;
+      h = isFrame ? 0.72 : 0.50 + woodGrain * 0.22;
+      ao = bevAO * (isFrame ? 0.92 : 0.86);
+      rough = 0.68 - woodGrain * 0.08;
+      break;
+    }
   }
 
   return {
@@ -1834,7 +2240,7 @@ function sampleTilePixel(tileIdx: number, u: number, v: number): PixelSample {
 
 export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBRAtlasSet {
   const pad = 4;
-  const gridCols = 8;
+  const gridCols = 9;
   const slotSize = tileSize + pad * 2;
   const atlasPx = gridCols * slotSize;
   const ss = tileSize <= 64 ? 4 : 2; // 4x4 supersampling up to 64x64, 2x2 for 128x128 (256x256 effective)
@@ -1858,7 +2264,7 @@ export function generatePBRAtlases(tileSize: number, maxAnisotropy: number): PBR
   const imgO = ctxO.createImageData(atlasPx, atlasPx);
   const imgH = ctxH.createImageData(atlasPx, atlasPx);
 
-  const numTiles = 52;
+  const numTiles = 67;
   const tileAvgColors: THREE.Color[] = [];
   const heightBuf = new Float32Array(tileSize * tileSize);
 

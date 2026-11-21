@@ -414,7 +414,10 @@ export const RecipeBookPanel: React.FC<RecipeBookPanelProps> = ({
 
                   <div className="flex flex-wrap items-center gap-1 mt-1">
                     {entries.map(([ingId, req]) => {
-                      const have = ownedCounts[ingId] ?? 0;
+                      const have =
+                        ingId === 'planks'
+                          ? (ownedCounts.planks ?? 0) + (ownedCounts.spruce_planks ?? 0) + (ownedCounts.birch_planks ?? 0)
+                          : (ownedCounts[ingId] ?? 0);
                       const enough = mode === 'creative' || have >= req;
                       return (
                         <span

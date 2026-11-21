@@ -1188,8 +1188,8 @@ test('All 8 cave types (2 classic + 6 new) generate distinct existing-block biom
   const { generateMineChestLoot } = await import('./rules');
   const { getCaveTypeLabel } = await import('./i18n');
 
-  // Verify no new block IDs were added (still exact 48 block IDs 0..47)
-  assert.equal(Object.keys(BLOCK_IDS).length, 48, 'No new BLOCK_IDS should be added');
+  // Verify all block IDs are registered (48 base + 10 biome/bed blocks = 58)
+  assert.equal(Object.keys(BLOCK_IDS).length, 58, 'Expected 58 registered BLOCK_IDS');
   assert.equal(CAVE_TYPES.length, 8, 'Expected 8 distinct cave types (2 original + 6 new)');
 
   // All 8 cave types have localized DE & EN labels

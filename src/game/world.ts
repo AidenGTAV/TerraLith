@@ -12,15 +12,18 @@ import {
   WATER_LEVEL,
   isDoorOrGateBlock,
   isLandPlant,
+  isLeavesBlock,
   isSlabBlock,
   isWaterLoggedPlant,
+  isWoodBlock,
   type BlockId,
 } from './constants';
-import { getBiomeBlend, getTerrainHeight } from './noise';
+import { getBiomeBlend, getTerrainHeight, hash3D, isColdSnowyZoneAt, isPermanentSnowColumn } from './noise';
 import {
   SNOW_MAX_LAYERS,
   SNOW_NATURAL_MAX_LAYERS,
   canSnowAccumulateOn,
+  getBedPartnerOffset,
   getChunkSnowSweepColumn,
   getDoubleChestPartnerOffset,
   getSnowLayerHeight,
@@ -187,9 +190,13 @@ export class VoxelWorld {
   private snowSweepCursor = 0;
   private snowSweepEpoch = 0;
   private snowSweepTargetLayer = 1;
+  private coldSnowSweepCursor = 0;
+  private coldSnowSweepEpoch = 0;
+  private coldSnowSweepTargetLayer = 2;
   private meltSweepCursor = 0;
   private meltSweepEpoch = 0;
   public activeSnowBlanketLayers = 0;
+  public activeColdSnowLayers = 1;
   private simTime = 0;
   private randomTickAccum = 0;
   private readonly lightAccessor: BlockLightAccessor;
@@ -390,7 +397,15 @@ export class VoxelWorld {
   public exportBlockMeta(): Array<[string, BlockMeta]> {
     const out: Array<[string, BlockMeta]> = [];
     for (const [posKey, meta] of this.blockMeta.entries()) {
-      if (meta && (meta.facing !== undefined || meta.lit !== undefined || meta.open !== undefined || meta.half !== undefined)) {
+      if (
+        meta &&
+        (meta.facing !== undefined ||
+          meta.lit !== undefined ||
+          meta.open !== undefined ||
+          meta.half !== undefined ||
+          meta.chestHalf !== undefined ||
+          meta.bedPart !== undefined)
+      ) {
         out.push([posKey, { ...meta }]);
       }
     }
@@ -1014,10 +1029,68 @@ export class VoxelWorld {
         if (id === BLOCK_IDS.SNOW_LAYER) {
           return y + getSnowLayerHeight(this.getSnowLayers(bx, y, bz));
         }
+        if (id === BLOCK_IDS.BED) {
+          return y + 0.5625;
+        }
+        if (id === BLOCK_IDS.LILY_PAD) {
+          return y + 0.06;
+        }
         return y + 1;
       }
     }
     return WATER_LEVEL + 6;
+  }
+
+  /**
+   * Carves an organic Creeper blast crater centered at (cx, cy, cz),
+   * preserving bedrock and water while cleaning up paired beds/torches/metadata.
+   */
+  public applyExplosionCrater(
+    cx: number,
+    cy: number,
+    cz: number,
+    radius: number
+  ): Array<{ wx: number; wy: number; wz: number; blockId: BlockId }> {
+    const destroyed: Array<{ wx: number; wy: number; wz: number; blockId: BlockId }> = [];
+    const rCeil = Math.ceil(radius + 0.5);
+    const baseX = Math.floor(cx);
+    const baseY = Math.floor(cy);
+    const baseZ = Math.floor(cz);
+
+    for (let dy = -rCeil; dy <= rCeil; dy++) {
+      const wy = baseY + dy;
+      if (wy <= 1 || wy >= CHUNK_HEIGHT - 1) continue;
+      for (let dz = -rCeil; dz <= rCeil; dz++) {
+        const wz = baseZ + dz;
+        for (let dx = -rCeil; dx <= rCeil; dx++) {
+          const wx = baseX + dx;
+          const dist = Math.hypot(wx + 0.5 - cx, wy + 0.5 - cy, wz + 0.5 - cz);
+          const jitter = 0.84 + hash3D(wx, wy, wz, this.seed + 9901) * 0.28;
+          if (dist > radius * jitter) continue;
+
+          const bid = this.getBlock(wx, wy, wz);
+          if (bid === BLOCK_IDS.AIR || bid === BLOCK_IDS.BEDROCK || bid === BLOCK_IDS.WATER) {
+            continue;
+          }
+          // Stone/ore resistance on the outer fringe
+          const def = BLOCKS[bid];
+          if (def && def.hardness >= 3.0 && dist > radius * 0.72) continue;
+
+          if (bid === BLOCK_IDS.BED) {
+            const bMeta = this.blockMeta.get(`${wx},${wy},${wz}`);
+            if (bMeta?.bedPart) {
+              const [pdx, pdz] = getBedPartnerOffset(bMeta.facing, bMeta.bedPart);
+              if (this.getBlock(wx + pdx, wy, wz + pdz) === BLOCK_IDS.BED) {
+                this.setBlock(wx + pdx, wy, wz + pdz, BLOCK_IDS.AIR, true, true);
+              }
+            }
+          }
+          this.setBlock(wx, wy, wz, BLOCK_IDS.AIR, true, true);
+          destroyed.push({ wx, wy, wz, blockId: bid });
+        }
+      }
+    }
+    return destroyed;
   }
 
   public isSkyExposed(wx: number, wy: number, wz: number): boolean {
@@ -1113,8 +1186,12 @@ export class VoxelWorld {
     }
 
     this.chunks.set(key, chunk);
-    if (this.activeSnowBlanketLayers > 0 && (!dMap || dMap.size === 0)) {
-      this.applySnowBlanketToChunk(chunk, this.activeSnowBlanketLayers);
+    if (!dMap || dMap.size === 0) {
+      if (this.activeSnowBlanketLayers > 0) {
+        this.applySnowBlanketToChunk(chunk, this.activeSnowBlanketLayers, false);
+      } else if (this.activeColdSnowLayers > 1) {
+        this.applySnowBlanketToChunk(chunk, this.activeColdSnowLayers, true);
+      }
     }
     seedChunkBlockLight(this.lightAccessor, cx, cz);
     this.markDirty(cx - 1, cz);
@@ -1283,7 +1360,10 @@ export class VoxelWorld {
     // 4. Mesh dirty chunks (player-edited priority chunks sync for 0-frame feel, streaming chunks via WebWorker)
     let meshedCount = 0;
     const maxMeshDispatch = useWorker ? 4 : 3;
-    while (meshedCount < maxMeshDispatch && performance.now() - t0 < 4.0) {
+    while (
+      meshedCount < maxMeshDispatch &&
+      (performance.now() - t0 < 4.0 || (useWorker && meshedCount < 2))
+    ) {
       let bestChunk: Chunk | null = null;
       let bestDist = Infinity;
       let bestIsPriority = false;
@@ -1541,13 +1621,13 @@ export class VoxelWorld {
         if (hasGrassNeighbor) {
           this.setBlock(rx, topY, rz, BLOCK_IDS.GRASS_BLOCK, true, false);
         }
-      } else if (bid === BLOCK_IDS.LEAVES) {
+      } else if (isLeavesBlock(bid)) {
         // Check 3-block Manhattan radius for Wood
         let nearWood = false;
         for (let dy = -3; dy <= 3 && !nearWood; dy++) {
           for (let dz = -3; dz <= 3 && !nearWood; dz++) {
             for (let dx = -3; dx <= 3; dx++) {
-              if (this.getBlock(rx + dx, topY + dy, rz + dz) === BLOCK_IDS.WOOD) {
+              if (isWoodBlock(this.getBlock(rx + dx, topY + dy, rz + dz))) {
                 nearWood = true;
                 break;
               }
@@ -1580,7 +1660,7 @@ export class VoxelWorld {
         if (!this.isSkyExposed(bx, y + 1, bz)) return changed;
         const curLayers = this.getSnowLayers(bx, y, bz);
         const belowId = this.getBlock(bx, y - 1, bz);
-        const cap = belowId === BLOCK_IDS.LEAVES ? Math.min(maxLayers, 2) : maxLayers;
+        const cap = isLeavesBlock(belowId) ? Math.min(maxLayers, 2) : maxLayers;
         const step = stepSnowLayerGrowth(
           bid,
           curLayers,
@@ -1593,11 +1673,11 @@ export class VoxelWorld {
           changed = true;
         }
         // Keep scanning downward through tree canopies so ground under trees also gets snow
-        if (belowId === BLOCK_IDS.LEAVES) continue;
+        if (isLeavesBlock(belowId)) continue;
         return changed;
       }
 
-      if (bid === BLOCK_IDS.LEAVES) {
+      if (isLeavesBlock(bid)) {
         if (y + 1 < CHUNK_HEIGHT - 1) {
           const aboveId = chunk.blocks[localIndex(lx, y + 1, lz)];
           if (aboveId === BLOCK_IDS.AIR && this.isSkyExposed(bx, y + 1, bz)) {
@@ -1647,7 +1727,7 @@ export class VoxelWorld {
     return changed;
   }
 
-  private applySnowBlanketToChunk(chunk: Chunk, layers: number): number {
+  private applySnowBlanketToChunk(chunk: Chunk, layers: number, onlyColdColumns = false): number {
     const target = Math.max(1, Math.min(SNOW_MAX_LAYERS, Math.round(layers)));
     const baseWx = chunk.cx * CHUNK_SIZE;
     const baseWz = chunk.cz * CHUNK_SIZE;
@@ -1660,13 +1740,16 @@ export class VoxelWorld {
         for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
           const bid = chunk.blocks[localIndex(lx, y, lz)];
           if (bid === BLOCK_IDS.AIR) continue;
+          if (onlyColdColumns && !isColdSnowyZoneAt(bx, y, bz, this.seed)) {
+            break;
+          }
           if (bid === BLOCK_IDS.SNOW_LAYER) {
             const belowId = chunk.blocks[localIndex(lx, y - 1, lz)];
-            const tLayers = belowId === BLOCK_IDS.LEAVES ? Math.min(target, 2) : target;
+            const tLayers = isLeavesBlock(belowId) ? Math.min(target, 2) : target;
             this.setSnowLayer(bx, y, bz, tLayers, true, false);
             placed++;
-            if (belowId === BLOCK_IDS.LEAVES) continue;
-          } else if (bid === BLOCK_IDS.LEAVES) {
+            if (isLeavesBlock(belowId)) continue;
+          } else if (isLeavesBlock(bid)) {
             if (
               y + 1 < CHUNK_HEIGHT - 1 &&
               chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
@@ -1712,14 +1795,61 @@ export class VoxelWorld {
     _px: number,
     _pz: number,
     columnsPerChunk = 6,
-    maxLayers = SNOW_NATURAL_MAX_LAYERS
+    maxLayers = SNOW_NATURAL_MAX_LAYERS,
+    onlyColdColumns = false
   ): number {
     const capMax = Math.max(1, Math.min(SNOW_MAX_LAYERS, maxLayers));
+    const steps = Math.max(1, Math.min(32, Math.round(columnsPerChunk)));
+    let changed = 0;
+
+    if (onlyColdColumns) {
+      // Cold biomes already have permanent layer-1 snow, so start thickening from layer 2 immediately
+      // while also filling any bare/cleared cold columns with layer 1 on the first touch.
+      const minColdTarget = Math.min(capMax, 2);
+      if (this.coldSnowSweepTargetLayer < minColdTarget) {
+        this.coldSnowSweepTargetLayer = minColdTarget;
+      } else if (this.coldSnowSweepTargetLayer > capMax) {
+        this.coldSnowSweepTargetLayer = capMax;
+      }
+
+      for (let s = 0; s < steps; s++) {
+        for (const chunk of this.chunks.values()) {
+          if (!chunk.generated) continue;
+          const colIdx = getChunkSnowSweepColumn(
+            chunk.cx,
+            chunk.cz,
+            this.coldSnowSweepCursor,
+            this.coldSnowSweepEpoch + 3571,
+            this.seed
+          );
+          const lx = colIdx & 15;
+          const lz = colIdx >> 4;
+          const bx = chunk.cx * CHUNK_SIZE + lx;
+          const bz = chunk.cz * CHUNK_SIZE + lz;
+          if (!isColdSnowyZoneAt(bx, this.getSurfaceY(bx, bz), bz, this.seed)) {
+            continue;
+          }
+          if (this.depositSnowAt(bx, bz, this.coldSnowSweepTargetLayer)) {
+            changed++;
+          }
+        }
+
+        this.coldSnowSweepCursor++;
+        if (this.coldSnowSweepCursor >= 256) {
+          this.coldSnowSweepCursor = 0;
+          this.coldSnowSweepEpoch++;
+          this.activeColdSnowLayers = Math.max(this.activeColdSnowLayers, this.coldSnowSweepTargetLayer);
+          if (this.coldSnowSweepTargetLayer < capMax) {
+            this.coldSnowSweepTargetLayer++;
+          }
+        }
+      }
+      return changed;
+    }
+
     if (this.snowSweepTargetLayer > capMax) {
       this.snowSweepTargetLayer = capMax;
     }
-    const steps = Math.max(1, Math.min(32, Math.round(columnsPerChunk)));
-    let changed = 0;
 
     for (let s = 0; s < steps; s++) {
       for (const chunk of this.chunks.values()) {
@@ -1735,7 +1865,11 @@ export class VoxelWorld {
         const lz = colIdx >> 4;
         const bx = chunk.cx * CHUNK_SIZE + lx;
         const bz = chunk.cz * CHUNK_SIZE + lz;
-        if (this.depositSnowAt(bx, bz, this.snowSweepTargetLayer)) {
+        const colTarget =
+          this.snowSweepTargetLayer === 1 && isColdSnowyZoneAt(bx, this.getSurfaceY(bx, bz), bz, this.seed)
+            ? Math.min(capMax, 2)
+            : this.snowSweepTargetLayer;
+        if (this.depositSnowAt(bx, bz, colTarget)) {
           changed++;
         }
       }
@@ -1745,6 +1879,7 @@ export class VoxelWorld {
         this.snowSweepCursor = 0;
         this.snowSweepEpoch++;
         this.activeSnowBlanketLayers = Math.max(this.activeSnowBlanketLayers, this.snowSweepTargetLayer);
+        this.activeColdSnowLayers = Math.max(this.activeColdSnowLayers, this.snowSweepTargetLayer);
         if (this.snowSweepTargetLayer < capMax) {
           this.snowSweepTargetLayer++;
         }
@@ -1756,8 +1891,10 @@ export class VoxelWorld {
   /**
    * Uniform world-wide snow melting across all loaded chunks using chunk-unique randomized columns.
    * Restores buried flowers and tall grass when the final snow layer melts back to bare ground.
+   * When `preserveColdColumns` is true (e.g. global rainfall where cold zones are snowing instead),
+   * snowy cold regions are left untouched so accumulating snow never melts during rain.
    */
-  public stepSnowMelting(_px: number, _pz: number, columnsPerChunk = 6): number {
+  public stepSnowMelting(_px: number, _pz: number, columnsPerChunk = 6, preserveColdColumns = false): number {
     const steps = Math.max(1, Math.min(32, Math.round(columnsPerChunk)));
     let changed = 0;
 
@@ -1777,10 +1914,20 @@ export class VoxelWorld {
         const bz = chunk.cz * CHUNK_SIZE + lz;
         for (let y = CHUNK_HEIGHT - 2; y >= 1; y--) {
           const bid = chunk.blocks[localIndex(lx, y, lz)];
-          if (bid === BLOCK_IDS.AIR || bid === BLOCK_IDS.LEAVES) continue;
+          if (bid === BLOCK_IDS.AIR || isLeavesBlock(bid)) continue;
           if (bid === BLOCK_IDS.SNOW_LAYER) {
             const belowId = chunk.blocks[localIndex(lx, y - 1, lz)];
+            if (preserveColdColumns && isColdSnowyZoneAt(bx, y - 1, bz, this.seed)) {
+              if (isLeavesBlock(belowId)) continue;
+              break;
+            }
             const curLayers = this.getSnowLayers(bx, y, bz);
+            // Keep permanent Taiga and high Mountain snow blankets (at least 1 layer) intact during sunny weather
+            const isPermanentSnow = isPermanentSnowColumn(bx, bz, y - 1, this.seed);
+            if (isPermanentSnow && curLayers <= 1) {
+              if (isLeavesBlock(belowId)) continue;
+              break;
+            }
             const melt = stepSnowLayerMelt(bid, curLayers);
             if (melt.changed) {
               if (melt.nextBlockId === BLOCK_IDS.AIR) {
@@ -1797,7 +1944,7 @@ export class VoxelWorld {
               }
               changed++;
             }
-            if (belowId === BLOCK_IDS.LEAVES) continue;
+            if (isLeavesBlock(belowId)) continue;
           }
           break;
         }
@@ -1811,6 +1958,12 @@ export class VoxelWorld {
           this.activeSnowBlanketLayers--;
         }
         this.snowSweepTargetLayer = Math.max(1, this.activeSnowBlanketLayers + 1);
+        if (!preserveColdColumns) {
+          if (this.activeColdSnowLayers > 1) {
+            this.activeColdSnowLayers--;
+          }
+          this.coldSnowSweepTargetLayer = Math.max(2, this.activeColdSnowLayers + 1);
+        }
       }
     }
     return changed;
@@ -1862,11 +2015,11 @@ export class VoxelWorld {
           if (bid === BLOCK_IDS.AIR) continue;
           if (bid === BLOCK_IDS.SNOW_LAYER) {
             const belowId = this.getBlock(bx, y - 1, bz);
-            const tLayers = belowId === BLOCK_IDS.LEAVES ? Math.min(target, 2) : target;
+            const tLayers = isLeavesBlock(belowId) ? Math.min(target, 2) : target;
             this.setSnowLayer(bx, y, bz, tLayers, true, false);
             placed++;
-            if (belowId === BLOCK_IDS.LEAVES) continue;
-          } else if (bid === BLOCK_IDS.LEAVES) {
+            if (isLeavesBlock(belowId)) continue;
+          } else if (isLeavesBlock(bid)) {
             if (
               y + 1 < CHUNK_HEIGHT - 1 &&
               chunk.blocks[localIndex(lx, y + 1, lz)] === BLOCK_IDS.AIR &&
@@ -2085,7 +2238,7 @@ export class VoxelWorld {
         const wy = Number(parts[1]);
         const wz = Number(parts[2]);
         if (wx >= minX && wx <= maxX && wz >= minZ && wz <= maxZ) {
-          blockMeta.push([wx, wy, wz, meta.facing ?? 'S', Boolean(meta.lit), meta.open, meta.half, meta.chestHalf]);
+          blockMeta.push([wx, wy, wz, meta.facing ?? 'S', Boolean(meta.lit), meta.open, meta.half, meta.chestHalf, meta.bedPart]);
         }
       }
     }
@@ -2315,12 +2468,16 @@ export class VoxelWorld {
       if (by >= 0 && by < CHUNK_HEIGHT) {
         const bid = this.getBlock(bx, by, bz);
         if (bid !== BLOCK_IDS.AIR && (includeWater || bid !== BLOCK_IDS.WATER)) {
-          if (bid === BLOCK_IDS.SNOW_LAYER || isSlabBlock(bid)) {
+          if (bid === BLOCK_IDS.SNOW_LAYER || isSlabBlock(bid) || bid === BLOCK_IDS.BED || bid === BLOCK_IDS.LILY_PAD) {
             const slabHalf = isSlabBlock(bid) ? (this.blockMeta.get(`${bx},${by},${bz}`)?.half ?? 'bottom') : null;
             const boxMinY = slabHalf === 'top' ? by + 0.5 : by;
             const boxMaxY =
               bid === BLOCK_IDS.SNOW_LAYER
                 ? by + getSnowLayerHeight(this.getSnowLayers(bx, by, bz))
+                : bid === BLOCK_IDS.BED
+                ? by + 0.5625
+                : bid === BLOCK_IDS.LILY_PAD
+                ? by + 0.08
                 : slabHalf === 'bottom'
                 ? by + 0.5
                 : by + 1.0;

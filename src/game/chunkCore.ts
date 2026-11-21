@@ -10,6 +10,7 @@ import {
   CHUNK_SIZE,
   TILE_INDEX,
   WATER_LEVEL,
+  isLeavesBlock,
   isSlabBlock,
   isStairBlock,
   isWaterLoggedPlant,
@@ -23,6 +24,8 @@ import {
   getTerrainHeight,
   hash2D,
   hash3D,
+  isPermanentSnowColumn,
+  sampleBiomeProfile,
   sampleCaveAt,
   sampleCaveColumnInfo,
   smoothstep,
@@ -32,6 +35,7 @@ import {
   CACTUS_INSET,
   SNOW_MAX_LAYERS,
   SUNKEN_RUIN_REGION_SIZE,
+  getBedPartnerOffset,
   getBuriedTreasureSiteForRuin,
   getDoubleChestPartnerOffset,
   getRuinSiteForRegion,
@@ -117,7 +121,7 @@ export interface ChunkMeshInput {
   snowLayers: Array<[number, number, number, number]>;
   /** [wx, wy, wz, plantBlockId] flowers / tall grass covered by snow layers within chunk */
   coveredPlants?: Array<[number, number, number, BlockId]>;
-  /** [wx, wy, wz, facing, lit, open?, half?, chestHalf?] entries within chunk + 1-block border */
+  /** [wx, wy, wz, facing, lit, open?, half?, chestHalf?, bedPart?] entries within chunk + 1-block border */
   blockMeta: Array<
     [
       number,
@@ -127,7 +131,8 @@ export interface ChunkMeshInput {
       boolean,
       boolean?,
       ('bottom' | 'top' | 'double')?,
-      ('left' | 'right')?
+      ('left' | 'right')?,
+      ('head' | 'foot')?
     ]
   >;
   /** [wx, wy, wz] grazed grass blocks within chunk */
@@ -349,8 +354,14 @@ export function generateChunkBlocks(
     for (let lx = 0; lx < CHUNK_SIZE; lx++) {
       const wx = baseWx + lx;
       const h = getTerrainHeight(wx, wz, seed);
-      const biome = getBiomeBlend(wx, wz, seed);
-      const oceanBlend = getOceanBlend(wx, wz, seed);
+      const profile = sampleBiomeProfile(wx, wz, seed);
+      const biome = profile.desertBlend;
+      const oceanBlend = profile.oceanBlend;
+      const isMountain =
+        profile.id === 'mountains' || (profile.mountainWeight > 0.44 && profile.desertBlend < 0.5);
+      const isTaiga = profile.id === 'taiga';
+      const isBirch = profile.id === 'birch_forest';
+      const isSwamp = profile.id === 'swamp';
       const surfaceNoise = hash2D(wx, wz, seed + 911);
 
       blocks[chunkLocalIndex(lx, 0, lz)] = BLOCK_IDS.BEDROCK;
@@ -373,49 +384,130 @@ export function generateChunkBlocks(
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.IRON_ORE;
         } else if (y >= 6 && y < h - 4 && coalVein > 0.99840 && coalFine > 0.56) {
           blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.COAL_ORE;
+        } else if (
+          isMountain &&
+          y >= WATER_LEVEL + 6 &&
+          y < h - 1 &&
+          hash3D(wx >> 1, y >> 1, wz >> 1, seed + 2801) > 0.92 &&
+          hash3D(wx, y, wz, seed + 2819) > 0.44
+        ) {
+          // Exposed mountain cliff ore veins (coal, iron & high-altitude gold)
+          const orePick = hash3D(wx >> 2, y >> 2, wz >> 2, seed + 2837);
+          blocks[chunkLocalIndex(lx, y, lz)] =
+            y >= WATER_LEVEL + 24 && orePick > 0.82
+              ? BLOCK_IDS.GOLD_ORE
+              : orePick > 0.44
+              ? BLOCK_IDS.IRON_ORE
+              : BLOCK_IDS.COAL_ORE;
         } else {
           blocks[chunkLocalIndex(lx, y, lz)] = pocket > 0.93 && y < h - 5 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
         }
       }
 
       const isDesertSurface = biome > 0.62 || (biome > 0.35 && surfaceNoise < (biome - 0.35) * 3.5);
+      // Estimate local terrain slope for exposed mountain cliffs
+      let isRockyCliff = false;
+      if (isMountain && h >= WATER_LEVEL + 10) {
+        const hE = getTerrainHeight(wx + 1, wz, seed);
+        const hS = getTerrainHeight(wx, wz + 1, seed);
+        const slope = Math.max(Math.abs(h - hE), Math.abs(h - hS));
+        isRockyCliff = slope >= 2 || h >= WATER_LEVEL + 20 || (h >= WATER_LEVEL + 13 && surfaceNoise > 0.42);
+      }
+
       for (let y = Math.max(1, h - 3); y < h; y++) {
-        blocks[chunkLocalIndex(lx, y, lz)] = isDesertSurface || oceanBlend > 0.32 ? BLOCK_IDS.SAND : BLOCK_IDS.DIRT;
+        if (isRockyCliff) {
+          const cliffVein = hash3D(wx >> 1, y >> 1, wz >> 1, seed + 2851);
+          const cliffFine = hash3D(wx, y, wz, seed + 2861);
+          if (cliffVein > 0.88 && cliffFine > 0.46) {
+            const oreKind = hash3D(wx >> 2, y >> 2, wz >> 2, seed + 2879);
+            blocks[chunkLocalIndex(lx, y, lz)] =
+              y >= WATER_LEVEL + 24 && oreKind > 0.82
+                ? BLOCK_IDS.GOLD_ORE
+                : oreKind > 0.44
+                ? BLOCK_IDS.IRON_ORE
+                : BLOCK_IDS.COAL_ORE;
+          } else {
+            blocks[chunkLocalIndex(lx, y, lz)] = surfaceNoise > 0.86 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
+          }
+        } else if (isSwamp && h <= WATER_LEVEL + 2) {
+          blocks[chunkLocalIndex(lx, y, lz)] = BLOCK_IDS.SWAMP_MUD;
+        } else {
+          blocks[chunkLocalIndex(lx, y, lz)] = isDesertSurface || oceanBlend > 0.32 ? BLOCK_IDS.SAND : BLOCK_IDS.DIRT;
+        }
       }
 
       // Top layer & underwater riverbed / ocean seafloor
       if (h < WATER_LEVEL) {
-        const deepBed = h <= WATER_LEVEL - 3 && hash2D(wx >> 1, wz >> 1, seed + 1597) > 0.45;
-        blocks[chunkLocalIndex(lx, h, lz)] = deepBed ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
-        if (h >= 2) {
-          blocks[chunkLocalIndex(lx, h - 1, lz)] = BLOCK_IDS.SAND;
-        }
-        for (let wy = h + 1; wy <= WATER_LEVEL; wy++) {
-          blocks[chunkLocalIndex(lx, wy, lz)] = BLOCK_IDS.WATER;
-        }
-        if (h <= WATER_LEVEL - 2) {
-          const distSpawnLake = Math.hypot(wx - 21, wz - 15);
-          const reefCluster = hash2D(wx >> 2, wz >> 2, seed + 2411);
-          const floraRoll = hash2D(wx, wz, seed + 2473);
-          const coralRoll = hash2D(wx, wz, seed + 2503);
-          const inCoralZone =
-            distSpawnLake < 11.5 ||
-            reefCluster > 0.64 ||
-            (oceanBlend > 0.45 && reefCluster > 0.40);
-
-          const coralChance = oceanBlend > 0.45 ? 0.24 : 0.19;
-          const grassChance = distSpawnLake < 12 ? 0.52 : oceanBlend > 0.45 ? 0.48 : 0.34;
-          if (inCoralZone && floraRoll < coralChance) {
-            const coralId =
-              coralRoll < 0.36
-                ? BLOCK_IDS.CORAL_RED
-                : coralRoll < 0.70
-                ? BLOCK_IDS.CORAL_BLUE
-                : BLOCK_IDS.CORAL_GOLD;
-            blocks[chunkLocalIndex(lx, h + 1, lz)] = coralId;
-          } else if (floraRoll < grassChance) {
+        if (isSwamp) {
+          blocks[chunkLocalIndex(lx, h, lz)] = surfaceNoise > 0.32 ? BLOCK_IDS.SWAMP_MUD : BLOCK_IDS.DIRT;
+          if (h >= 2) {
+            blocks[chunkLocalIndex(lx, h - 1, lz)] = BLOCK_IDS.SWAMP_MUD;
+          }
+          for (let wy = h + 1; wy <= WATER_LEVEL; wy++) {
+            blocks[chunkLocalIndex(lx, wy, lz)] = BLOCK_IDS.WATER;
+          }
+          // Floating Swamp Lily Pads on calm shallow marsh water
+          if (WATER_LEVEL + 1 < CHUNK_HEIGHT) {
+            const padCluster = hash2D(wx >> 2, wz >> 2, seed + 2903);
+            const padRoll = hash2D(wx, wz, seed + 2917);
+            if (padCluster > 0.46 && padRoll < 0.24) {
+              blocks[chunkLocalIndex(lx, WATER_LEVEL + 1, lz)] = BLOCK_IDS.LILY_PAD;
+            }
+          }
+          if (h <= WATER_LEVEL - 2 && hash2D(wx, wz, seed + 2927) < 0.30) {
             blocks[chunkLocalIndex(lx, h + 1, lz)] = BLOCK_IDS.SEAGRASS;
           }
+        } else {
+          const deepBed = h <= WATER_LEVEL - 3 && hash2D(wx >> 1, wz >> 1, seed + 1597) > 0.45;
+          blocks[chunkLocalIndex(lx, h, lz)] = deepBed ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
+          if (h >= 2) {
+            blocks[chunkLocalIndex(lx, h - 1, lz)] = BLOCK_IDS.SAND;
+          }
+          for (let wy = h + 1; wy <= WATER_LEVEL; wy++) {
+            blocks[chunkLocalIndex(lx, wy, lz)] = BLOCK_IDS.WATER;
+          }
+          if (h <= WATER_LEVEL - 2) {
+            const distSpawnLake = Math.hypot(wx - 21, wz - 15);
+            const reefCluster = hash2D(wx >> 2, wz >> 2, seed + 2411);
+            const floraRoll = hash2D(wx, wz, seed + 2473);
+            const coralRoll = hash2D(wx, wz, seed + 2503);
+            const inCoralZone =
+              distSpawnLake < 11.5 ||
+              reefCluster > 0.64 ||
+              (oceanBlend > 0.45 && reefCluster > 0.40);
+
+            const coralChance = oceanBlend > 0.45 ? 0.24 : 0.19;
+            const grassChance = distSpawnLake < 12 ? 0.52 : oceanBlend > 0.45 ? 0.48 : 0.34;
+            if (inCoralZone && floraRoll < coralChance) {
+              const coralId =
+                coralRoll < 0.36
+                  ? BLOCK_IDS.CORAL_RED
+                  : coralRoll < 0.70
+                  ? BLOCK_IDS.CORAL_BLUE
+                  : BLOCK_IDS.CORAL_GOLD;
+              blocks[chunkLocalIndex(lx, h + 1, lz)] = coralId;
+            } else if (floraRoll < grassChance) {
+              blocks[chunkLocalIndex(lx, h + 1, lz)] = BLOCK_IDS.SEAGRASS;
+            }
+          }
+        }
+      } else if (isRockyCliff) {
+        // Rocky Mountain cliff top with exposed surface ore veins
+        const surfVein = hash3D(wx >> 1, h >> 1, wz >> 1, seed + 2887);
+        if (surfVein > 0.87 && surfaceNoise > 0.40) {
+          const orePick = hash2D(wx >> 2, wz >> 2, seed + 2897);
+          blocks[chunkLocalIndex(lx, h, lz)] =
+            h >= WATER_LEVEL + 24 && orePick > 0.80
+              ? BLOCK_IDS.GOLD_ORE
+              : orePick > 0.42
+              ? BLOCK_IDS.IRON_ORE
+              : BLOCK_IDS.COAL_ORE;
+        } else {
+          blocks[chunkLocalIndex(lx, h, lz)] = surfaceNoise > 0.84 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.STONE;
+        }
+        // Permanent alpine snow blanket on high mountain peaks
+        if (isPermanentSnowColumn(wx, wz, h, seed) && h + 1 < CHUNK_HEIGHT) {
+          blocks[chunkLocalIndex(lx, h + 1, lz)] = BLOCK_IDS.SNOW_LAYER;
         }
       } else if (isDesertSurface) {
         blocks[chunkLocalIndex(lx, h, lz)] = BLOCK_IDS.SAND;
@@ -430,10 +522,22 @@ export function generateChunkBlocks(
                 : BLOCK_IDS.STONE;
           }
         }
+      } else if (isSwamp && h <= WATER_LEVEL + 2) {
+        // Muddy bog banks & mossy swamp turf
+        const isMudBank = h === WATER_LEVEL || (h === WATER_LEVEL + 1 && surfaceNoise > 0.38) || surfaceNoise > 0.74;
+        blocks[chunkLocalIndex(lx, h, lz)] = isMudBank ? BLOCK_IDS.SWAMP_MUD : BLOCK_IDS.GRASS_BLOCK;
+        if (h + 1 < CHUNK_HEIGHT && Math.hypot(wx, wz) > 6) {
+          const vegRoll = hash2D(wx, wz, seed + 1889);
+          if (!isMudBank && vegRoll < 0.032) {
+            blocks[chunkLocalIndex(lx, h + 1, lz)] = surfaceNoise > 0.5 ? BLOCK_IDS.BLUEBELL : BLOCK_IDS.LAVENDER;
+          } else if (vegRoll < 0.24) {
+            blocks[chunkLocalIndex(lx, h + 1, lz)] = BLOCK_IDS.TALL_GRASS;
+          }
+        }
       } else if (h === WATER_LEVEL || (oceanBlend > 0.18 && h <= WATER_LEVEL + 3)) {
         blocks[chunkLocalIndex(lx, h, lz)] = surfaceNoise > 0.80 ? BLOCK_IDS.GRAVEL : BLOCK_IDS.SAND;
       } else {
-        const shoreSand = h === WATER_LEVEL + 1 && surfaceNoise > 0.56;
+        const shoreSand = !isTaiga && !isSwamp && h === WATER_LEVEL + 1 && surfaceNoise > 0.56;
         const gravelPatch = !shoreSand && hash2D(wx >> 2, wz >> 2, seed + 1777) > 0.91 && surfaceNoise > 0.35;
         const hillRockSeam =
           !shoreSand &&
@@ -452,13 +556,21 @@ export function generateChunkBlocks(
             : BLOCK_IDS.STONE
           : BLOCK_IDS.GRASS_BLOCK;
 
-        if (!shoreSand && !gravelPatch && !hillRockSeam && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
+        if (isPermanentSnowColumn(wx, wz, h, seed) && h + 1 < CHUNK_HEIGHT) {
+          // Permanent Taiga & alpine snow blanket
+          blocks[chunkLocalIndex(lx, h + 1, lz)] = BLOCK_IDS.SNOW_LAYER;
+        } else if (!shoreSand && !gravelPatch && !hillRockSeam && oceanBlend <= 0.22 && Math.hypot(wx, wz) > 3.5) {
           const vegRoll = hash2D(wx, wz, seed + 1889);
           const density = 1.0 - smoothstep(0.35, 0.7, biome);
-          const meadowBoost = hash2D(wx >> 3, wz >> 3, seed + 1913) > 0.65 ? 1.55 : 1.0;
+          const meadowBoost =
+            isBirch
+              ? 1.95
+              : hash2D(wx >> 3, wz >> 3, seed + 1913) > 0.65
+              ? 1.55
+              : 1.0;
           if (vegRoll < 0.038 * density * meadowBoost) {
             blocks[chunkLocalIndex(lx, h + 1, lz)] = pickMeadowFlower(wx, wz, biome, seed);
-          } else if (vegRoll < 0.17 * density) {
+          } else if (vegRoll < (isBirch ? 0.22 : 0.17) * density) {
             blocks[chunkLocalIndex(lx, h + 1, lz)] = BLOCK_IDS.TALL_GRASS;
           }
         }
@@ -896,7 +1008,7 @@ export function generateChunkBlocks(
     }
   }
 
-  // Trees (deterministic across chunk borders by scanning 3-block halo)
+  // Biome-Specific Trees (Oak, Taiga Spruce, Birch, and Vine-Draped Swamp Oak)
   for (let tz = -3; tz < CHUNK_SIZE + 3; tz++) {
     const wz = baseWz + tz;
     for (let tx = -3; tx < CHUNK_SIZE + 3; tx++) {
@@ -908,45 +1020,154 @@ export function generateChunkBlocks(
       const targetZ = cellZ * 7 + Math.floor(hash2D(cellX, cellZ, seed + 3109) * 5) + 1;
       if (wx !== targetX || wz !== targetZ) continue;
 
-      const biome = getBiomeBlend(wx, wz, seed);
-      if (biome > 0.52 || getOceanBlend(wx, wz, seed) > 0.22) continue;
-      if (hash2D(wx, wz, seed + 3121) > 0.62) continue;
+      const profile = sampleBiomeProfile(wx, wz, seed);
+      if (profile.desertBlend > 0.52 || profile.oceanBlend > 0.22) continue;
 
       const groundY = getTerrainHeight(wx, wz, seed);
-      if (groundY <= WATER_LEVEL + 1) continue;
-      if (sampleCaveAt(wx, groundY, wz, groundY, getOceanBlend(wx, wz, seed), seed).carved) continue;
-      const trunkH = 4 + Math.floor(hash2D(wx, wz, seed + 3137) * 3);
-      const leanX = hash2D(wx, wz, seed + 3163) > 0.75 ? 1 : 0;
+      if (profile.id === 'mountains' && groundY > WATER_LEVEL + 20) continue;
+      if (profile.id !== 'swamp' && groundY <= WATER_LEVEL + 1) continue;
+      if (profile.id === 'swamp' && groundY < WATER_LEVEL) continue;
 
-      for (let y = 1; y <= trunkH; y++) {
-        const ox = y >= trunkH - 1 ? leanX : 0;
-        const lx = tx + ox;
-        const lz = tz;
-        if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
-          blocks[chunkLocalIndex(lx, groundY + y, lz)] = BLOCK_IDS.WOOD;
+      const densityChance =
+        profile.id === 'taiga'
+          ? 0.78
+          : profile.id === 'birch_forest'
+          ? 0.80
+          : profile.id === 'swamp'
+          ? 0.66
+          : profile.id === 'mountains'
+          ? 0.32
+          : 0.62;
+      if (hash2D(wx, wz, seed + 3121) > densityChance) continue;
+      if (sampleCaveAt(wx, groundY, wz, groundY, profile.oceanBlend, seed).carved) continue;
+
+      const setTreeBlock = (lx: number, ly: number, lz: number, bid: BlockId, onlyAir = true) => {
+        if (lx < 0 || lx >= CHUNK_SIZE || lz < 0 || lz >= CHUNK_SIZE || ly < 1 || ly >= CHUNK_HEIGHT) return;
+        const idx = chunkLocalIndex(lx, ly, lz);
+        if (!onlyAir || blocks[idx] === BLOCK_IDS.AIR || blocks[idx] === BLOCK_IDS.SNOW_LAYER) {
+          blocks[idx] = bid;
         }
-      }
+      };
 
-      const crownBase = groundY + trunkH - 1;
-      for (let dy = 0; dy <= 3; dy++) {
-        const rad = dy === 0 || dy === 1 ? 2 : dy === 2 ? 2 : 1;
-        for (let dz = -rad; dz <= rad; dz++) {
-          for (let dx = -rad; dx <= rad; dx++) {
-            const dist = Math.abs(dx) + Math.abs(dz);
-            if (dy === 1 && dist > 3) continue;
-            if (dy === 2 && dist > 2) continue;
-            if (dy === 3 && dist > 1) continue;
-            if (dy <= 1 && Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2D(wx + dx, wz + dz, dy) > 0.45) {
-              continue;
-            }
-            const lx = tx + leanX + dx;
-            const lz = tz + dz;
-            const ly = crownBase + dy;
-            if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE && ly < CHUNK_HEIGHT) {
-              const idx = chunkLocalIndex(lx, ly, lz);
-              if (blocks[idx] === BLOCK_IDS.AIR) {
-                blocks[idx] = BLOCK_IDS.LEAVES;
+      if (profile.id === 'taiga' || (profile.id === 'mountains' && groundY >= WATER_LEVEL + 12)) {
+        // Tall Conical Taiga Spruce Tree with permanent snow dusting on crown
+        const trunkH = 6 + Math.floor(hash2D(wx, wz, seed + 3137) * 4);
+        for (let y = 1; y <= trunkH; y++) {
+          setTreeBlock(tx, groundY + y, tz, BLOCK_IDS.SPRUCE_WOOD, false);
+        }
+        const crownStart = groundY + 3;
+        const crownTop = groundY + trunkH + 1;
+        const span = Math.max(3, crownTop - crownStart);
+        for (let ly = crownStart; ly <= crownTop; ly++) {
+          const t = (ly - crownStart) / span;
+          const rad = ly === crownTop ? 0 : t < 0.35 ? 2 : t < 0.76 ? 2 : 1;
+          const tierShrink = (ly - crownStart) % 2 === 1 && rad === 2 ? 1 : rad;
+          for (let dz = -tierShrink; dz <= tierShrink; dz++) {
+            for (let dx = -tierShrink; dx <= tierShrink; dx++) {
+              if (dx === 0 && dz === 0 && ly <= groundY + trunkH) continue;
+              const manhattan = Math.abs(dx) + Math.abs(dz);
+              if (tierShrink === 2 && manhattan > 3) continue;
+              if (tierShrink === 1 && manhattan > 2) continue;
+              setTreeBlock(tx + dx, ly, tz + dz, BLOCK_IDS.SPRUCE_LEAVES, true);
+              // Permanent snow dusting atop exposed spruce tips in Taiga
+              if (profile.id === 'taiga' && ly + 1 < CHUNK_HEIGHT && (ly === crownTop || manhattan >= tierShrink)) {
+                const lx = tx + dx;
+                const lz = tz + dz;
+                if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE) {
+                  const aboveIdx = chunkLocalIndex(lx, ly + 1, lz);
+                  if (blocks[aboveIdx] === BLOCK_IDS.AIR && hash2D(wx + dx, wz + dz, ly) > 0.35) {
+                    blocks[aboveIdx] = BLOCK_IDS.SNOW_LAYER;
+                  }
+                }
               }
+            }
+          }
+        }
+        setTreeBlock(tx, crownTop, tz, BLOCK_IDS.SPRUCE_LEAVES, true);
+        if (profile.id === 'taiga') {
+          setTreeBlock(tx, crownTop + 1, tz, BLOCK_IDS.SNOW_LAYER, true);
+        }
+      } else if (profile.id === 'birch_forest') {
+        // Tall Slender White-Barked Birch Tree
+        const trunkH = 5 + Math.floor(hash2D(wx, wz, seed + 3137) * 3);
+        for (let y = 1; y <= trunkH; y++) {
+          setTreeBlock(tx, groundY + y, tz, BLOCK_IDS.BIRCH_WOOD, false);
+        }
+        const crownBase = groundY + trunkH - 2;
+        for (let dy = 0; dy <= 3; dy++) {
+          const rad = dy <= 1 ? 2 : 1;
+          for (let dz = -rad; dz <= rad; dz++) {
+            for (let dx = -rad; dx <= rad; dx++) {
+              const dist = Math.abs(dx) + Math.abs(dz);
+              if (dy <= 1 && Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2D(wx + dx, wz + dz, dy + 17) > 0.38) {
+                continue;
+              }
+              if (dy === 2 && dist > 2) continue;
+              if (dy === 3 && dist > 1) continue;
+              setTreeBlock(tx + dx, crownBase + dy, tz + dz, BLOCK_IDS.BIRCH_LEAVES, true);
+            }
+          }
+        }
+      } else if (profile.id === 'swamp') {
+        // Broad Gnarled Swamp Oak with Hanging Vines
+        const trunkH = 4 + Math.floor(hash2D(wx, wz, seed + 3137) * 2);
+        for (let y = 1; y <= trunkH; y++) {
+          setTreeBlock(tx, groundY + y, tz, BLOCK_IDS.WOOD, false);
+        }
+        const crownBase = groundY + trunkH - 1;
+        for (let dy = 0; dy <= 2; dy++) {
+          const rad = dy <= 1 ? 3 : 2;
+          for (let dz = -rad; dz <= rad; dz++) {
+            for (let dx = -rad; dx <= rad; dx++) {
+              const dist = Math.abs(dx) + Math.abs(dz);
+              if (dy === 0 && dist > 4) continue;
+              if (dy === 1 && dist > 3) continue;
+              if (dy === 2 && dist > 2) continue;
+              if (Math.abs(dx) === rad && Math.abs(dz) === rad) continue;
+              setTreeBlock(tx + dx, crownBase + dy, tz + dz, BLOCK_IDS.LEAVES, true);
+              // Drape hanging vines along outer canopy skirt
+              if (dy === 0 && dist >= 3 && hash2D(wx + dx, wz + dz, seed + 3181) < 0.36) {
+                const vLen = 2 + Math.floor(hash2D(wx + dx, wz + dz, seed + 3191) * 3);
+                for (let vy = 1; vy <= vLen; vy++) {
+                  const ly = crownBase - vy;
+                  const lx = tx + dx;
+                  const lz = tz + dz;
+                  if (lx >= 0 && lx < CHUNK_SIZE && lz >= 0 && lz < CHUNK_SIZE && ly > WATER_LEVEL) {
+                    const vIdx = chunkLocalIndex(lx, ly, lz);
+                    if (blocks[vIdx] === BLOCK_IDS.AIR) {
+                      blocks[vIdx] = BLOCK_IDS.VINE;
+                    } else {
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Classic Plains Oak Tree
+        const trunkH = 4 + Math.floor(hash2D(wx, wz, seed + 3137) * 3);
+        const leanX = hash2D(wx, wz, seed + 3163) > 0.75 ? 1 : 0;
+
+        for (let y = 1; y <= trunkH; y++) {
+          const ox = y >= trunkH - 1 ? leanX : 0;
+          setTreeBlock(tx + ox, groundY + y, tz, BLOCK_IDS.WOOD, false);
+        }
+
+        const crownBase = groundY + trunkH - 1;
+        for (let dy = 0; dy <= 3; dy++) {
+          const rad = dy === 0 || dy === 1 ? 2 : dy === 2 ? 2 : 1;
+          for (let dz = -rad; dz <= rad; dz++) {
+            for (let dx = -rad; dx <= rad; dx++) {
+              const dist = Math.abs(dx) + Math.abs(dz);
+              if (dy === 1 && dist > 3) continue;
+              if (dy === 2 && dist > 2) continue;
+              if (dy === 3 && dist > 1) continue;
+              if (dy <= 1 && Math.abs(dx) === 2 && Math.abs(dz) === 2 && hash2D(wx + dx, wz + dz, dy) > 0.45) {
+                continue;
+              }
+              setTreeBlock(tx + leanX + dx, crownBase + dy, tz + dz, BLOCK_IDS.LEAVES, true);
             }
           }
         }
@@ -1097,8 +1318,8 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
     }
   }
   const metaMap = new Map<string, BlockMeta>();
-  for (const [wx, wy, wz, facing, lit, open, half, chestHalf] of input.blockMeta) {
-    metaMap.set(`${wx},${wy},${wz}`, { facing, lit, open, half, chestHalf });
+  for (const [wx, wy, wz, facing, lit, open, half, chestHalf, bedPart] of input.blockMeta) {
+    metaMap.set(`${wx},${wy},${wz}`, { facing, lit, open, half, chestHalf, bedPart });
   }
   const grazedSet = new Set<string>();
   for (const [wx, wy, wz] of input.grazed) {
@@ -1225,11 +1446,35 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
   };
 
   const sampleGrassTint = (wx: number, wz: number, wy: number): [number, number, number] => {
-    const blend = getBiomeBlend(wx, wz, seed);
+    const prof = sampleBiomeProfile(wx, wz, seed);
     const grazed = grazedSet.has(`${wx},${wy},${wz}`);
-    let r = lerp(0.68, 1.02, blend);
-    let g = lerp(1.0, 0.88, blend);
-    let b = lerp(0.54, 0.46, blend);
+    let r = lerp(0.68, 1.02, prof.desertBlend);
+    let g = lerp(1.0, 0.88, prof.desertBlend);
+    let b = lerp(0.54, 0.46, prof.desertBlend);
+    if (prof.taigaWeight > 0.01) {
+      const tw = clamp(prof.taigaWeight, 0, 1);
+      r = lerp(r, 0.48, tw);
+      g = lerp(g, 0.80, tw);
+      b = lerp(b, 0.62, tw);
+    }
+    if (prof.mountainWeight > 0.01) {
+      const mw = clamp(prof.mountainWeight, 0, 1);
+      r = lerp(r, 0.58, mw);
+      g = lerp(g, 0.86, mw);
+      b = lerp(b, 0.54, mw);
+    }
+    if (prof.birchWeight > 0.01) {
+      const bw = clamp(prof.birchWeight, 0, 1);
+      r = lerp(r, 0.74, bw);
+      g = lerp(g, 1.04, bw);
+      b = lerp(b, 0.48, bw);
+    }
+    if (prof.swampWeight > 0.01) {
+      const sw = clamp(prof.swampWeight, 0, 1);
+      r = lerp(r, 0.45, sw);
+      g = lerp(g, 0.64, sw);
+      b = lerp(b, 0.34, sw);
+    }
     if (grazed) {
       r *= 0.85;
       g *= 0.72;
@@ -2419,8 +2664,203 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
           }
         }
 
+        // 6i. 2-Block Bed (oak legs, frame & crimson wool / pillow mattress)
+        if (bid === BLOCK_IDS.BED) {
+          const bMeta = metaMap.get(`${wx},${ly},${wz}`);
+          const bedFacing = normalizeCardinalFacing(bMeta?.facing, 'N');
+          const bedPart: 'head' | 'foot' = bMeta?.bedPart ?? 'foot';
+          const [pdx, pdz] = getBedPartnerOffset(bedFacing, bedPart);
+
+          // Local bed-frame coordinate mapper:
+          // a in [0, 1] points along bedFacing (foot -> head), w in [0, 1] spans bed width
+          const hasPartner = getFast(lx + pdx, ly, lz + pdz) === BLOCK_IDS.BED;
+          const seamSkip: [number, number, number] | undefined = hasPartner ? [pdx, 0, pdz] : undefined;
+
+          const pushBedPart = (
+            a0: number,
+            y0: number,
+            w0: number,
+            a1: number,
+            y1: number,
+            w1: number,
+            tileTop: number,
+            tileSide: number,
+            tileBottom: number,
+            skipSeam = false
+          ) => {
+            let bx0: number, bx1: number, bz0: number, bz1: number;
+            if (bedFacing === 'E') {
+              bx0 = a0; bx1 = a1; bz0 = w0; bz1 = w1;
+            } else if (bedFacing === 'W') {
+              bx0 = 1 - a1; bx1 = 1 - a0; bz0 = 1 - w1; bz1 = 1 - w0;
+            } else if (bedFacing === 'S') {
+              bx0 = 1 - w1; bx1 = 1 - w0; bz0 = a0; bz1 = a1;
+            } else {
+              // 'N'
+              bx0 = w0; bx1 = w1; bz0 = 1 - a1; bz1 = 1 - a0;
+            }
+            pushSubBox(
+              false,
+              bx0,
+              y0,
+              bz0,
+              bx1,
+              y1,
+              bz1,
+              tileTop,
+              tileSide,
+              tileBottom,
+              false,
+              skipSeam ? seamSkip : undefined
+            );
+          };
+
+          const wood = TILE_INDEX.BED_END;
+          const linen = TILE_INDEX.BED_TOP_HEAD;
+          const quilt = TILE_INDEX.BED_TOP_FOOT;
+
+          if (bedPart === 'foot') {
+            // 2 sturdy oak corner legs at the outer foot end (a = 0.04..0.18)
+            pushBedPart(0.04, 0.0, 0.05, 0.18, 0.18, 0.19, wood, wood, wood);
+            pushBedPart(0.04, 0.0, 0.81, 0.18, 0.18, 0.95, wood, wood, wood);
+
+            // Unified oak bed frame rail (seamlessly meets head half at a = 1.0)
+            pushBedPart(0.04, 0.18, 0.05, 1.0, 0.32, 0.95, wood, wood, wood, true);
+
+            // Sculpted low oak footboard + subtle corner posts
+            pushBedPart(0.03, 0.18, 0.05, 0.11, 0.50, 0.95, wood, wood, wood);
+            pushBedPart(0.02, 0.18, 0.04, 0.13, 0.57, 0.16, wood, wood, wood);
+            pushBedPart(0.02, 0.18, 0.84, 0.13, 0.57, 0.96, wood, wood, wood);
+
+            // White cotton mattress edge peeking cleanly beneath the crimson duvet
+            pushBedPart(0.11, 0.32, 0.065, 1.0, 0.40, 0.935, linen, linen, linen, true);
+
+            // Plush quilted crimson duvet draped over the entire foot half
+            pushBedPart(0.11, 0.39, 0.045, 1.0, 0.555, 0.955, quilt, quilt, quilt, true);
+          } else {
+            // 2 sturdy oak corner legs at the outer head end (a = 0.82..0.96)
+            pushBedPart(0.82, 0.0, 0.05, 0.96, 0.18, 0.19, wood, wood, wood);
+            pushBedPart(0.82, 0.0, 0.81, 0.96, 0.18, 0.95, wood, wood, wood);
+
+            // Unified oak bed frame rail (seamlessly meets foot half at a = 0.0)
+            pushBedPart(0.0, 0.18, 0.05, 0.96, 0.32, 0.95, wood, wood, wood, true);
+
+            // Tall sculpted oak headboard + taller corner posts
+            pushBedPart(0.88, 0.18, 0.05, 0.97, 0.74, 0.95, wood, wood, wood);
+            pushBedPart(0.86, 0.18, 0.04, 0.98, 0.82, 0.16, wood, wood, wood);
+            pushBedPart(0.86, 0.18, 0.84, 0.98, 0.82, 0.96, wood, wood, wood);
+
+            // Full plush white cotton mattress on head half
+            pushBedPart(0.0, 0.32, 0.065, 0.88, 0.515, 0.935, linen, linen, linen, true);
+
+            // Seamless continuation of quilted crimson duvet across center joint
+            pushBedPart(0.0, 0.39, 0.045, 0.28, 0.555, 0.955, quilt, quilt, quilt, true);
+
+            // Crisp folded-back white sheet cuff bordering the crimson duvet
+            pushBedPart(0.28, 0.45, 0.05, 0.40, 0.565, 0.95, linen, linen, linen);
+
+            // Plump raised 2-tier 3D white pillow resting snugly against the headboard
+            pushBedPart(0.49, 0.515, 0.13, 0.85, 0.625, 0.87, linen, linen, linen);
+            pushBedPart(0.54, 0.625, 0.19, 0.80, 0.665, 0.81, linen, linen, linen);
+          }
+          continue;
+        }
+
+        // 6j. Floating Swamp Lily Pad (flat cutout pad hugging water surface)
+        if (bid === BLOCK_IDS.LILY_PAD) {
+          const rect = getTileUVRectFromLayout(TILE_INDEX.LILY_PAD, atlasLayout);
+          const rw = rect.u1 - rect.u0;
+          const rh = rect.v1 - rect.v0;
+          const skyExposed = isSkyFast(lx, ly, lz) ? 1.0 : sampleSkyOccFast(lx, ly, lz);
+          const glow = blockLightToGlow(getLightFast(lx, ly, lz));
+          const rot = Math.floor(hash2D(wx, wz, seed + 4441) * 4) & 3;
+          const baseUvs: [number, number][] = [
+            [0, 0],
+            [1, 0],
+            [1, 1],
+            [0, 1],
+          ];
+          const py = ly + 0.028;
+          const pts: [number, number, number][] = [
+            [lx + 0.03, py, lz + 0.97],
+            [lx + 0.97, py, lz + 0.97],
+            [lx + 0.97, py, lz + 0.03],
+            [lx + 0.03, py, lz + 0.03],
+          ];
+          const vStart = cPos.length / 3;
+          for (let ci = 0; ci < 4; ci++) {
+            const p = pts[ci];
+            const uv = baseUvs[(ci + rot) & 3];
+            cPos.push(p[0], p[1], p[2]);
+            cNorm.push(0, 1, 0);
+            cUv.push(rect.u0 + uv[0] * rw, rect.v0 + uv[1] * rh);
+            cAO.push(0.98);
+            cSky.push(skyExposed);
+            cBlockLight.push(glow);
+            cTint.push(1.0, 1.0, 1.0);
+            cSway.push(0.0);
+            cSnowWeight.push(0.0);
+            cUvRect.push(rect.u0, rect.v0, rw, rh);
+          }
+          cIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+          continue;
+        }
+
+        // 6k. Hanging Swamp Vines (cutout curtain clinging to adjacent wall or hanging from canopy)
+        if (bid === BLOCK_IDS.VINE) {
+          const rect = getTileUVRectFromLayout(TILE_INDEX.VINE, atlasLayout);
+          const rw = rect.u1 - rect.u0;
+          const rh = rect.v1 - rect.v0;
+          const skyExposed = sampleSkyOccFast(lx, ly, lz);
+          const glow = blockLightToGlow(getLightFast(lx, ly, lz));
+          const vineSway = isSkyFast(lx, ly, lz) ? 0.32 : 0.08;
+          const pushVineQuad = (corners: [number, number, number][], nx: number, nz: number) => {
+            const vStart = cPos.length / 3;
+            const uvs: [number, number][] = [[0, 1], [1, 1], [1, 0], [0, 0]];
+            for (let ci = 0; ci < 4; ci++) {
+              const p = corners[ci];
+              const uv = uvs[ci];
+              cPos.push(lx + p[0], ly + p[1], lz + p[2]);
+              cNorm.push(nx, 0.25, nz);
+              cUv.push(rect.u0 + uv[0] * rw, rect.v0 + uv[1] * rh);
+              cAO.push(0.88);
+              cSky.push(skyExposed);
+              cBlockLight.push(glow);
+              cTint.push(0.95, 1.0, 0.92);
+              cSway.push(p[1] < 0.5 ? vineSway : vineSway * 0.35);
+              cSnowWeight.push(0.0);
+              cUvRect.push(rect.u0, rect.v0, rw, rh);
+            }
+            cIdx.push(vStart, vStart + 1, vStart + 2, vStart, vStart + 2, vStart + 3);
+          };
+          let placed = false;
+          if (isSolidFast(lx, ly, lz - 1)) {
+            pushVineQuad([[0, 0, 0.06], [1, 0, 0.06], [1, 1, 0.06], [0, 1, 0.06]], 0, 1);
+            placed = true;
+          }
+          if (isSolidFast(lx, ly, lz + 1)) {
+            pushVineQuad([[1, 0, 0.94], [0, 0, 0.94], [0, 1, 0.94], [1, 1, 0.94]], 0, -1);
+            placed = true;
+          }
+          if (isSolidFast(lx - 1, ly, lz)) {
+            pushVineQuad([[0.06, 0, 1], [0.06, 0, 0], [0.06, 1, 0], [0.06, 1, 1]], 1, 0);
+            placed = true;
+          }
+          if (isSolidFast(lx + 1, ly, lz)) {
+            pushVineQuad([[0.94, 0, 0], [0.94, 0, 1], [0.94, 1, 1], [0.94, 1, 0]], -1, 0);
+            placed = true;
+          }
+          if (!placed) {
+            // Free-hanging canopy vine curtain
+            pushVineQuad([[0.15, 0, 0.5], [0.85, 0, 0.5], [0.85, 1, 0.5], [0.15, 1, 0.5]], 0, 1);
+            pushVineQuad([[0.5, 0, 0.15], [0.5, 0, 0.85], [0.5, 1, 0.85], [0.5, 1, 0.15]], 1, 0);
+          }
+          continue;
+        }
+
         // 7. Standard Solid, Cutout Leaf & Clear Glass Cubes
-        const isCutout = bid === BLOCK_IDS.LEAVES || bid === BLOCK_IDS.GLASS;
+        const isAnyLeaves = isLeavesBlock(bid);
+        const isCutout = isAnyLeaves || bid === BLOCK_IDS.GLASS;
         const posArr = isCutout ? cPos : oPos;
         const normArr = isCutout ? cNorm : oNorm;
         const uvArr = isCutout ? cUv : oUv;
@@ -2446,7 +2886,7 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
           if (bid === BLOCK_IDS.GLASS && neighborId === BLOCK_IDS.GLASS) {
             continue;
           }
-          if (bid === BLOCK_IDS.LEAVES && neighborId === BLOCK_IDS.LEAVES && (face.dir[1] < 0 || hash3D(wx, ly, wz, 7) > 0.35)) {
+          if (isAnyLeaves && isLeavesBlock(neighborId) && (face.dir[1] < 0 || hash3D(wx, ly, wz, 7) > 0.35)) {
             continue;
           }
 
@@ -2509,8 +2949,8 @@ export function buildChunkMeshBuffers(input: ChunkMeshInput): ChunkMeshResult {
             lightArr.push(sampleSmoothFaceBlockLight(lx, ly, lz, face.dir, c, selfEmit));
             tintArr.push(tint[0], tint[1], tint[2]);
             // Only sky-exposed surface leaves sway in the wind; underground leaves stay completely still
-            swayArr.push(bid === BLOCK_IDS.LEAVES && isSkyFast(lx, ly, lz) ? 0.16 : 0.0);
-            snowWeightArr.push(bid === BLOCK_IDS.LEAVES ? 1.0 : 0.0);
+            swayArr.push(isAnyLeaves && isSkyFast(lx, ly, lz) ? 0.16 : 0.0);
+            snowWeightArr.push(isAnyLeaves ? 1.0 : 0.0);
             rectArr.push(rect.u0, rect.v0, rw, rh);
           }
 

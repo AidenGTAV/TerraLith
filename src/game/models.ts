@@ -899,6 +899,112 @@ function buildSharedMaterialLib() {
       metalness: 0.32,
       envMapIntensity: 1.35,
     }),
+    spiderChitin: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const bristle = directionalStreaks(u, v, 0.25, 4, 18, 2701, 8);
+        const speck = speckle(u, v, 16, 0.78, 2719);
+        const base = 36 + bristle * 20 - speck * 10;
+        return {
+          r: base + 6,
+          g: base + 2,
+          b: base + 8,
+          rough: clamp(0.46 - bristle * 0.12, 0.26, 0.66),
+          metal: 0.14,
+          h: 0.5 + bristle * 0.26,
+        };
+      })
+    ),
+    spiderEye: new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      emissive: 0x991b1b,
+      emissiveIntensity: 0.85,
+      roughness: 0.18,
+      metalness: 0.08,
+    }),
+    creeperSkin: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const px = Math.floor(u * 8);
+        const py = Math.floor(v * 8);
+        const cell = hash2D(px, py, 2801);
+        const fine = fbm2D(u * 12, v * 12, 2, 2.0, 0.5, 2819);
+        const shade = cell > 0.72 ? 1.18 : cell < 0.24 ? 0.74 : 0.96;
+        return {
+          r: (78 + fine * 28) * shade,
+          g: (158 + fine * 36) * shade,
+          b: (66 + fine * 22) * shade,
+          rough: 0.86,
+          metal: 0.0,
+          h: 0.45 + cell * 0.35,
+        };
+      })
+    ),
+    creeperFace: new THREE.MeshStandardMaterial({
+      color: 0x121814,
+      roughness: 0.92,
+      metalness: 0.0,
+    }),
+    wolfFur: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const hair = directionalStreaks(u, v, 0.12, 4, 18, 2903, 8);
+        const soft = fbm2D(u * 8, v * 8, 3, 2.0, 0.5, 2927);
+        return {
+          r: 196 + hair * 24 + soft * 14,
+          g: 192 + hair * 22 + soft * 14,
+          b: 186 + hair * 22 + soft * 14,
+          rough: 0.84,
+          metal: 0.0,
+          h: 0.5 + hair * 0.3,
+        };
+      })
+    ),
+    wolfDark: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const hair = directionalStreaks(u, v, 0.12, 4, 18, 2953, 8);
+        return {
+          r: 112 + hair * 22,
+          g: 108 + hair * 20,
+          b: 104 + hair * 20,
+          rough: 0.86,
+          metal: 0.0,
+          h: 0.48 + hair * 0.28,
+        };
+      })
+    ),
+    wolfCollar: new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      roughness: 0.55,
+      metalness: 0.08,
+    }),
+    wolfAngryEye: new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xb91c1c,
+      emissiveIntensity: 0.95,
+      roughness: 0.2,
+      metalness: 0.0,
+    }),
+    bedBlanket: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const weave = ((Math.floor(u * 16) + Math.floor(v * 16)) & 1) ? 10 : -6;
+        return {
+          r: 186 + weave,
+          g: 42 + weave * 0.4,
+          b: 46 + weave * 0.4,
+          rough: 0.9,
+          metal: 0.0,
+          h: 0.52 + weave * 0.015,
+        };
+      })
+    ),
+    bedPillow: new THREE.MeshStandardMaterial({ color: 0xf4f0e8, roughness: 0.88, metalness: 0.0 }),
+    gunpowder: makeMaterialFromMaps(
+      makeProceduralPBRMaps(32, (u, v) => {
+        const grain = speckle(u, v, 20, 0.52, 3011);
+        const base = 76 + grain * 42;
+        return { r: base, g: base + 2, b: base + 4, rough: 0.92, metal: 0.08, h: 0.45 + grain * 0.4 };
+      })
+    ),
+    lilyPad: new THREE.MeshStandardMaterial({ color: 0x3b7a38, roughness: 0.62, metalness: 0.0 }),
+    vineLeaf: new THREE.MeshStandardMaterial({ color: 0x456e35, roughness: 0.78, metalness: 0.0 }),
   };
 }
 
@@ -928,6 +1034,9 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
     'wooden_slab',
     'stone_slab',
     'stalactite',
+    'bed',
+    'lily_pad',
+    'vine',
   ]);
   if (def?.blockId !== undefined && !customBlockItems.has(itemId)) {
     const bdef = BLOCKS[def.blockId as BlockId];
@@ -1439,6 +1548,63 @@ export function createItemModel(itemId: string, atlas: PBRAtlasSet): THREE.Group
       addPart(0.22, 0.30, 0.22, 0, -0.01, 0, lib.gold);
       addPart(0.04, 0.11, 0.04, 0, 0.17, 0, lib.toolWood, 0.15, 0, -0.12);
       addPart(0.12, 0.03, 0.07, 0.07, 0.19, 0.02, lib.armorLeaf, 0.2, 0.3, 0.35);
+      break;
+    }
+    case 'bed': {
+      // Miniature 2-block oak frame bed with headboard, low footboard, crimson quilt, folded cuff & raised pillow
+      addPart(0.30, 0.05, 0.56, 0, -0.065, 0, lib.toolWood); // Oak frame base
+      for (const lx of [-0.125, 0.125]) {
+        for (const lz of [-0.245, 0.245]) {
+          addPart(0.05, 0.09, 0.05, lx, -0.125, lz, lib.toolWood); // 4 oak legs
+        }
+      }
+      addPart(0.30, 0.20, 0.04, 0, 0.035, -0.265, lib.toolWood); // Tall oak headboard
+      addPart(0.30, 0.11, 0.035, 0, -0.01, 0.265, lib.toolWood); // Low oak footboard
+      addPart(0.28, 0.07, 0.50, 0, -0.01, 0, lib.bedPillow); // White linen mattress
+      addPart(0.30, 0.065, 0.34, 0, 0.01, 0.08, lib.bedBlanket); // Crimson quilt
+      addPart(0.295, 0.05, 0.06, 0, 0.02, -0.105, lib.bedPillow); // Folded white cuff
+      addPart(0.22, 0.045, 0.105, 0, 0.045, -0.19, lib.bedPillow); // Plump pillow base
+      addPart(0.17, 0.025, 0.075, 0, 0.075, -0.19, lib.bedPillow); // Pillow crown puff
+      break;
+    }
+    case 'lily_pad': {
+      // Flat notched marsh lily pad
+      addPart(0.42, 0.035, 0.32, 0, 0, -0.05, lib.lilyPad);
+      addPart(0.18, 0.035, 0.14, -0.12, 0, 0.15, lib.lilyPad);
+      addPart(0.18, 0.035, 0.14, 0.12, 0, 0.15, lib.lilyPad);
+      addPart(0.24, 0.04, 0.04, 0, 0.005, -0.04, lib.armorLeaf);
+      break;
+    }
+    case 'vine': {
+      // Hanging marsh vine strands
+      addPart(0.06, 0.44, 0.03, -0.11, 0.01, 0, lib.vineLeaf);
+      addPart(0.055, 0.38, 0.03, 0.01, 0.04, 0.01, lib.vineLeaf);
+      addPart(0.06, 0.40, 0.03, 0.12, -0.02, -0.01, lib.vineLeaf);
+      addPart(0.28, 0.055, 0.035, 0, 0.14, 0, lib.armorLeaf);
+      addPart(0.24, 0.05, 0.035, 0.01, -0.05, 0, lib.armorLeaf);
+      break;
+    }
+    case 'string': {
+      // Spun white spider-silk loops
+      addPart(0.28, 0.045, 0.045, 0, 0.11, 0, lib.bedPillow, 0, 0.1, 0.2);
+      addPart(0.045, 0.26, 0.045, -0.11, -0.01, 0.01, lib.bedPillow, 0, 0, 0.12);
+      addPart(0.045, 0.26, 0.045, 0.11, -0.01, -0.01, lib.bedPillow, 0, 0, -0.12);
+      addPart(0.26, 0.045, 0.045, 0, -0.12, 0, lib.bedPillow, 0, -0.1, -0.18);
+      addPart(0.16, 0.035, 0.035, 0.02, 0, 0.02, lib.bedPillow, 0.2, 0.3, 0.55);
+      break;
+    }
+    case 'bone': {
+      // Bleached femur shaft with double condyles
+      addPart(0.075, 0.38, 0.075, 0, 0, 0, lib.boneTooth, 0, 0, -0.58);
+      addPart(0.14, 0.085, 0.09, -0.12, 0.16, 0, lib.boneTooth, 0, 0, -0.58);
+      addPart(0.14, 0.085, 0.09, 0.12, -0.16, 0, lib.boneTooth, 0, 0, -0.58);
+      break;
+    }
+    case 'gunpowder': {
+      // Faceted dark-grey explosive powder mound
+      addPart(0.32, 0.10, 0.30, 0, -0.07, 0, lib.gunpowder, 0, 0.2, 0);
+      addPart(0.22, 0.10, 0.22, 0.01, 0.01, -0.01, lib.gunpowder, 0, -0.35, 0);
+      addPart(0.12, 0.08, 0.12, 0, 0.08, 0, lib.gunpowder, 0.1, 0.5, 0);
       break;
     }
     default: {
@@ -3422,5 +3588,345 @@ export function createTurtleEggClutchMesh(eggCount: number): THREE.Group {
 
   return group;
 }
+
+// ============================================================================
+// SPIDER, CREEPER & WOLF VOXEL PBR RIGS (+Z forward)
+// ============================================================================
+
+export function createSpiderRig(): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  const legs: CreatureRig['legs'] = [];
+  let boxCount = 0;
+  const materials: THREE.MeshStandardMaterial[] = [];
+
+  // Per-instance chitin material so hit-flash doesn't tint other spiders
+  const chitinMat = lib.spiderChitin.clone();
+  materials.push(chitinMat);
+  root.userData.ownsMaterials = true;
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    return m;
+  };
+
+  // Cephalothorax + large bulbous rear abdomen
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.42, 0);
+  bodyPivot.add(torso);
+  box(torso, 0.44, 0.30, 0.44, 0, 0, 0.08, chitinMat); // Cephalothorax
+  box(torso, 0.68, 0.46, 0.78, 0, 0.08, -0.52, chitinMat); // Bulbous rear abdomen
+  box(torso, 0.46, 0.12, 0.54, 0, 0.33, -0.52, chitinMat); // Dorsal ridge
+  box(torso, 0.18, 0.06, 0.24, 0, 0.38, -0.44, lib.combRed); // Subtle red dorsal marking
+
+  // Head + 6 glowing crimson eyes + twin fangs
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.42, 0.36);
+  bodyPivot.add(headPivot);
+  box(headPivot, 0.46, 0.34, 0.42, 0, 0.02, 0.16, chitinMat);
+  // 4 large central eyes + 2 outer eyes
+  box(headPivot, 0.08, 0.08, 0.04, -0.10, 0.08, 0.375, lib.spiderEye);
+  box(headPivot, 0.08, 0.08, 0.04, 0.10, 0.08, 0.375, lib.spiderEye);
+  box(headPivot, 0.055, 0.055, 0.04, -0.19, 0.11, 0.36, lib.spiderEye);
+  box(headPivot, 0.055, 0.055, 0.04, 0.19, 0.11, 0.36, lib.spiderEye);
+  box(headPivot, 0.05, 0.05, 0.04, -0.08, -0.02, 0.375, lib.spiderEye);
+  box(headPivot, 0.05, 0.05, 0.04, 0.08, -0.02, 0.375, lib.spiderEye);
+  // Mandibles / chelicerae
+  const jawPivot = new THREE.Group();
+  jawPivot.position.set(0, -0.08, 0.36);
+  headPivot.add(jawPivot);
+  box(jawPivot, 0.08, 0.13, 0.09, -0.10, -0.04, 0.04, lib.darkDetail, 0.25, 0, 0.1);
+  box(jawPivot, 0.08, 0.13, 0.09, 0.10, -0.04, 0.04, lib.darkDetail, 0.25, 0, -0.1);
+
+  // 8 articulated splayed arachnid legs (4 left, 4 right)
+  const zOffsets = [0.24, 0.08, -0.08, -0.24];
+  const yawAngles = [0.58, 0.22, -0.22, -0.58];
+  for (let i = 0; i < 4; i++) {
+    for (const sx of [-1, 1]) {
+      const hip = new THREE.Group();
+      hip.position.set(sx * 0.22, 0.40, zOffsets[i]);
+      hip.rotation.y = sx * yawAngles[i];
+      bodyPivot.add(hip);
+      // Upper femur angling outward & slightly upward
+      box(hip, 0.44, 0.085, 0.085, sx * 0.22, 0.07, 0, chitinMat, 0, 0, sx * 0.28);
+      // Lower tibia/tarsus angling down to ground
+      const knee = new THREE.Group();
+      knee.position.set(sx * 0.42, 0.14, 0);
+      hip.add(knee);
+      box(knee, 0.56, 0.07, 0.07, sx * 0.14, -0.24, 0, chitinMat, 0, 0, sx * -1.04);
+      legs.push({ hip, knee });
+    }
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot,
+    eyelids: [],
+    tailPivot: null,
+    ears: [],
+    legs,
+    arms: [],
+    wingPivots: [],
+    boxCount,
+    materials,
+  };
+}
+
+export function createCreeperRig(): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+
+  // Clone per-instance materials so Creeper fuse white-flash only affects THIS creeper
+  const skinMat = lib.creeperSkin.clone();
+  const faceMat = lib.creeperFace.clone();
+  const materials: THREE.MeshStandardMaterial[] = [skinMat, faceMat];
+  root.userData.ownsMaterials = true;
+
+  const legs: CreatureRig['legs'] = [];
+  let boxCount = 0;
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    return m;
+  };
+
+  // Upright slender mottled torso
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.80, 0);
+  bodyPivot.add(torso);
+  box(torso, 0.48, 0.78, 0.28, 0, 0, 0, skinMat);
+
+  // Iconic boxy head with sunken frowning face (+Z forward)
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 1.20, 0);
+  bodyPivot.add(headPivot);
+  box(headPivot, 0.50, 0.50, 0.50, 0, 0.25, 0, skinMat);
+  // Eyes
+  box(headPivot, 0.11, 0.11, 0.03, -0.11, 0.30, 0.255, faceMat);
+  box(headPivot, 0.11, 0.11, 0.03, 0.11, 0.30, 0.255, faceMat);
+  // Classic Creeper frown mouth (inverted T / mustache + corners)
+  box(headPivot, 0.12, 0.14, 0.03, 0, 0.19, 0.255, faceMat);
+  box(headPivot, 0.24, 0.075, 0.03, 0, 0.14, 0.255, faceMat);
+  box(headPivot, 0.065, 0.10, 0.03, -0.10, 0.08, 0.255, faceMat);
+  box(headPivot, 0.065, 0.10, 0.03, 0.10, 0.08, 0.255, faceMat);
+
+  // 4 short sturdy feet (2 front, 2 back)
+  const footPos: [number, number][] = [
+    [-0.14, 0.20],
+    [0.14, 0.20],
+    [-0.14, -0.20],
+    [0.14, -0.20],
+  ];
+  for (const [fx, fz] of footPos) {
+    const hip = new THREE.Group();
+    hip.position.set(fx, 0.42, fz);
+    bodyPivot.add(hip);
+    box(hip, 0.22, 0.42, 0.22, 0, -0.21, 0, skinMat);
+    legs.push({ hip, knee: null });
+  }
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot: null,
+    eyelids: [],
+    tailPivot: null,
+    ears: [],
+    legs,
+    arms: [],
+    wingPivots: [],
+    boxCount,
+    materials,
+  };
+}
+
+export interface WolfRigVisuals {
+  collarGroup: THREE.Group;
+  calmEyesGroup: THREE.Group;
+  angryEyesGroup: THREE.Group;
+}
+
+export function createWolfRig(isBaby = false, tamed = false): CreatureRig {
+  const lib = getSharedMaterialLib();
+  const root = new THREE.Group();
+  const bodyPivot = new THREE.Group();
+  root.add(bodyPivot);
+  if (isBaby) bodyPivot.scale.setScalar(0.56);
+
+  const furMat = lib.wolfFur.clone();
+  const darkMat = lib.wolfDark.clone();
+  const materials: THREE.MeshStandardMaterial[] = [furMat, darkMat];
+  root.userData.ownsMaterials = true;
+
+  const eyelids: THREE.Object3D[] = [];
+  const ears: THREE.Object3D[] = [];
+  const legs: CreatureRig['legs'] = [];
+  let boxCount = 0;
+
+  const box = (
+    parent: THREE.Object3D,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    mat: THREE.MeshStandardMaterial,
+    rx = 0,
+    ry = 0,
+    rz = 0
+  ) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = true;
+    m.receiveShadow = true;
+    parent.add(m);
+    boxCount++;
+    return m;
+  };
+
+  // Sleek wolf torso + thick furry neck mane
+  const torso = new THREE.Group();
+  torso.position.set(0, 0.56, 0);
+  bodyPivot.add(torso);
+  box(torso, 0.40, 0.36, 0.62, 0, 0, -0.06, furMat); // Main body
+  box(torso, 0.48, 0.42, 0.34, 0, 0.04, 0.28, furMat); // Fluffy chest ruff / mane
+  box(torso, 0.32, 0.06, 0.54, 0, 0.20, -0.08, darkMat); // Darker dorsal saddle stripe
+
+  // Red tamed collar around neck
+  const collarGroup = new THREE.Group();
+  collarGroup.position.set(0, 0.05, 0.44);
+  collarGroup.visible = tamed;
+  torso.add(collarGroup);
+  box(collarGroup, 0.44, 0.38, 0.09, 0, 0, 0, lib.wolfCollar);
+  box(collarGroup, 0.09, 0.09, 0.04, 0, -0.20, 0.04, lib.gold); // Brass tag
+
+  // Head + Snout + Ears + Calm/Angry Eyes
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.62, 0.48);
+  bodyPivot.add(headPivot);
+  box(headPivot, 0.38, 0.36, 0.36, 0, 0.04, 0.14, furMat); // Cranium
+  box(headPivot, 0.20, 0.16, 0.22, 0, -0.04, 0.38, furMat); // Snout
+  box(headPivot, 0.09, 0.065, 0.06, 0, 0.01, 0.49, lib.darkDetail); // Wet black nose
+
+  const jawPivot = new THREE.Group();
+  jawPivot.position.set(0, -0.10, 0.26);
+  headPivot.add(jawPivot);
+  box(jawPivot, 0.16, 0.06, 0.20, 0, -0.02, 0.10, darkMat);
+
+  const calmEyesGroup = new THREE.Group();
+  const angryEyesGroup = new THREE.Group();
+  angryEyesGroup.visible = false;
+  headPivot.add(calmEyesGroup, angryEyesGroup);
+
+  for (const sx of [-1, 1]) {
+    // Calm eyes
+    box(calmEyesGroup, 0.065, 0.065, 0.03, sx * 0.11, 0.09, 0.325, lib.eyeWhite);
+    box(calmEyesGroup, 0.04, 0.045, 0.035, sx * 0.10, 0.09, 0.33, lib.darkDetail);
+    // Angry glowing red eyes + furrowed brow
+    box(angryEyesGroup, 0.07, 0.065, 0.035, sx * 0.11, 0.09, 0.328, lib.wolfAngryEye);
+    box(angryEyesGroup, 0.11, 0.035, 0.04, sx * 0.11, 0.145, 0.33, darkMat, 0, 0, sx * -0.25);
+
+    const lid = box(headPivot, 0.075, 0.07, 0.035, sx * 0.11, 0.13, 0.332, furMat);
+    lid.scale.y = 0.05;
+    eyelids.push(lid);
+
+    // Pointed triangular-voxel ears
+    const ear = new THREE.Group();
+    ear.position.set(sx * 0.13, 0.22, 0.08);
+    headPivot.add(ear);
+    box(ear, 0.10, 0.14, 0.06, 0, 0.06, 0, furMat);
+    box(ear, 0.06, 0.09, 0.03, 0, 0.05, 0.025, darkMat);
+    ears.push(ear);
+  }
+
+  // Fluffy bushy tail (vertical angle reflects wolf health!)
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(0, 0.64, -0.38);
+  bodyPivot.add(tailPivot);
+  box(tailPivot, 0.13, 0.13, 0.42, 0, -0.04, -0.20, furMat, -0.35, 0, 0);
+  box(tailPivot, 0.11, 0.11, 0.14, 0, -0.11, -0.40, darkMat, -0.35, 0, 0);
+
+  // 4 agile canine legs
+  const legPos: [number, number][] = [
+    [-0.14, 0.28],
+    [0.14, 0.28],
+    [-0.14, -0.26],
+    [0.14, -0.26],
+  ];
+  for (const [lx, lz] of legPos) {
+    const hip = new THREE.Group();
+    hip.position.set(lx, 0.40, lz);
+    bodyPivot.add(hip);
+    box(hip, 0.12, 0.24, 0.12, 0, -0.12, 0, furMat);
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.23, 0);
+    hip.add(knee);
+    box(knee, 0.10, 0.17, 0.10, 0, -0.08, 0, darkMat);
+    legs.push({ hip, knee });
+  }
+
+  root.userData.wolfVisuals = { collarGroup, calmEyesGroup, angryEyesGroup } as WolfRigVisuals;
+
+  return {
+    root,
+    bodyPivot,
+    torso,
+    headPivot,
+    jawPivot,
+    eyelids,
+    tailPivot,
+    ears,
+    legs,
+    arms: [],
+    wingPivots: [],
+    boxCount,
+    materials,
+  };
+}
+
 
 

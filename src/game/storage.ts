@@ -56,7 +56,7 @@ export interface SavedBoat {
 }
 
 export interface SavedMob {
-  kind: 'animal' | 'zombie' | 'skeleton' | 'fish' | 'dolphin' | 'turtle' | 'bird';
+  kind: 'animal' | 'zombie' | 'skeleton' | 'spider' | 'creeper' | 'wolf' | 'fish' | 'dolphin' | 'turtle' | 'bird';
   species: string;
   x: number;
   y: number;
@@ -69,6 +69,18 @@ export interface SavedMob {
   playerFamiliarity?: number;
   homeBeach?: [number, number, number];
   hasEggClutch?: boolean;
+  tamed?: boolean;
+  sitting?: boolean;
+  collarColor?: string;
+  breedCooldown?: number;
+  growthTimer?: number;
+}
+
+export interface SavedBedSpawn {
+  x: number;
+  y: number;
+  z: number;
+  bedPos: [number, number, number];
 }
 
 export interface SaveGameData {
@@ -81,6 +93,7 @@ export interface SaveGameData {
   mode: GameMode;
   role?: PlayerRole;
   customSpawn?: { x: number; y: number; z: number };
+  bedSpawn?: SavedBedSpawn;
   player: {
     x: number;
     y: number;
@@ -367,7 +380,7 @@ function sanitizeSavedBoats(raw: unknown): SavedBoat[] | undefined {
   return out;
 }
 
-const VALID_MOB_KINDS = new Set(['animal', 'zombie', 'skeleton', 'fish', 'dolphin', 'turtle', 'bird']);
+const VALID_MOB_KINDS = new Set(['animal', 'zombie', 'skeleton', 'spider', 'creeper', 'wolf', 'fish', 'dolphin', 'turtle', 'bird']);
 
 function sanitizeSavedMobs(raw: unknown): SavedMob[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -411,6 +424,15 @@ function sanitizeSavedMobs(raw: unknown): SavedMob[] | undefined {
       clean.homeBeach = [item.homeBeach[0], item.homeBeach[1], item.homeBeach[2]];
     }
     if (typeof item.hasEggClutch === 'boolean') clean.hasEggClutch = item.hasEggClutch;
+    if (typeof item.tamed === 'boolean') clean.tamed = item.tamed;
+    if (typeof item.sitting === 'boolean') clean.sitting = item.sitting;
+    if (typeof item.collarColor === 'string' && item.collarColor.length <= 24) clean.collarColor = item.collarColor;
+    if (typeof item.breedCooldown === 'number' && Number.isFinite(item.breedCooldown) && item.breedCooldown > 0) {
+      clean.breedCooldown = item.breedCooldown;
+    }
+    if (typeof item.growthTimer === 'number' && Number.isFinite(item.growthTimer) && item.growthTimer > 0) {
+      clean.growthTimer = item.growthTimer;
+    }
     out.push(clean);
   }
   return out;
@@ -432,6 +454,30 @@ function sanitizeCustomSpawn(raw: unknown): { x: number; y: number; z: number } 
   return undefined;
 }
 
+function sanitizeBedSpawn(raw: unknown): SavedBedSpawn | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as { x?: unknown; y?: unknown; z?: unknown; bedPos?: unknown };
+  if (
+    typeof r.x === 'number' &&
+    Number.isFinite(r.x) &&
+    typeof r.y === 'number' &&
+    Number.isFinite(r.y) &&
+    typeof r.z === 'number' &&
+    Number.isFinite(r.z) &&
+    Array.isArray(r.bedPos) &&
+    r.bedPos.length === 3 &&
+    r.bedPos.every((n) => typeof n === 'number' && Number.isFinite(n))
+  ) {
+    return {
+      x: r.x,
+      y: r.y,
+      z: r.z,
+      bedPos: [Math.floor(r.bedPos[0]), Math.floor(r.bedPos[1]), Math.floor(r.bedPos[2])],
+    };
+  }
+  return undefined;
+}
+
 function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData | null {
   if (!parsed || typeof parsed.seed !== 'number' || !parsed.player) return null;
   const thumb = sanitizeThumbnail(parsed.thumbnail);
@@ -440,6 +486,7 @@ function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData 
   const mode: GameMode = parsed.mode === 'creative' ? 'creative' : 'survival';
   const role = normalizePlayerRole(parsed.role, mode);
   const customSpawn = sanitizeCustomSpawn(parsed.customSpawn);
+  const bedSpawn = sanitizeBedSpawn(parsed.bedSpawn);
   const hasExplicitUnlocked = Array.isArray(parsed.unlockedRecipes);
   const unlockedRecipes = hasExplicitUnlocked
     ? sanitizeUnlockedRecipes(parsed.unlockedRecipes)
@@ -449,6 +496,7 @@ function hydrateSaveData(parsed: SaveGameData | null | undefined): SaveGameData 
     mode,
     role,
     ...(customSpawn ? { customSpawn } : {}),
+    ...(bedSpawn ? { bedSpawn } : {}),
     settings: {
       ...DEFAULT_SETTINGS,
       ...(parsed.settings || {}),

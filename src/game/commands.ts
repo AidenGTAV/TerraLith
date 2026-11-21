@@ -4,6 +4,7 @@
 
 import {
   ITEMS,
+  WATER_LEVEL,
   WEATHER_DEFS,
   type GameMode,
   type Language,
@@ -11,6 +12,7 @@ import {
   type WeatherId,
 } from './constants';
 import { getItemName, getWeatherLabel } from './i18n';
+import { findNearestBiomeCoord, getBiomeName, getTerrainHeight, type BiomeId } from './noise';
 
 export type ChatMessageKind = 'chat' | 'system' | 'success' | 'error' | 'info';
 
@@ -29,6 +31,9 @@ export type SummonableMobId =
   | 'chicken'
   | 'zombie'
   | 'skeleton'
+  | 'spider'
+  | 'creeper'
+  | 'wolf'
   | 'cod'
   | 'salmon'
   | 'clownfish'
@@ -110,6 +115,15 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
     usageEn: '/seed',
     descDe: 'Zeigt den aktuellen Welt-Seed an',
     descEn: 'Displays the current world seed',
+  },
+  {
+    name: 'locatebiome',
+    aliases: ['biome'],
+    adminOnly: false,
+    usageDe: '/locatebiome <taiga|gebirge|birkenwald|sumpf|wueste|ozean|wiese>',
+    usageEn: '/locatebiome <taiga|mountains|birch_forest|swamp|desert|ocean|plains>',
+    descDe: 'Findet die nächsten Koordinaten eines Bioms in der Welt',
+    descEn: 'Finds the nearest coordinates of a biome in the world',
   },
   {
     name: 'give',
@@ -262,6 +276,9 @@ export const SUMMONABLE_MOBS: readonly MobMeta[] = [
   { id: 'chicken', nameDe: 'Huhn', nameEn: 'Chicken', aliases: ['huhn'] },
   { id: 'zombie', nameDe: 'Zombie', nameEn: 'Zombie', aliases: [] },
   { id: 'skeleton', nameDe: 'Skelett', nameEn: 'Skeleton', aliases: ['skelett'] },
+  { id: 'spider', nameDe: 'Spinne', nameEn: 'Spider', aliases: ['spinne'] },
+  { id: 'creeper', nameDe: 'Creeper', nameEn: 'Creeper', aliases: ['kriecher'] },
+  { id: 'wolf', nameDe: 'Wolf', nameEn: 'Wolf', aliases: ['hund', 'dog'] },
   { id: 'fish', nameDe: 'Fisch', nameEn: 'Fish', aliases: ['fisch'] },
   { id: 'cod', nameDe: 'Kabeljau', nameEn: 'Cod', aliases: ['kabeljau'] },
   { id: 'salmon', nameDe: 'Lachs', nameEn: 'Salmon', aliases: ['lachs'] },
@@ -272,6 +289,56 @@ export const SUMMONABLE_MOBS: readonly MobMeta[] = [
   { id: 'seagull', nameDe: 'Möwe', nameEn: 'Seagull', aliases: ['möwe', 'moewe'] },
   { id: 'songbird', nameDe: 'Singvogel', nameEn: 'Songbird', aliases: ['singvogel', 'vogel', 'bird'] },
 ];
+
+const BIOME_ALIASES: Record<string, BiomeId> = {
+  taiga: 'taiga',
+  kiefernwald: 'taiga',
+  fichtenwald: 'taiga',
+  pine: 'taiga',
+  spruce: 'taiga',
+  mountains: 'mountains',
+  mountain: 'mountains',
+  gebirge: 'mountains',
+  klippen: 'mountains',
+  berge: 'mountains',
+  cliffs: 'mountains',
+  birch_forest: 'birch_forest',
+  birch: 'birch_forest',
+  birkenwald: 'birch_forest',
+  birke: 'birch_forest',
+  swamp: 'swamp',
+  sumpf: 'swamp',
+  moor: 'swamp',
+  marsh: 'swamp',
+  desert: 'desert',
+  wueste: 'desert',
+  wüste: 'desert',
+  ocean: 'ocean',
+  ozean: 'ocean',
+  meer: 'ocean',
+  coast: 'coast',
+  kueste: 'coast',
+  küste: 'coast',
+  plains: 'plains',
+  wiese: 'plains',
+  ebene: 'plains',
+};
+
+const BIOME_SUGGESTIONS: Array<{ token: string; id: BiomeId; descDe: string; descEn: string }> = [
+  { token: 'taiga', id: 'taiga', descDe: 'Taiga & Kiefernwald (Schnee & Wölfe)', descEn: 'Taiga & Pine Forest (Snow & Wolves)' },
+  { token: 'mountains', id: 'mountains', descDe: 'Gebirge & Klippen (Erzadern)', descEn: 'Mountains & Cliffs (Exposed Ores)' },
+  { token: 'birch_forest', id: 'birch_forest', descDe: 'Birkenwald (helle Bäume)', descEn: 'Birch Forest' },
+  { token: 'swamp', id: 'swamp', descDe: 'Sumpf (Seerosen & Ranken)', descEn: 'Swamp (Lily Pads & Vines)' },
+  { token: 'desert', id: 'desert', descDe: 'Wüste (Sand & Kakteen)', descEn: 'Desert (Sand & Cacti)' },
+  { token: 'ocean', id: 'ocean', descDe: 'Ozean (Korallen & Ruinen)', descEn: 'Ocean (Corals & Ruins)' },
+  { token: 'plains', id: 'plains', descDe: 'Wiese & Grasland', descEn: 'Plains & Meadow' },
+];
+
+export function resolveBiomeId(query: string): BiomeId | null {
+  const q = query.trim().toLowerCase().replace(/\s+/g, '_');
+  if (!q) return null;
+  return BIOME_ALIASES[q] ?? null;
+}
 
 const WEATHER_ALIASES: Record<string, WeatherId> = {
   clear: 'sunny',
@@ -556,6 +623,68 @@ export function executeCommand(
           {
             kind: 'info',
             text: en ? `World Seed: ${ctx.seedInput}${extra}` : `Welt-Seed: ${ctx.seedInput}${extra}`,
+          },
+        ],
+      };
+    }
+
+    case 'locatebiome': {
+      if (args.length < 1) {
+        return {
+          ok: false,
+          messages: [{ kind: 'error', text: en ? `Usage: ${spec.usageEn}` : `Verwendung: ${spec.usageDe}` }],
+        };
+      }
+      const biomeId = resolveBiomeId(args.join(' '));
+      if (!biomeId) {
+        return {
+          ok: false,
+          messages: [
+            {
+              kind: 'error',
+              text: en
+                ? `Unknown biome "${args.join(' ')}". Try taiga, mountains, birch_forest, swamp, desert, ocean, or plains.`
+                : `Unbekanntes Biom „${args.join(' ')}“. Nutze taiga, gebirge, birkenwald, sumpf, wueste, ozean oder wiese.`,
+            },
+          ],
+        };
+      }
+      const found = findNearestBiomeCoord(ctx.playerPos[0], ctx.playerPos[2], biomeId, ctx.seed, 900);
+      const labelDe = getBiomeName(0, 0, biomeId);
+      const enMap: Record<BiomeId, string> = {
+        plains: 'Plains',
+        desert: 'Desert',
+        taiga: 'Taiga',
+        mountains: 'Mountains',
+        birch_forest: 'Birch Forest',
+        swamp: 'Swamp',
+        coast: 'Coast',
+        ocean: 'Ocean',
+      };
+      const label = en ? enMap[biomeId] : labelDe;
+      if (!found) {
+        return {
+          ok: false,
+          messages: [
+            {
+              kind: 'error',
+              text: en
+                ? `Could not locate ${label} within 900 blocks.`
+                : `Kein Biom „${label}“ im Umkreis von 900 Blöcken gefunden.`,
+            },
+          ],
+        };
+      }
+      const dist = Math.round(found.dist);
+      const surfaceY = Math.max(WATER_LEVEL + 2, getTerrainHeight(found.x, found.z, ctx.seed) + 2);
+      return {
+        ok: true,
+        messages: [
+          {
+            kind: 'success',
+            text: en
+              ? `Nearest ${label}: X=${found.x}, Z=${found.z} (${dist} blocks away). Tip: /tp ${found.x} ${surfaceY} ${found.z}`
+              : `Nächstes Biom ${label}: X=${found.x}, Z=${found.z} (${dist} Blöcke entfernt). Tipp: /tp ${found.x} ${surfaceY} ${found.z}`,
           },
         ],
       };
@@ -1237,11 +1366,20 @@ export function getAutocompleteSuggestions(
       .map((n) => makeItem(n, en ? 'Count (1–10)' : 'Anzahl (1–10)'));
   }
 
+  if (cmd.name === 'locatebiome' && argIndex === 0) {
+    return BIOME_SUGGESTIONS.filter(
+      (b) =>
+        b.token.startsWith(currentArg) ||
+        b.descDe.toLowerCase().includes(currentArg) ||
+        b.descEn.toLowerCase().includes(currentArg)
+    ).map((b) => makeItem(b.token, en ? b.descEn : b.descDe));
+  }
+
   if (cmd.name === 'killmobs' && argIndex === 0) {
     return [
       { v: 'all', d: en ? 'All active creatures' : 'Alle Kreaturen' },
-      { v: 'hostile', d: en ? 'Zombies & skeletons' : 'Zombies & Skelette' },
-      { v: 'passive', d: en ? 'Animals, birds & sea life' : 'Tiere, Vögel & Meereswesen' },
+      { v: 'hostile', d: en ? 'Zombies, skeletons, spiders & creepers' : 'Zombies, Skelette, Spinnen & Creeper' },
+      { v: 'passive', d: en ? 'Animals, wolves, birds & sea life' : 'Tiere, Wölfe, Vögel & Meereswesen' },
     ]
       .filter((o) => o.v.startsWith(currentArg))
       .map((o) => makeItem(o.v, o.d));

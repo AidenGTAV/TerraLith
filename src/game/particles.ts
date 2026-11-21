@@ -118,6 +118,86 @@ export class ParticleSystem {
     }
   }
 
+  public spawnHearts(x: number, y: number, z: number, count = 7): void {
+    const heartCol = _col.setRGB(0.98, 0.28, 0.48);
+    for (let i = 0; i < count; i++) {
+      this.spawn(
+        x + (Math.random() - 0.5) * 0.7,
+        y + 0.35 + Math.random() * 0.45,
+        z + (Math.random() - 0.5) * 0.7,
+        (Math.random() - 0.5) * 0.55,
+        0.75 + Math.random() * 0.55,
+        (Math.random() - 0.5) * 0.55,
+        heartCol,
+        0.18 + Math.random() * 0.08,
+        0.85 + Math.random() * 0.45,
+        -0.06
+      );
+    }
+  }
+
+  public spawnSmokePuffs(x: number, y: number, z: number, count = 6): void {
+    const smokeCol = _col.setRGB(0.45, 0.46, 0.48);
+    for (let i = 0; i < count; i++) {
+      this.spawn(
+        x + (Math.random() - 0.5) * 0.5,
+        y + 0.3 + Math.random() * 0.3,
+        z + (Math.random() - 0.5) * 0.5,
+        (Math.random() - 0.5) * 0.8,
+        0.65 + Math.random() * 0.45,
+        (Math.random() - 0.5) * 0.8,
+        smokeCol,
+        0.22 + Math.random() * 0.1,
+        0.7 + Math.random() * 0.35,
+        -0.04
+      );
+    }
+  }
+
+  public spawnExplosion(x: number, y: number, z: number, radius = 3.2): void {
+    const fireCol = new THREE.Color(1.0, 0.62, 0.16);
+    const coreCol = new THREE.Color(1.0, 0.94, 0.58);
+    const smokeCol = new THREE.Color(0.24, 0.24, 0.26);
+    const scale = Math.max(0.7, radius / 3.0);
+
+    // Bright fiery shockwave burst
+    for (let i = 0; i < 26; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const elev = (Math.random() - 0.25) * Math.PI;
+      const spd = (2.8 + Math.random() * 5.2) * scale;
+      this.spawn(
+        x + (Math.random() - 0.5) * 0.5,
+        y + 0.4 + (Math.random() - 0.5) * 0.5,
+        z + (Math.random() - 0.5) * 0.5,
+        Math.cos(a) * Math.cos(elev) * spd,
+        Math.sin(elev) * spd + 1.8,
+        Math.sin(a) * Math.cos(elev) * spd,
+        i % 3 === 0 ? coreCol : fireCol,
+        0.26 + Math.random() * 0.22,
+        0.35 + Math.random() * 0.32,
+        0.35
+      );
+    }
+
+    // Lingering billowing smoke cloud
+    for (let i = 0; i < 24; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = (1.1 + Math.random() * 3.1) * scale;
+      this.spawn(
+        x + (Math.random() - 0.5) * 1.1,
+        y + 0.45 + Math.random() * 0.9,
+        z + (Math.random() - 0.5) * 1.1,
+        Math.cos(a) * spd,
+        1.1 + Math.random() * 2.2,
+        Math.sin(a) * spd,
+        smokeCol,
+        0.42 + Math.random() * 0.34,
+        0.75 + Math.random() * 0.65,
+        -0.08
+      );
+    }
+  }
+
   public update(dt: number, camera: THREE.Camera, world: VoxelWorld): void {
     const camQuat = camera.quaternion;
     let colorDirty = false;

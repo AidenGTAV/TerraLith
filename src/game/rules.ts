@@ -13,6 +13,8 @@ import {
   SMELTING_RECIPES,
   WATER_LEVEL,
   isLandPlant,
+  isLeavesBlock,
+  isPlankItem,
   isSlabBlock,
   isStairBlock,
   isWaterLoggedPlant,
@@ -32,6 +34,7 @@ export interface BlockMeta {
   open?: boolean;
   half?: 'bottom' | 'top' | 'double';
   chestHalf?: 'left' | 'right';
+  bedPart?: 'head' | 'foot';
 }
 
 export interface TreasureTarget {
@@ -556,41 +559,59 @@ export function trimGridPattern(
   return { cols, rows, cells };
 }
 
+export function normalizeRecipeIngredientId(itemId: string | null): string | null {
+  if (!itemId) return null;
+  return isPlankItem(itemId) ? 'planks' : itemId;
+}
+
+export function matchesRecipeIngredient(slotItemId: string, requiredItemId: string): boolean {
+  if (slotItemId === requiredItemId) return true;
+  return requiredItemId === 'planks' && isPlankItem(slotItemId);
+}
+
 // Match a 2x2 or 3x3 crafting grid against RECIPES
 export function matchCraftingRecipe(
   grid: (InventorySlot | null)[],
   gridSize: 2 | 3 = 2
 ): RecipeDef | null {
   const counts: Record<string, number> = {};
+  const normalizedCounts: Record<string, number> = {};
   let total = 0;
   for (const cell of grid) {
     if (cell && cell.count > 0) {
       counts[cell.itemId] = (counts[cell.itemId] || 0) + 1;
+      const norm = normalizeRecipeIngredientId(cell.itemId) ?? cell.itemId;
+      normalizedCounts[norm] = (normalizedCounts[norm] || 0) + 1;
       total++;
     }
   }
   if (total === 0) return null;
 
   const trimmed = trimGridPattern(grid, gridSize);
+  const trimmedNorm = trimmed ? trimmed.cells.map((c) => normalizeRecipeIngredientId(c)) : null;
 
   for (const recipe of RECIPES) {
     if (recipe.requiresTable && gridSize < 3) continue;
 
     if (recipe.shapeless && recipe.ingredients) {
       const keys = Object.keys(recipe.ingredients);
-      const countKeys = Object.keys(counts);
+      const useNorm = keys.includes('planks');
+      const srcCounts = useNorm ? normalizedCounts : counts;
+      const countKeys = Object.keys(srcCounts);
       if (keys.length !== countKeys.length) continue;
       let match = true;
       for (const k of keys) {
-        if (counts[k] !== recipe.ingredients[k]) {
+        if (srcCounts[k] !== recipe.ingredients[k]) {
           match = false;
           break;
         }
       }
       if (match) return recipe;
-    } else if (trimmed) {
+    } else if (trimmed && trimmedNorm) {
       if (trimmed.cols !== recipe.patternCols || trimmed.rows !== recipe.patternRows) continue;
-      const exactMatch = recipe.pattern.every((expected, i) => trimmed.cells[i] === expected);
+      const useNorm = recipe.pattern.includes('planks');
+      const cells = useNorm ? trimmedNorm : trimmed.cells;
+      const exactMatch = recipe.pattern.every((expected, i) => cells[i] === expected);
       if (exactMatch) return recipe;
 
       // Horizontal mirror across recipe rows
@@ -598,7 +619,7 @@ export function matchCraftingRecipe(
       for (let r = 0; r < recipe.patternRows && mirrorMatch; r++) {
         for (let c = 0; c < recipe.patternCols; c++) {
           const mirroredIdx = r * recipe.patternCols + (recipe.patternCols - 1 - c);
-          if (trimmed.cells[r * recipe.patternCols + c] !== recipe.pattern[mirroredIdx]) {
+          if (cells[r * recipe.patternCols + c] !== recipe.pattern[mirroredIdx]) {
             mirrorMatch = false;
             break;
           }
@@ -671,7 +692,7 @@ export function canCraftQuickRecipe(slots: SlotArray, recipe: RecipeDef): boolea
   for (const [itemId, req] of Object.entries(recipe.ingredients)) {
     let have = 0;
     for (const s of slots) {
-      if (s && s.itemId === itemId) have += s.count;
+      if (s && matchesRecipeIngredient(s.itemId, itemId)) have += s.count;
     }
     if (have < req) return false;
   }
@@ -687,7 +708,7 @@ export function executeQuickCraft(slots: SlotArray, recipe: RecipeDef): { slots:
     let rem = req;
     for (let i = 0; i < next.length && rem > 0; i++) {
       const s = next[i];
-      if (s && s.itemId === itemId) {
+      if (s && matchesRecipeIngredient(s.itemId, itemId)) {
         const take = Math.min(rem, s.count);
         s.count -= take;
         rem -= take;
@@ -773,7 +794,10 @@ export function computeNewlyUnlockedRecipes(
   const already = new Set<string>(currentUnlocked);
   const items = new Set<string>();
   for (const id of acquiredItemIds) {
-    if (id) items.add(id);
+    if (id) {
+      items.add(id);
+      if (isPlankItem(id)) items.add('planks');
+    }
   }
   const crafted = new Set<string>();
   if (craftedRecipeIds) {
@@ -893,7 +917,7 @@ export function getBlockDrop(
 
 export function getMeleeDamage(
   heldItemId: string | null,
-  targetKind: 'zombie' | 'skeleton' | 'animal' | 'fish' | 'dolphin' | 'turtle' | 'bird'
+  targetKind: 'zombie' | 'skeleton' | 'spider' | 'creeper' | 'wolf' | 'animal' | 'fish' | 'dolphin' | 'turtle' | 'bird'
 ): number {
   const item = heldItemId ? ITEMS[heldItemId] : null;
   if (!item || !item.attackDamage) return 1.5; // bare fist
@@ -1667,9 +1691,13 @@ export function isCactusSupportedOn(belowBlockId: number): boolean {
   return belowBlockId === BLOCK_IDS.SAND || belowBlockId === BLOCK_IDS.CACTUS;
 }
 
-/** Land plants (flowers and tall grass) only grow/stand on grass blocks or dirt. */
+/** Land plants (flowers and tall grass) only grow/stand on grass blocks, dirt, or swamp mud. */
 export function isLandPlantSupportedOn(belowBlockId: number): boolean {
-  return belowBlockId === BLOCK_IDS.GRASS_BLOCK || belowBlockId === BLOCK_IDS.DIRT;
+  return (
+    belowBlockId === BLOCK_IDS.GRASS_BLOCK ||
+    belowBlockId === BLOCK_IDS.DIRT ||
+    belowBlockId === BLOCK_IDS.SWAMP_MUD
+  );
 }
 
 /** Submerged aquatic plants require a solid seabed block (excluding snow layers and cacti). */
@@ -1689,7 +1717,7 @@ export function isTorchSupportedOn(supportBlockId: number): boolean {
     def?.solid &&
       !def.transparent &&
       supportBlockId !== BLOCK_IDS.CACTUS &&
-      supportBlockId !== BLOCK_IDS.LEAVES &&
+      !isLeavesBlock(supportBlockId) &&
       supportBlockId !== BLOCK_IDS.SNOW_LAYER
   );
 }
@@ -1729,11 +1757,15 @@ export function canPlaceBlockAt(
     return isTorchSupportedOn(belowBlockId) && isAirOrThinSnow;
   }
 
-  if (placeBlockId === BLOCK_IDS.WOODEN_DOOR) {
+  if (placeBlockId === BLOCK_IDS.WOODEN_DOOR || placeBlockId === BLOCK_IDS.BED) {
     return isDoorSupportedOn(belowBlockId) && isAirOrThinSnow;
   }
 
-  if (placeBlockId === BLOCK_IDS.LADDER) {
+  if (placeBlockId === BLOCK_IDS.LILY_PAD) {
+    return belowBlockId === BLOCK_IDS.WATER && targetCurrentBlockId === BLOCK_IDS.AIR;
+  }
+
+  if (placeBlockId === BLOCK_IDS.VINE || placeBlockId === BLOCK_IDS.LADDER) {
     return isAirOrThinSnow;
   }
 
@@ -1775,16 +1807,23 @@ export function canSnowAccumulateOn(blockId: number, biomeBlend = 0): boolean {
   return (
     blockId === BLOCK_IDS.GRASS_BLOCK ||
     blockId === BLOCK_IDS.DIRT ||
+    blockId === BLOCK_IDS.SWAMP_MUD ||
     blockId === BLOCK_IDS.STONE ||
     blockId === BLOCK_IDS.COAL_ORE ||
     blockId === BLOCK_IDS.IRON_ORE ||
     blockId === BLOCK_IDS.GOLD_ORE ||
     blockId === BLOCK_IDS.DIAMOND_ORE ||
     blockId === BLOCK_IDS.WOOD ||
+    blockId === BLOCK_IDS.SPRUCE_WOOD ||
+    blockId === BLOCK_IDS.BIRCH_WOOD ||
     blockId === BLOCK_IDS.PLANKS ||
+    blockId === BLOCK_IDS.SPRUCE_PLANKS ||
+    blockId === BLOCK_IDS.BIRCH_PLANKS ||
     blockId === BLOCK_IDS.COBBLESTONE ||
     blockId === BLOCK_IDS.STONE_BRICKS ||
     blockId === BLOCK_IDS.LEAVES ||
+    blockId === BLOCK_IDS.SPRUCE_LEAVES ||
+    blockId === BLOCK_IDS.BIRCH_LEAVES ||
     blockId === BLOCK_IDS.GRAVEL ||
     blockId === BLOCK_IDS.SAND ||
     blockId === BLOCK_IDS.RUIN_BRICK ||
@@ -2247,6 +2286,15 @@ export function getBlockCollisionBoxes(
   }
   if (blockId === BLOCK_IDS.STALACTITE) {
     return [[0.22, 0, 0.22, 0.78, 1, 0.78]];
+  }
+  if (blockId === BLOCK_IDS.BED) {
+    return [[0, 0, 0, 1, 0.5625, 1]];
+  }
+  if (blockId === BLOCK_IDS.LILY_PAD) {
+    return [[0.06, 0, 0.06, 0.94, 0.06, 0.94]];
+  }
+  if (blockId === BLOCK_IDS.VINE) {
+    return [];
   }
   return [[0, 0, 0, 1, 1, 1]];
 }
@@ -2718,7 +2766,7 @@ export interface ShieldBlockInput {
   sourceX: number;
   sourceZ: number;
   rawDamage: number;
-  attackKind: 'generic' | 'melee' | 'arrow' | 'cactus';
+  attackKind: 'generic' | 'melee' | 'arrow' | 'cactus' | 'explosion';
 }
 
 export interface ShieldBlockResult {
@@ -2730,7 +2778,7 @@ export interface ShieldBlockResult {
 }
 
 /**
- * Evaluates frontal shield defense against skeleton arrows and zombie/skeleton melee strikes.
+ * Evaluates frontal shield defense against skeleton arrows, melee strikes, and Creeper blasts.
  * Frontal arc: dot(playerForwardXZ, dirToAttackerXZ) >= 0.15 (~162 deg coverage).
  * Environmental damage (cactus, fall/generic) bypasses the shield.
  */
@@ -2738,7 +2786,7 @@ export function evaluateShieldBlock(input: ShieldBlockInput): ShieldBlockResult 
   if (
     !input.isBlocking ||
     input.rawDamage <= 0 ||
-    (input.attackKind !== 'arrow' && input.attackKind !== 'melee')
+    (input.attackKind !== 'arrow' && input.attackKind !== 'melee' && input.attackKind !== 'explosion')
   ) {
     return {
       blocked: false,
@@ -2774,6 +2822,17 @@ export function evaluateShieldBlock(input: ShieldBlockInput): ShieldBlockResult 
     };
   }
 
+  if (input.attackKind === 'explosion') {
+    const reduced = Math.round(input.rawDamage * 0.25 * 2) / 2;
+    return {
+      blocked: true,
+      remainingDamage: reduced,
+      durabilityCost: Math.max(2, Math.ceil(input.rawDamage * 0.5)),
+      knockbackScale: 0.4,
+      staggerAttacker: false,
+    };
+  }
+
   const durabilityCost =
     input.attackKind === 'arrow' ? 1 : Math.max(1, Math.ceil(input.rawDamage * 0.5));
 
@@ -2785,6 +2844,121 @@ export function evaluateShieldBlock(input: ShieldBlockInput): ShieldBlockResult 
     staggerAttacker: input.attackKind === 'melee',
   };
 }
+
+// ============================================================================
+// BED, SLEEP, SPIDER, CREEPER, WOLF & ANIMAL BREEDING RULES (PURE)
+// ============================================================================
+
+/**
+ * Returns horizontal offset [dx, dz] from a bed block to its partner block.
+ * `facing` points from the foot half toward the head half.
+ */
+export function getBedPartnerOffset(
+  rawFacing: string | undefined,
+  bedPart: 'head' | 'foot' = 'foot'
+): [number, number] {
+  const f = normalizeCardinalFacing(rawFacing, 'N');
+  const [dx, dz] = cardinalToOffset(f);
+  return bedPart === 'foot' ? [dx, dz] : [-dx, -dz];
+}
+
+export interface SleepEligibility {
+  allowed: boolean;
+  reason?: 'daytime' | 'monsters';
+}
+
+/**
+ * Players may sleep at dusk/night (sun elevation <= 0.08) or during a thunderstorm,
+ * provided no hostile mob is lurking nearby (within 8 blocks).
+ */
+export function canSleepNow(
+  timeOfDay: number,
+  weatherId: WeatherId,
+  hasNearbyHostiles: boolean
+): SleepEligibility {
+  const sunElev = computeSunDirection(timeOfDay).y;
+  const isNightOrDusk = sunElev <= 0.08;
+  const isStorm = weatherId === 'thunderstorm';
+  if (!isNightOrDusk && !isStorm) {
+    return { allowed: false, reason: 'daytime' };
+  }
+  if (hasNearbyHostiles) {
+    return { allowed: false, reason: 'monsters' };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Spiders are hostile in darkness (night or shaded caves) or after being provoked by the player.
+ */
+export function isSpiderHostileAt(
+  sunElevation: number,
+  provokedUntil: number,
+  simTime: number,
+  isShelteredDark = false
+): boolean {
+  return sunElevation <= 0.08 || isShelteredDark || provokedUntil > simTime;
+}
+
+/**
+ * Distance-attenuated Creeper blast damage (0 at or beyond radius).
+ */
+export function computeExplosionDamage(
+  distance: number,
+  radius: number,
+  maxDamage = 14
+): number {
+  if (radius <= 0 || distance >= radius) return 0;
+  const norm = Math.max(0, 1 - Math.max(0, distance) / radius);
+  return Math.round(maxDamage * Math.pow(norm, 1.35) * 2) / 2;
+}
+
+const NATURE_FLOWER_ITEMS = new Set<string>([
+  'dandelion',
+  'rose',
+  'daisy',
+  'cornflower',
+  'tulip_orange',
+  'bluebell',
+  'lavender',
+]);
+
+const GRAZER_BREED_ITEMS = new Set<string>(['tall_grass', ...NATURE_FLOWER_ITEMS]);
+const PIG_BREED_ITEMS = new Set<string>([...NATURE_FLOWER_ITEMS, 'apple', 'golden_apple']);
+
+export function canFeedAnimalItem(
+  species: 'pig' | 'sheep' | 'cow' | 'chicken' | string,
+  itemId: string | null | undefined
+): boolean {
+  if (!itemId) return false;
+  if (species === 'pig') return PIG_BREED_ITEMS.has(itemId);
+  if (species === 'cow' || species === 'sheep' || species === 'chicken') {
+    return GRAZER_BREED_ITEMS.has(itemId);
+  }
+  return false;
+}
+
+export function canTameWolfItem(itemId: string | null | undefined): boolean {
+  return itemId === 'bone';
+}
+
+const WOLF_MEAT_HEAL: Record<string, number> = {
+  raw_pork: 4,
+  cooked_pork: 8,
+  raw_beef: 4,
+  cooked_beef: 8,
+  raw_mutton: 4,
+  cooked_mutton: 7,
+  raw_chicken: 3,
+  cooked_chicken: 6,
+  rotten_flesh: 2,
+};
+
+export function getWolfMeatHealAmount(itemId: string | null | undefined): number {
+  if (!itemId) return 0;
+  return WOLF_MEAT_HEAL[itemId] ?? 0;
+}
+
 
 
 

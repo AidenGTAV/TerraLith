@@ -88,6 +88,20 @@ export const HUD: React.FC<HUDProps> = ({
         />
       )}
 
+      {/* Smooth Bed Sleep Veil (opacity-only over WebGL, no backdrop-filter) */}
+      {(telemetry.isSleeping || telemetry.sleepFadeOpacity > 0.005) && (
+        <div
+          data-testid="sleep-overlay"
+          aria-live="polite"
+          className="fixed inset-0 z-40 pointer-events-none bg-slate-950 flex items-center justify-center motion-reduce:transition-none"
+          style={{ opacity: Math.min(0.92, Math.max(0, telemetry.sleepFadeOpacity)) }}
+        >
+          <div className="px-5 py-2.5 rounded-lg border border-white/15 bg-slate-900/90 text-slate-100 text-sm font-medium tracking-wide shadow-xl">
+            {ui.sleepOverlayHint}
+          </div>
+        </div>
+      )}
+
       {/* Crosshair & Context Interaction Hint */}
       {telemetry.cameraMode !== 2 && (
         <div className="absolute inset-0 flex items-center justify-center">

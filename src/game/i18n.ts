@@ -95,6 +95,23 @@ export interface UIStrings {
   toastNoArrows: string;
   toastSaved: string;
   toastMapActivated: string;
+  hintBed: string;
+  hintTameWolf: string;
+  hintWolfSit: string;
+  hintFeedAnimal: string;
+  sleepOverlayHint: string;
+  toastBedSpawnSet: string;
+  toastBedDaytime: string;
+  toastBedMonstersNearby: string;
+  toastBedMissing: string;
+  toastBedSlept: string;
+  toastBedNoSpace: string;
+  toastWolfTamed: string;
+  toastWolfSit: string;
+  toastWolfFollow: string;
+  toastWolfHealed: string;
+  toastAnimalLove: string;
+  toastAnimalBred: string;
 
   // Pause Modal
   pauseTitle: string;
@@ -353,6 +370,23 @@ const DE_STRINGS: UIStrings = {
   toastNoArrows: 'Keine Pfeile im Inventar!',
   toastSaved: 'Welt gespeichert!',
   toastMapActivated: 'Schatzziel auf der Karte eingezeichnet!',
+  hintBed: '[Rechtsklick] Im Bett schlafen & Spawnpunkt setzen',
+  hintTameWolf: '[Rechtsklick mit Knochen] Wolf zähmen',
+  hintWolfSit: '[Rechtsklick] Wolf sitzen / folgen lassen',
+  hintFeedAnimal: '[Rechtsklick] Tier füttern (Zucht)',
+  sleepOverlayHint: 'Du schläfst … (ESC zum Aufstehen)',
+  toastBedSpawnSet: 'Respawnpunkt am Bett gesetzt!',
+  toastBedDaytime: 'Respawnpunkt gesetzt! Schlafen ist nur nachts oder bei Gewitter möglich.',
+  toastBedMonstersNearby: 'Du kannst jetzt nicht schlafen — Monster sind in der Nähe!',
+  toastBedMissing: 'Dein Bett wurde zerstört oder blockiert — Respawn am Welt-Spawnpunkt.',
+  toastBedSlept: 'Guten Morgen! Ein neuer Tag bricht an.',
+  toastBedNoSpace: 'Nicht genug Platz für ein 2-Block-Bett.',
+  toastWolfTamed: 'Wolf gezähmt! Er folgt dir und beschützt dich.',
+  toastWolfSit: 'Dein Wolf wartet hier.',
+  toastWolfFollow: 'Dein Wolf folgt dir wieder.',
+  toastWolfHealed: 'Wolf gefüttert & geheilt!',
+  toastAnimalLove: 'Tier ist paarungsbereit!',
+  toastAnimalBred: 'Ein Jungtier wurde geboren!',
 
   pauseTitle: 'Spiel pausiert',
   pauseSubtitle: 'Drücke ESC oder Klicke zum Weiterspielen',
@@ -638,6 +672,23 @@ const EN_STRINGS: UIStrings = {
   toastNoArrows: 'No arrows in inventory!',
   toastSaved: 'World saved!',
   toastMapActivated: 'Treasure site charted on map!',
+  hintBed: '[Right Click] Sleep in Bed & Set Respawn',
+  hintTameWolf: '[Right Click with Bone] Tame Wolf',
+  hintWolfSit: '[Right Click] Toggle Wolf Sit / Follow',
+  hintFeedAnimal: '[Right Click] Feed Animal (Breeding)',
+  sleepOverlayHint: 'Sleeping… (Press ESC to wake up)',
+  toastBedSpawnSet: 'Respawn point set at bed!',
+  toastBedDaytime: 'Respawn point set! You can only sleep at night or during thunderstorms.',
+  toastBedMonstersNearby: 'You may not rest now — monsters are nearby!',
+  toastBedMissing: 'Your bed is missing or obstructed — respawning at world spawn.',
+  toastBedSlept: 'Good morning! A new day dawns.',
+  toastBedNoSpace: 'Not enough room to place a 2-block bed.',
+  toastWolfTamed: 'Wolf tamed! It will follow and protect you.',
+  toastWolfSit: 'Your wolf is sitting.',
+  toastWolfFollow: 'Your wolf is following you.',
+  toastWolfHealed: 'Wolf fed & healed!',
+  toastAnimalLove: 'Animal entered love mode!',
+  toastAnimalBred: 'A baby animal was born!',
 
   pauseTitle: 'Game Paused',
   pauseSubtitle: 'Press ESC or click Resume to continue',
@@ -899,10 +950,15 @@ export function getWeatherLabel(id: WeatherId, lang: Language): string {
 
 const EN_BIOME: Record<string, string> = {
   Plains: 'Plains',
+  Wiese: 'Plains',
   Übergangszone: 'Borderland',
   Wüste: 'Desert',
   Küste: 'Coast',
   Ozean: 'Ocean',
+  Taiga: 'Taiga',
+  Gebirge: 'Mountains',
+  Birkenwald: 'Birch Forest',
+  Sumpf: 'Swamp',
 };
 
 export function getBiomeLabel(deName: string, lang: Language): string {
@@ -1076,6 +1132,19 @@ const EN_ITEMS: Record<string, { name: string; description: string }> = {
   wooden_slab: { name: 'Wooden Slab', description: 'Half-height oak slab; stack two to form a full block.' },
   stone_slab: { name: 'Stone Slab', description: 'Half-height stone brick slab for paths and terraces.' },
   stalactite: { name: 'Dripstone Stalactite', description: 'Tapered limestone dripstone formed inside deep 3D caves.' },
+  spruce_wood: { name: 'Spruce Log', description: 'Dark resinous conifer timber from snowy taiga forests.' },
+  spruce_leaves: { name: 'Spruce Needles', description: 'Dense evergreen pine needles dusted with highland frost.' },
+  spruce_planks: { name: 'Spruce Planks', description: 'Warm dark-sawn spruce timber planks; usable in any plank recipe.' },
+  birch_wood: { name: 'Birch Log', description: 'Pale silver-white bark striped with dark woodland bands.' },
+  birch_leaves: { name: 'Birch Leaves', description: 'Bright spring-green birch canopy leaves.' },
+  birch_planks: { name: 'Birch Planks', description: 'Light golden birch planks; usable in any plank recipe.' },
+  swamp_mud: { name: 'Swamp Mud', description: 'Rich dark marsh peat from murky swamp banks.' },
+  lily_pad: { name: 'Lily Pad', description: 'Floating marsh leaf that lets you walk across swamp waters.' },
+  vine: { name: 'Swamp Vines', description: 'Hanging tangled creepers growing from damp swamp canopies.' },
+  bed: { name: 'Bed', description: '2-block timber bed. Right-click to set your respawn point and skip nights or storms.' },
+  string: { name: 'String', description: 'Tough spun silk dropped by spiders; essential for crafting bows.' },
+  bone: { name: 'Bone', description: 'Bleached skeleton bone. Right-click wild wolves to tame a loyal companion.' },
+  gunpowder: { name: 'Gunpowder', description: 'Volatile black powder dropped by defeated creepers.' },
 };
 
 export function getItemName(itemId: string, lang: Language): string {

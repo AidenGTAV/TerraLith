@@ -2734,6 +2734,231 @@ export class ProceduralAudioEngine {
     osc3.stop(stopAt);
   }
 
+  public playSpiderHiss(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.noiseBuffer || !this.isCategoryAudible('hostiles')) return;
+    const sp = this.getSpatialParams(pos, 24);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    // Rapid chittering clicks + sharp high-pass arachnid hiss
+    for (let i = 0; i < 4; i++) {
+      const t = now + i * 0.048;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2400 + i * 320 + Math.random() * 280, t);
+      bp.Q.value = 4.2;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.14 * sp.gain, t + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.042);
+      src.connect(bp);
+      bp.connect(g);
+      this.routeSpatial(g, 1, sp.pan, 0.16, 'hostiles');
+      src.start(t);
+      src.stop(t + 0.05);
+    }
+
+    const hiss = this.ctx.createBufferSource();
+    hiss.buffer = this.noiseBuffer;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(3100, now + 0.03);
+    const hg = this.ctx.createGain();
+    hg.gain.setValueAtTime(0.001, now + 0.03);
+    hg.gain.linearRampToValueAtTime(0.095 * sp.gain, now + 0.09);
+    hg.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    hiss.connect(hp);
+    hp.connect(hg);
+    this.routeSpatial(hg, 1, sp.pan, 0.18, 'hostiles');
+    hiss.start(now + 0.03);
+    hiss.stop(now + 0.36);
+  }
+
+  public playCreeperFuse(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.noiseBuffer || !this.isCategoryAudible('hostiles')) return;
+    const sp = this.getSpatialParams(pos, 26);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    // Classic rising pressurized hiss-sizzle over 1.25s
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1450, now);
+    bp.frequency.exponentialRampToValueAtTime(4800, now + 1.25);
+    bp.Q.value = 1.65;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.24 * sp.gain, now + 0.18);
+    g.gain.linearRampToValueAtTime(0.32 * sp.gain, now + 1.15);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 1.32);
+
+    src.connect(bp);
+    bp.connect(g);
+    this.routeSpatial(g, 1, sp.pan, 0.22, 'hostiles');
+    src.start(now);
+    src.stop(now + 1.35);
+  }
+
+  public playExplosion(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.noiseBuffer || !this.isCategoryAudible('hostiles')) return;
+    const sp = this.getSpatialParams(pos, 48);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    // 1. Sub-bass concussive shockwave
+    const sub = this.ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(118, now);
+    sub.frequency.exponentialRampToValueAtTime(24, now + 0.65);
+    const subG = this.ctx.createGain();
+    subG.gain.setValueAtTime(0.45 * sp.gain, now);
+    subG.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+    sub.connect(subG);
+    this.routeSpatial(subG, 1, sp.pan, 0.35, 'hostiles');
+    sub.start(now);
+    sub.stop(now + 0.75);
+
+    // 2. Low-pass roaring blast body
+    const roar = this.ctx.createBufferSource();
+    roar.buffer = this.pinkNoiseBuffer;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(1600, now);
+    lp.frequency.exponentialRampToValueAtTime(140, now + 1.25);
+    const rg = this.ctx.createGain();
+    rg.gain.setValueAtTime(0.46 * sp.gain, now);
+    rg.gain.exponentialRampToValueAtTime(0.001, now + 1.35);
+    roar.connect(lp);
+    lp.connect(rg);
+    this.routeSpatial(rg, 1, sp.pan, 0.45, 'hostiles');
+    roar.start(now);
+    roar.stop(now + 1.4);
+
+    // 3. Sharp debris crackle bursts
+    for (let i = 0; i < 4; i++) {
+      const t = now + 0.04 + i * 0.095 + Math.random() * 0.04;
+      const crack = this.ctx.createBufferSource();
+      crack.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(900 + Math.random() * 1400, t);
+      bp.Q.value = 1.8;
+      const cg = this.ctx.createGain();
+      cg.gain.setValueAtTime(0.18 * sp.gain * (1 - i * 0.16), t);
+      cg.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      crack.connect(bp);
+      bp.connect(cg);
+      this.routeSpatial(cg, 1, sp.pan, 0.32, 'hostiles');
+      crack.start(t);
+      crack.stop(t + 0.16);
+    }
+  }
+
+  public playWolfBark(pos?: THREE.Vector3, angry = false): void {
+    if (!this.ctx || !this.pinkNoiseBuffer || !this.isCategoryAudible('animals')) return;
+    const sp = this.getSpatialParams(pos, 32);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    const osc = this.ctx.createOscillator();
+    const formant = this.ctx.createBiquadFilter();
+    const g = this.ctx.createGain();
+    osc.type = angry ? 'sawtooth' : 'triangle';
+    const base = angry ? 135 + Math.random() * 25 : 230 + Math.random() * 45;
+    osc.frequency.setValueAtTime(base * 0.9, now);
+    osc.frequency.exponentialRampToValueAtTime(base * (angry ? 1.25 : 1.52), now + 0.055);
+    osc.frequency.exponentialRampToValueAtTime(base * 0.65, now + (angry ? 0.28 : 0.18));
+
+    formant.type = 'bandpass';
+    formant.frequency.setValueAtTime(angry ? 420 : 780, now);
+    formant.Q.value = angry ? 2.8 : 2.1;
+
+    const dur = angry ? 0.30 : 0.19;
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.22 * sp.gain, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    osc.connect(formant);
+    formant.connect(g);
+    this.routeSpatial(g, 1, sp.pan, 0.22, 'animals');
+    osc.start(now);
+    osc.stop(now + dur + 0.03);
+  }
+
+  public playWolfWhine(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.isCategoryAudible('animals')) return;
+    const sp = this.getSpatialParams(pos, 26);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(540 + Math.random() * 60, now);
+    osc.frequency.exponentialRampToValueAtTime(340, now + 0.34);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.11 * sp.gain, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    osc.connect(g);
+    this.routeSpatial(g, 1, sp.pan, 0.2, 'animals');
+    osc.start(now);
+    osc.stop(now + 0.38);
+  }
+
+  public playHeartChime(pos?: THREE.Vector3): void {
+    if (!this.ctx || !this.isCategoryAudible('animals')) return;
+    const sp = this.getSpatialParams(pos, 20);
+    if (sp.gain <= 0.01) return;
+    const now = this.ctx.currentTime;
+
+    const notes = [587.33, 880.0]; // D5 -> A5 warm bell chime
+    for (let i = 0; i < notes.length; i++) {
+      const t = now + i * 0.09;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(notes[i], t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.14 * sp.gain, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+      osc.connect(g);
+      this.routeSpatial(g, 1, sp.pan, 0.24, 'animals');
+      osc.start(t);
+      osc.stop(t + 0.35);
+    }
+  }
+
+  public playBedSleep(): void {
+    if (!this.ctx || !this.isCategoryAudible('player')) return;
+    const now = this.ctx.currentTime;
+    const freqs = [261.63, 329.63, 392.0]; // Soft C-major lullaby swell
+    for (let i = 0; i < freqs.length; i++) {
+      const t = now + i * 0.07;
+      const osc = this.ctx.createOscillator();
+      const lp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freqs[i], t);
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(720, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.08, t + 0.24);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 1.15);
+      osc.connect(lp);
+      lp.connect(g);
+      this.routeSpatial(g, 1, 0, 0.3, 'player');
+      osc.start(t);
+      osc.stop(t + 1.2);
+    }
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});
